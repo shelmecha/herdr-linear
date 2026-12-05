@@ -19,7 +19,7 @@ A native, zero-binary Linear panel, in-app issue inspector, due-date + 9:00 AM r
 
 - **Live agent states:** Matches open Herdr `spaces()` and `panes()` by branch name or issue identifier token boundary (`ENG-12` never false-matches `ENG-121`). Matched issues show `Working` (animated `spinner.svg` in `theme().working`), `Blocked` (`theme().blocked`), `Done` (`theme().done`), or `Tab` (`theme().accent`). Clicking the pill focuses that space, tab, and pane instead of creating a duplicate checkout.
 - **Clicks & keyboard:** `j`/`↓` and `k`/`↑` move selection, `Enter` opens in-app detail, `Esc` returns to the list, `n` opens the `+ New Issue` composer, `b` opens the Kanban board, `g` cycles grouping, `r` refreshes, and `Cmd/Ctrl+Enter` posts a comment.
-- **Reminders & toasts:** Setting a due date updates Linear `dueDate` and schedules `issueReminder` for `09:00` local time on that date, only when that time is still ahead; once per day, due/overdue issues post a native Herdr `notify()` toast and publish their count to `shared("linear.dueToday")`.
+- **Reminders & toasts:** Setting a due date updates Linear `dueDate` and schedules `issueReminder` for `09:00` local time on that date, only when that time is more than one minute ahead; once per day, due/overdue issues post a native Herdr `notify()` toast and publish their count to `shared("linear.dueToday")`.
 
 ## Built from
 

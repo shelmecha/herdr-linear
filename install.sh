@@ -3,7 +3,8 @@ set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 MODS_SRC="$REPO_ROOT/mods"
-HERDR_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+# The same order as Herdr: HERDR_APP_HOME, then XDG_CONFIG_HOME/herdr-app, then ~/.config/herdr-app. An empty value counts as not set.
+HERDR_HOME="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
 MODS_DEST="$HERDR_HOME/mods"
 MODS="linear linear-board linear-agent"
 LOCK_LINK="$MODS_DEST/.herdr-linear-install.lock"
@@ -25,6 +26,15 @@ case "$HERDR_BIN" in
   /*) ;;
   *) HERDR_BIN="" ;;
 esac
+
+# True when "$1" is the prefix "$2" plus digits only (a run ID).
+# A folder that a person named by hand, such as `.backup-linear.2026-keep`, is not this installer's.
+is_run_dir() {
+  case "${1#"$2"}" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
 
 rollback() {
   set +e
@@ -106,13 +116,9 @@ HAVE_LOCK=1
 for mod in $MODS; do
   dst="$MODS_DEST/$mod"
   for orphan_stage in "$MODS_DEST/.staging-$mod."*; do
-    case "$orphan_stage" in
-      "$MODS_DEST/.staging-$mod."[0-9]*)
-        if [ -e "$orphan_stage" ]; then
-          rm -rf "$orphan_stage"
-        fi
-        ;;
-    esac
+    if is_run_dir "$orphan_stage" "$MODS_DEST/.staging-$mod." && [ -e "$orphan_stage" ]; then
+      rm -rf "$orphan_stage"
+    fi
   done
   # Restore the newest `.backup-$mod.<pid>` (`ls -1dt`, space-safe via newline IFS) when `$dst` is missing.
   # Other old backups stay on disk until this run has installed and verified all mods.
@@ -121,15 +127,9 @@ for mod in $MODS; do
 '
   for orphan_backup in $(ls -1dt "$MODS_DEST/.backup-$mod."[0-9]* 2>/dev/null || true); do
     IFS="$OLD_IFS"
-    case "$orphan_backup" in
-      "$MODS_DEST/.backup-$mod."[0-9]*)
-        if [ -e "$orphan_backup" ]; then
-          if [ ! -e "$dst" ]; then
-            mv "$orphan_backup" "$dst"
-          fi
-        fi
-        ;;
-    esac
+    if is_run_dir "$orphan_backup" "$MODS_DEST/.backup-$mod." && [ -e "$orphan_backup" ] && [ ! -e "$dst" ]; then
+      mv "$orphan_backup" "$dst"
+    fi
   done
   IFS="$OLD_IFS"
 done
@@ -185,13 +185,9 @@ if [ -n "$HERDR_BIN" ]; then
   # Prune this run's backups and any older ones only now, after all mods are installed and verified.
   for mod in $MODS; do
     for old_backup in "$MODS_DEST/.backup-$mod."[0-9]*; do
-      case "$old_backup" in
-        "$MODS_DEST/.backup-$mod."[0-9]*)
-          if [ -e "$old_backup" ]; then
-            rm -rf "$old_backup" || true
-          fi
-          ;;
-      esac
+      if is_run_dir "$old_backup" "$MODS_DEST/.backup-$mod." && [ -e "$old_backup" ]; then
+        rm -rf "$old_backup" || true
+      fi
     done
   done
   printf "Verified all 3 mods with 'herdr-app check' (0 errors).\n"
@@ -201,7 +197,7 @@ else
   KEPT=0
   for mod in $MODS; do
     for old_backup in "$MODS_DEST/.backup-$mod."[0-9]*; do
-      if [ -e "$old_backup" ]; then
+      if is_run_dir "$old_backup" "$MODS_DEST/.backup-$mod." && [ -e "$old_backup" ]; then
         KEPT=1
       fi
     done
