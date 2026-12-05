@@ -79,9 +79,7 @@ try {
     if ($OrphanBackups.Count -gt 0 -and -not (Test-Path -LiteralPath $Dst)) {
       Move-Item -LiteralPath $OrphanBackups[0].FullName -Destination $Dst -Force
     }
-    Get-ChildItem -LiteralPath $ModsDest -Force -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -match "^\.backup-$EscMod\.[0-9]+$" } |
-      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # Other old backups stay on disk until this run has installed and verified all mods.
   }
 
   $HerdrCmd = Get-Command herdr-app -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -97,7 +95,6 @@ try {
     $MovedToDst[$Mod] = $false
 
     if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
-    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force }
     Copy-Item -LiteralPath $Src -Destination $Stage -Recurse -Force
 
     if ($HerdrExe) {
@@ -116,6 +113,7 @@ try {
     $Dst = Join-Path $ModsDest $Mod
     $Stage = $Staged[$Mod]
     $Backup = $Backups[$Mod]
+    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force }
     if (Test-Path -LiteralPath $Dst) {
       Move-Item -LiteralPath $Dst -Destination $Backup -Force
     }
@@ -140,11 +138,12 @@ try {
   # while any earlier exception OR Ctrl-C (PipelineStoppedException) rolls back in `finally`!
   $Committed = $true
 
+  # Prune this run's backups and any older ones only now, after all mods are installed and verified.
   foreach ($Mod in $Mods) {
-    $Backup = $Backups[$Mod]
-    if ($Backup -and (Test-Path -LiteralPath $Backup)) {
-      Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    $EscMod = [regex]::Escape($Mod)
+    Get-ChildItem -LiteralPath $ModsDest -Force -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match "^\.backup-$EscMod\.[0-9]+$" } |
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
   }
 
   if ($HerdrExe) {

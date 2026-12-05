@@ -35,7 +35,7 @@
   <a href="SPEC.md">Spec</a>
 </p>
 
-`herdr-linear` brings Linear into [Herdr Desktop](https://herdr.dev) (`0.1.18+`) with Herdr's GPU UI runtime (`gpui-kit` / `gpui-base`). It starts from cache in `0ms`, runs no background daemons, and adds no MCP context to your agents.
+`herdr-linear` brings Linear into [Herdr Desktop](https://herdr.dev) (`0.1.18+`) with Herdr's GPU UI runtime (`gpui-kit` / `gpui-base`). It opens at once from a local cache, runs no background daemons, and adds no MCP context to your agents.
 
 ```text
 [ Linear panel: issues + inspector ]   [ Kanban board overlay ]   [ Agent: new git worktree ]
@@ -47,7 +47,7 @@ It takes about 60 seconds.
 
 **1. Create a Linear Personal API key.** In Linear, open **Settings → Security & access → Personal API keys → New API key**, and copy the key.
 
-**2. Set `LINEAR_API_KEY`.** Keep the key in an environment variable (or a `.env` file) so that secrets never sit in config JSON.
+**2. Set `LINEAR_API_KEY`.** Keep the key in an environment variable so that secrets never sit in config JSON.
 
 Windows (PowerShell, persists across restarts):
 
@@ -62,6 +62,12 @@ export LINEAR_API_KEY="<your-linear-api-key>"
 ```
 
 Restart Herdr once after you set a new user environment variable, so that Herdr inherits it.
+
+> **macOS / Linux:** An app that you start from the Dock or an app launcher does not always read your shell startup files. If the panel shows no key, start Herdr from a terminal, or keep the key in a `.env` file and point `linear.json` at it (see [Configuration](#configuration)):
+>
+> ```json
+> { "workspaces": { "personal": { "label": "Personal", "dotenv": "~/.config/herdr-app/linear.env" } } }
+> ```
 
 **3. Install the mods.**
 
@@ -121,7 +127,7 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 | Feature | What it does |
 |---|---|
 | **Issue inspector and threaded comments** | Read rendered Markdown descriptions, parent and sub-issues, and paginated comments in the app. Update **State**, **Priority**, **Project**, and **Due Date** inline. `↗` opens Linear Web when you want it. |
-| **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, `Clear`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules a `09:00` local `issueReminder`, updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. |
+| **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules a `09:00` local `issueReminder`, updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
 | **`+ New Issue` composer (`n`)** | Create issues with Markdown descriptions, team / state / priority / project pickers, due reminders, and `Assign to me`. |
 | **Live branch and running-agent detection** | An issue that matches an open Herdr branch or tab shows a live `● Working` spinner or a `● Tab` pill. A click focuses that running space or tab and does not start a duplicate worktree. |
 | **Wide Kanban board (`b`)** | A `1060×720` 4-column board that shares live state with the panel (with a standalone GraphQL fallback) and has one-click `Move`, `Inspect`, and `Agent` actions. |
@@ -196,6 +202,8 @@ Configuration is optional. Create `~/.config/herdr-app/linear.json` (`%USERPROFI
 </details>
 
 ## Development
+
+The tests need Node.js 24 or later.
 
 ```sh
 npm test

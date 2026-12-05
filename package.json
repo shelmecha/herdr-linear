@@ -5,6 +5,9 @@
   "type": "module",
   "description": "Native Linear workspace, issue inspector, reminder scheduler, and worktree agent launcher for Herdr",
   "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "test": "node --test --test-isolation=none tests/*.test.mjs"
   }

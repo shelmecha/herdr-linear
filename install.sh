@@ -113,7 +113,8 @@ for mod in $MODS; do
         ;;
     esac
   done
-  # Restore the newest `.backup-$mod.<pid>` (`ls -1dt`, space-safe via newline IFS) when `$dst` is missing, then delete older backups.
+  # Restore the newest `.backup-$mod.<pid>` (`ls -1dt`, space-safe via newline IFS) when `$dst` is missing.
+  # Other old backups stay on disk until this run has installed and verified all mods.
   OLD_IFS="$IFS"
   IFS='
 '
@@ -124,8 +125,6 @@ for mod in $MODS; do
         if [ -e "$orphan_backup" ]; then
           if [ ! -e "$dst" ]; then
             mv "$orphan_backup" "$dst"
-          else
-            rm -rf "$orphan_backup"
           fi
         fi
         ;;
@@ -150,6 +149,7 @@ for mod in $MODS; do
   stage="$MODS_DEST/.staging-$mod.$$"
   backup="$MODS_DEST/.backup-$mod.$$"
   dst="$MODS_DEST/$mod"
+  rm -rf "$backup"
   if [ -e "$dst" ]; then
     mv "$dst" "$backup"
   fi
@@ -166,8 +166,17 @@ for mod in $MODS; do
 done
 
 COMMITTED=1
+# Prune this run's backups and any older ones only now, after all mods are installed and verified.
 for mod in $MODS; do
-  rm -rf "$MODS_DEST/.backup-$mod.$$" || true
+  for old_backup in "$MODS_DEST/.backup-$mod."[0-9]*; do
+    case "$old_backup" in
+      "$MODS_DEST/.backup-$mod."[0-9]*)
+        if [ -e "$old_backup" ]; then
+          rm -rf "$old_backup" || true
+        fi
+        ;;
+    esac
+  done
 done
 
 if [ -n "$HERDR_BIN" ]; then
