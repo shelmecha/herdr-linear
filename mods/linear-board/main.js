@@ -1,0 +1,1817 @@
+// Wide multi-column Kanban Board overlay for Herdr (`1060x720`).
+// Shares live state & mutations with `mods/linear` over `Symbol.for("herdr.linear.bus.v2")`
+// with live `shelmecha/themmey` palette & contrast sync across all 167 dark and light palettes.
+
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Scrollbar, ScrollHandle } from "gpui-base";
+import {
+  spaces,
+  panes,
+  focused,
+  exec,
+  theme,
+  home,
+  appHome,
+  readTextFile,
+  closeOverlay,
+  openOverlay,
+  props,
+  checking,
+  window,
+  shared,
+  setShared,
+  notify,
+  run,
+  settings,
+} from "herdr";
+import { themmeyPalette } from "./themmey.js";
+
+const BUS_SYM = Symbol.for("herdr.linear.bus.v2");
+const CACHE_KEY = "herdr.linear.cache.v1";
+const API_URL = "https://api.linear.app/graphql";
+const REQUEST_TIMEOUT_MS = 15_000;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+async function fetchBoardGraphql(apiKey, query, variables = {}, cx = null) {
+  const requestTask = (async () => {
+    const res = await fetch(API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: apiKey },
+      body: JSON.stringify({ query, variables }),
+    });
+    const body = await res.text();
+    return { ok: res.ok, status: res.status, body };
+  })();
+  if (checking() || !cx?.timer?.after) return requestTask;
+  let timerTask = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerTask = cx.timer.after(REQUEST_TIMEOUT_MS, () => {
+      reject(new Error("Linear API request timed out"));
+    });
+  });
+  try {
+    return await Promise.race([requestTask, timeoutPromise]);
+  } catch (err) {
+    requestTask.catch(() => {});
+    throw err;
+  } finally {
+    try {
+      timerTask?.cancel?.();
+    } catch {}
+  }
+}
+
+const WINDOWS_RESERVED_SEG = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:$|\.)/i;
+
+function isWindowsPath(p) {
+  const s = String(p ?? "").trim();
+  return (
+    /^[A-Za-z]:(?:[\\/]|$)/.test(s) ||
+    s.startsWith("\\\\") ||
+    /^\/\/[^/]/.test(s) ||
+    s.startsWith("~\\")
+  );
+}
+
+function normPath(p) {
+  const s = String(p ?? "").trim();
+  if (!s) return "";
+  if (isWindowsPath(s)) {
+    const slashed = s.replace(/\\/g, "/");
+    return /^[A-Za-z]:\/$/.test(slashed) ? slashed : slashed.replace(/\/+$/, "");
+  }
+  return s.length > 1 ? s.replace(/\/+$/, "") : s;
+}
+
+function pathIdentity(p) {
+  const clean = normPath(p);
+  if (!clean) return "";
+  return isWindowsPath(clean) ? clean.toLowerCase() : clean;
+}
+
+const icon = (name, size = 12, color = null) => {
+  const el = svg(`mods/linear-board/icons/${name}.svg`).size(size).flex_none();
+  return color ? el.text_color(color) : el;
+};
+
+const prioIcon = (p) =>
+  p === 1 ? "prio-urgent" : p === 2 ? "prio-high" : p === 3 ? "prio-med" : p === 4 ? "prio-low" : "prio-none";
+
+const COLUMNS = [
+  {
+    id: "backlog",
+    title: "Backlog & Triage",
+    icon: "state-backlog",
+    stateType: "backlog",
+    match: (i) => i.stateType === "triage" || i.stateType === "backlog",
+  },
+  {
+    id: "todo",
+    title: "Todo",
+    icon: "state-todo",
+    stateType: "unstarted",
+    match: (i) => i.stateType === "unstarted",
+  },
+  {
+    id: "doing",
+    title: "In Progress",
+    icon: "state-started",
+    stateType: "started",
+    stateName: "In Progress",
+    match: (i) => i.stateType === "started" && !/review|qa|test|verify/i.test(i.state ?? ""),
+  },
+  {
+    id: "review",
+    title: "In Review",
+    icon: "state-review",
+    stateType: "started",
+    stateName: "In Review",
+    match: (i) => i.stateType === "started" && /review|qa|test|verify/i.test(i.state ?? ""),
+  },
+];
+
+function peekBus() {
+  return globalThis[BUS_SYM] ?? null;
+}
+
+function getBus() {
+  const b = (globalThis[BUS_SYM] ??= {
+    issues: [],
+    metas: {},
+    config: { repos: {}, projects: {}, repoChoices: [], worktreeRoot: "" },
+    workspaceIds: [],
+    ws: "personal",
+    project: "all",
+    repoScope: "all",
+    loading: false,
+    error: null,
+    ready: false,
+    owner: null,
+    instances: new Map(),
+    listeners: new Set(),
+    actions: null,
+  });
+  if (!(b.instances instanceof Map)) b.instances = new Map();
+  return b;
+}
+
+function expandHome(rawPath, homeDir) {
+  const raw = String(rawPath ?? "").trim();
+  if (!raw) return "";
+  const h = normPath(homeDir);
+  if (raw === "~") return h;
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+    if (!h) return normPath(raw);
+    const base = h.replace(/\/+$/, "");
+    const rest = isWindowsPath(h) ? raw.slice(2).replace(/\\/g, "/") : raw.slice(2);
+    return normPath(`${base}/${rest}`);
+  }
+  return normPath(raw);
+}
+
+function slugifyKey(str) {
+  return String(str ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function folderNameSlug(s) {
+  return String(s ?? "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[-. ]+$/g, "");
+}
+
+function safeRepoSeg(s, fallback = "repo") {
+  const f = folderNameSlug(s) || fallback;
+  return WINDOWS_RESERVED_SEG.test(f) ? `wt-${f}` : f;
+}
+
+function shortRepoPathHash(cleanPath) {
+  let h = 2166136261;
+  const key = pathIdentity(cleanPath);
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36).slice(0, 5);
+}
+
+function isValidEnvName(name) {
+  return typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim());
+}
+
+function parseDotenvValue(text, varName = "LINEAR_API_KEY") {
+  if (typeof text !== "string" || !text || !isValidEnvName(varName)) return "";
+  const cleanVar = varName.trim();
+  let matched = "";
+  for (const raw of text.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(trimmed);
+    if (!m || m[1] !== cleanVar) continue;
+    let val = m[2].trim();
+    const dq = /^"([^"]*)"/.exec(val);
+    const sq = /^'([^']*)'/.exec(val);
+    if (dq) val = dq[1].trim();
+    else if (sq) val = sq[1].trim();
+    else {
+      const cm = /\s+#/.exec(val);
+      if (cm) val = val.slice(0, cm.index).trim();
+    }
+    matched = val || "";
+  }
+  return matched;
+}
+
+function todayIso(now = new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function shortDate(iso) {
+  const parts = String(iso ?? "").split("-");
+  if (parts.length !== 3) return String(iso ?? "");
+  return `${MONTHS[Number(parts[1]) - 1] ?? parts[1]} ${Number(parts[2])}`;
+}
+
+function openExternal(rawUrl, cx = null) {
+  if (checking() || typeof rawUrl !== "string") return;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || !/^https:\/\//i.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) return;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" || !u.hostname || u.username || u.password) return;
+    const safe = u.toString();
+    if (cx && typeof cx.open_url === "function") {
+      cx.open_url(safe);
+      return;
+    }
+    const plat = window()?.platform;
+    const [cmd, args] =
+      plat === "macos"
+        ? ["open", ["--", safe]]
+        : plat === "windows"
+          ? ["rundll32", ["url.dll,FileProtocolHandler", safe]]
+          : ["xdg-open", [safe]];
+    exec(cmd, args).catch(() => {});
+  } catch {
+    // ignore invalid URL
+  }
+}
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function folderMatchesRepo(rawCwd, repoFolder, { allRepoFolders = [], worktreeRoot = "" } = {}) {
+  const cleanCwd = normPath(rawCwd);
+  const cleanRepo = normPath(repoFolder);
+  if (!cleanCwd || !cleanRepo) return false;
+
+  const cwdId = pathIdentity(cleanCwd);
+  const repoId = pathIdentity(cleanRepo);
+  const repoPrefix = repoId.endsWith("/") ? repoId : `${repoId}/`;
+  if (cwdId === repoId || cwdId.startsWith(repoPrefix)) return true;
+
+  const repoParts = cleanRepo.split("/").filter(Boolean);
+  const repoBase = safeRepoSeg(repoParts[repoParts.length - 1] ?? "", "repo");
+  const repoBaseLower = repoBase.toLowerCase();
+  if (!repoBase) return false;
+  const rawParent = folderNameSlug(repoParts[repoParts.length - 2] ?? "");
+  const repoParent = rawParent ? safeRepoSeg(rawParent, "") : "";
+  const repoParentLower = repoParent.toLowerCase();
+  const repoHash = shortRepoPathHash(cleanRepo);
+  const disambiguatedSlug = repoParent ? safeRepoSeg(`${repoParent}-${repoBase}`, repoBase) : "";
+  const hashedParentSlug = disambiguatedSlug ? `${disambiguatedSlug}-${repoHash}` : "";
+  const hashedBaseSlug = `${repoBase}-${repoHash}`;
+
+  let hasSameBaseSibling = false;
+  let hasSameParentAndBaseSibling = false;
+  for (const other of allRepoFolders) {
+    const oc = normPath(other);
+    const oid = pathIdentity(oc);
+    if (!oid || oid === repoId) continue;
+    const op = oc.split("/").filter(Boolean);
+    const obLower = safeRepoSeg(op[op.length - 1] ?? "", "repo").toLowerCase();
+    const orawPar = folderNameSlug(op[op.length - 2] ?? "");
+    const oparLower = orawPar ? safeRepoSeg(orawPar, "").toLowerCase() : "";
+    if (obLower === repoBaseLower) {
+      hasSameBaseSibling = true;
+      if (oparLower === repoParentLower) hasSameParentAndBaseSibling = true;
+    }
+  }
+
+  const candidateSlugs = [];
+  if (!hasSameBaseSibling) candidateSlugs.push(repoBase);
+  if (disambiguatedSlug && !hasSameParentAndBaseSibling) candidateSlugs.push(disambiguatedSlug);
+  if (hashedParentSlug) candidateSlugs.push(hashedParentSlug);
+  candidateSlugs.push(hashedBaseSlug);
+
+  const cleanWtRoot = normPath(worktreeRoot);
+  const wtCaseInsensitive = isWindowsPath(cleanCwd) || isWindowsPath(cleanWtRoot);
+  const cwdCmp = wtCaseInsensitive ? cleanCwd.toLowerCase() : cleanCwd;
+  const wtCmp = wtCaseInsensitive ? cleanWtRoot.toLowerCase() : cleanWtRoot;
+
+  for (const rawSlug of candidateSlugs) {
+    const slug = wtCaseInsensitive ? rawSlug.toLowerCase() : rawSlug;
+    if (wtCmp && (cwdCmp === `${wtCmp}/${slug}` || cwdCmp.startsWith(`${wtCmp}/${slug}/`))) {
+      return true;
+    }
+    const flags = isWindowsPath(cleanCwd) ? "i" : "";
+    if (new RegExp(`/worktrees/${escapeRegex(rawSlug)}(?:/|$)`, flags).test(cleanCwd)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractRepoBasename(cwd, worktreeRoot = "") {
+  const clean = normPath(cwd);
+  if (!clean) return "";
+  const cleanWtRoot = normPath(worktreeRoot);
+  if (cleanWtRoot) {
+    const ci = isWindowsPath(clean) || isWindowsPath(cleanWtRoot);
+    const cCmp = ci ? clean.toLowerCase() : clean;
+    const wCmp = ci ? cleanWtRoot.toLowerCase() : cleanWtRoot;
+    if (cCmp.startsWith(`${wCmp}/`)) {
+      const rest = clean.slice(cleanWtRoot.length + 1);
+      return rest.split("/")[0] ?? "";
+    }
+  }
+  const wtFlags = isWindowsPath(clean) ? "i" : "";
+  const wt = new RegExp("/worktrees/([^/]+)(?:/|$)", wtFlags).exec(clean);
+  if (wt) return wt[1];
+  return clean.split("/").pop() ?? "";
+}
+
+function scopeForFolder(cwd, config = {}, issues = [], metas = {}, activeWs = "all") {
+  const cleanCwd = normPath(cwd);
+  if (!cleanCwd) return { teams: [], projects: [], label: null };
+
+  const allRepoFolders = [
+    ...Object.values(config?.repos ?? {}),
+    ...Object.values(config?.projects ?? {}),
+    ...(config?.repoChoices ?? []),
+  ].filter(Boolean);
+  const wtOpts = { allRepoFolders, worktreeRoot: config?.worktreeRoot ?? "" };
+
+  const matchedProjects = [];
+  const knownProjectNames = new Set();
+  for (const i of issues) {
+    if (activeWs !== "all" && i?.ws && i.ws !== activeWs) continue;
+    if (i?.project) knownProjectNames.add(i.project);
+  }
+  for (const [wsKey, m] of Object.entries(metas ?? {})) {
+    if (activeWs !== "all" && wsKey !== activeWs) continue;
+    for (const p of m?.projects ?? []) {
+      if (p?.name) knownProjectNames.add(p.name);
+    }
+  }
+
+  for (const [projKeyLower, folder] of Object.entries(config?.projects ?? {})) {
+    if (folderMatchesRepo(cleanCwd, folder, wtOpts)) {
+      const canonical =
+        [...knownProjectNames].find((n) => n.toLowerCase() === projKeyLower) ?? projKeyLower;
+      if (!matchedProjects.includes(canonical)) matchedProjects.push(canonical);
+    }
+  }
+
+  const baseSlug = slugifyKey(extractRepoBasename(cleanCwd, config?.worktreeRoot ?? ""));
+  if (baseSlug) {
+    for (const projName of knownProjectNames) {
+      if (slugifyKey(projName) === baseSlug && !matchedProjects.includes(projName)) {
+        matchedProjects.push(projName);
+      }
+    }
+  }
+
+  const matchedTeams = [];
+  for (const [team, folder] of Object.entries(config?.repos ?? {})) {
+    if (folderMatchesRepo(cleanCwd, folder, wtOpts) && !matchedTeams.includes(team.toUpperCase())) {
+      matchedTeams.push(team.toUpperCase());
+    }
+  }
+  const labels = [...matchedProjects];
+  for (const t of matchedTeams) {
+    if (!labels.some((l) => l.toUpperCase() === t)) labels.push(t);
+  }
+  return {
+    teams: matchedTeams,
+    projects: matchedProjects,
+    label: labels.length ? labels.join(", ") : null,
+  };
+}
+
+function ownStringProp(obj, key) {
+  if (!obj || typeof obj !== "object" || !Object.hasOwn(obj, key)) return null;
+  const val = obj[key];
+  return typeof val === "string" && val.trim() ? val : null;
+}
+
+function resolveRepoForIssue(issue, config = {}) {
+  const proj = String(issue?.project ?? "").trim();
+  if (proj) {
+    const explicit = ownStringProp(config?.projects, proj.toLowerCase());
+    if (explicit) return normPath(explicit);
+    const pSlug = slugifyKey(proj);
+    if (pSlug) {
+      const byChoice = (config?.repoChoices ?? []).find(
+        (folder) => slugifyKey(normPath(folder).split("/").pop()) === pSlug,
+      );
+      if (byChoice) return normPath(byChoice);
+    }
+  }
+  const teamRepo = ownStringProp(config?.repos, String(issue?.team ?? "").toUpperCase());
+  return teamRepo ? normPath(teamRepo) : null;
+}
+
+function extractHyphenSlices(haystack) {
+  const slices = new Set();
+  for (const grp of String(haystack ?? "").toLowerCase().split(/[^a-z0-9-]+/)) {
+    if (!grp || !grp.includes("-")) continue;
+    const segs = grp.split("-");
+    for (let i = 0; i + 1 < segs.length; i++) {
+      const a = segs[i];
+      const b = segs[i + 1];
+      if (!a || !b) continue;
+      slices.add(`${a}-${b}`);
+      if (i + 2 < segs.length && segs[i + 2]) {
+        slices.add(`${a}-${b}-${segs[i + 2]}`);
+      }
+    }
+  }
+  return slices;
+}
+
+function matchLivePanes(issues, allSpaces, allPanes, config = {}) {
+  const map = new Map();
+  if (!issues.length || !allPanes.length) return map;
+
+  const tabById = new Map();
+  for (const s of allSpaces) {
+    for (const t of s.tabs ?? []) tabById.set(t.id, { space: s, tab: t });
+  }
+
+  const paneEntries = [];
+  const globalSlices = new Set();
+  const globalBranches = new Set();
+  for (const p of allPanes) {
+    const info = tabById.get(p.tab);
+    const branch = String(p.branch || info?.space?.branch || "").trim();
+    const branchLower = branch.toLowerCase();
+    const candCwd = normPath(p.cwd || info?.space?.folder || "");
+    const hay = `${branch} ${info?.tab?.name ?? ""} ${p.title ?? ""} ${p.name ?? ""} ${normPath(p.cwd)}`;
+    const slices = extractHyphenSlices(hay);
+    if (branchLower) globalBranches.add(branchLower);
+    for (const sl of slices) globalSlices.add(sl);
+    paneEntries.push({ p, info, branch, branchLower, candCwd, hay, haySlug: slugifyKey(hay), slices });
+  }
+
+  const matchedIssues = [];
+  const wsSetByIdent = new Map();
+  for (const issue of issues) {
+    const id = String(issue.identifier ?? "").trim();
+    if (!id) continue;
+    const identKey = id.toLowerCase();
+    if (!wsSetByIdent.has(identKey)) wsSetByIdent.set(identKey, new Set());
+    wsSetByIdent.get(identKey).add(String(issue.ws ?? "personal"));
+    const exactBranch = String(issue.branchName ?? "").trim().toLowerCase();
+    const isStandardSlice = /^[a-z0-9]+-[a-z0-9]+(?:-[a-z0-9]+)?$/.test(identKey);
+    if (
+      (exactBranch && globalBranches.has(exactBranch)) ||
+      (isStandardSlice ? globalSlices.has(identKey) : true)
+    ) {
+      matchedIssues.push({ issue, id, identKey, exactBranch, isStandardSlice });
+    }
+  }
+  if (!matchedIssues.length) return map;
+
+  const allKnownRepos = [
+    ...Object.values(config?.repos ?? {}),
+    ...Object.values(config?.projects ?? {}),
+    ...(config?.repoChoices ?? []),
+  ]
+    .map((r) => normPath(r))
+    .filter(Boolean);
+
+  const wtOpts = { allRepoFolders: allKnownRepos, worktreeRoot: config?.worktreeRoot ?? "" };
+  const candidateIdents = new Set(matchedIssues.map((m) => m.identKey));
+  const repoByIssueId = new Map();
+  const mappedReposByIdent = new Map();
+  for (const issue of issues) {
+    const identKey = String(issue.identifier ?? "").trim().toLowerCase();
+    if (!candidateIdents.has(identKey)) continue;
+    const expected = normPath(resolveRepoForIssue(issue, config) ?? "") || null;
+    repoByIssueId.set(issue.id, expected);
+    if (expected) {
+      if (!mappedReposByIdent.has(identKey)) mappedReposByIdent.set(identKey, new Set());
+      mappedReposByIdent.get(identKey).add(expected);
+    }
+  }
+
+  const scoredPairs = [];
+  for (const { issue, id, identKey, exactBranch, isStandardSlice } of matchedIssues) {
+    const hasCrossOrgCollision = (wsSetByIdent.get(identKey)?.size ?? 0) > 1;
+    const re = isStandardSlice ? null : new RegExp(`(?:^|[^a-z0-9])${escapeRegex(id)}(?:$|[^a-z0-9])`, "i");
+    const expectedRepo = repoByIssueId.get(issue.id) ?? null;
+    const siblingRepos = mappedReposByIdent.get(identKey) ?? null;
+    const projSlug = slugifyKey(issue.project ?? "");
+    const wsSlug = slugifyKey(issue.ws ?? "");
+
+    for (const entry of paneEntries) {
+      const { p, info, branchLower, candCwd, hay, haySlug, slices } = entry;
+      const branchHit = Boolean(exactBranch) && branchLower === exactBranch;
+      const tokenHit = isStandardSlice ? slices.has(identKey) : re.test(hay);
+      if (!branchHit && !tokenHit) continue;
+
+      if (hasCrossOrgCollision && !branchHit && exactBranch && branchLower && branchLower !== "main" && branchLower !== "master") {
+        continue;
+      }
+
+      let repoBonus = 0;
+      if (candCwd) {
+        if (expectedRepo) {
+          if (folderMatchesRepo(candCwd, expectedRepo, wtOpts)) {
+            repoBonus = 16;
+          } else if (allKnownRepos.some((r) => folderMatchesRepo(candCwd, r, wtOpts))) {
+            if (!branchHit) continue;
+            repoBonus = -12;
+          }
+        } else if (siblingRepos?.size) {
+          if ([...siblingRepos].some((r) => folderMatchesRepo(candCwd, r, wtOpts)) && !branchHit) continue;
+        }
+      }
+
+      const projBonus = projSlug && projSlug.length >= 3 && haySlug.includes(projSlug) ? 8 : 0;
+      const wsBonus =
+        hasCrossOrgCollision && wsSlug && wsSlug !== "personal" && new RegExp(`(?:^|-)${escapeRegex(wsSlug)}(?:$|-)`).test(haySlug)
+          ? 5
+          : 0;
+      if (hasCrossOrgCollision && !branchHit && repoBonus <= 0 && projBonus === 0 && wsBonus === 0) {
+        continue;
+      }
+
+      const status = p.status || info?.tab?.status || "idle";
+      const score = (branchHit ? 20 : 10) + repoBonus + projBonus + wsBonus + (status === "working" ? 8 : 2);
+      scoredPairs.push({
+        issueId: issue.id,
+        ws: String(issue.ws ?? "personal"),
+        paneKey: p.pane || `${info?.space?.id}:${p.tab}`,
+        score,
+        match: {
+          spaceId: info?.space?.id ?? null,
+          tabId: info?.tab?.id ?? p.tab ?? null,
+          paneId: p.pane ?? null,
+          status,
+          tabName: info?.tab?.name ?? p.name ?? "",
+        },
+      });
+    }
+  }
+
+  scoredPairs.sort((a, b) => (b.score !== a.score ? b.score - a.score : String(a.issueId).localeCompare(String(b.issueId))));
+  const topByPane = new Map();
+  const tiedCrossOrgPanes = new Set();
+  for (const pair of scoredPairs) {
+    const prev = topByPane.get(pair.paneKey);
+    if (!prev) topByPane.set(pair.paneKey, pair);
+    else if (pair.score === prev.score && pair.ws !== prev.ws) tiedCrossOrgPanes.add(pair.paneKey);
+  }
+
+  const claimedPanes = new Set();
+  for (const pair of scoredPairs) {
+    if (map.has(pair.issueId) || claimedPanes.has(pair.paneKey) || tiedCrossOrgPanes.has(pair.paneKey)) continue;
+    claimedPanes.add(pair.paneKey);
+    map.set(pair.issueId, pair.match);
+  }
+  return map;
+}
+
+const STANDALONE_QUERY = `query BoardIssues($after: String) {
+  organization { id name }
+  issues(first: 100, after: $after, orderBy: updatedAt, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id identifier title url branchName priority priorityLabel updatedAt dueDate description
+      project { id name }
+      state { id name type color }
+      team { id key name states(first: 50) { nodes { id name type color position } } }
+    }
+  }
+}`;
+
+const STANDALONE_MUTATION = `mutation BoardUpdateIssue($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) {
+    success
+    issue {
+      id identifier title dueDate updatedAt
+      project { id name }
+      state { id name type color }
+      team { id key name }
+    }
+  }
+}`;
+
+export default class LinearBoard extends View {
+  init(_props, cx) {
+    this.alive = true;
+    this.ws = "all";
+    this.project = "all";
+    this.repoScope = "all";
+    this.dueOnly = false;
+    this.text = "";
+    this.expandedIssueId = null;
+    this.standaloneIssues = [];
+    this.standaloneMetas = {};
+    this.standaloneConfig = { repos: {}, projects: {}, repoChoices: [] };
+    this.boardKeys = new Map();
+    this.standaloneLoading = false;
+    this.standaloneError = null;
+    this.standaloneGen = 0;
+    this.standaloneMutSeq = 0;
+    this.standaloneOverrides = new Map();
+    this.wasLiveBacked = false;
+    this.movingIds = new Set();
+    this.focusedInput = false;
+    this.colLimit = 100;
+
+    this.focusHandle = cx.focus_handle();
+    this.searchInput = InputState.new({ placeholder: "Filter cards…" });
+    this.colScrolls = {
+      backlog: ScrollHandle.new(),
+      todo: ScrollHandle.new(),
+      doing: ScrollHandle.new(),
+      review: ScrollHandle.new(),
+    };
+
+    this.searchInput.on("focus", () => { this.focusedInput = true; });
+    this.searchInput.on("blur", () => { this.focusedInput = false; });
+    this.searchInput.on("change", (_e, cx) => {
+      this.text = this.searchInput.value();
+      cx.notify();
+    });
+
+    if (checking()) return;
+
+    const bus = getBus();
+    const hasLivePanel = Boolean(bus.actions);
+    this.wasLiveBacked = hasLivePanel;
+    this.ws = hasLivePanel ? (bus.ws || "all") : "all";
+    this.repoScope = hasLivePanel ? (bus.repoScope || "all") : "all";
+    this.listener = () => {
+      if (!this.alive) return;
+      const nowLive = Boolean(bus.actions);
+      if (!this.wasLiveBacked && nowLive) {
+        // Live panel just took over: invalidate any in-flight standalone fetch so it cannot publish stale due counts.
+        this.standaloneGen++;
+        this.standaloneLoading = false;
+        this.standaloneError = null;
+        this.wasLiveBacked = true;
+        cx.notify();
+        return;
+      }
+      if (this.wasLiveBacked && !nowLive) {
+        // Live panel just closed: adopt the latest bus snapshot and unconditionally start a fresh standalone fetch
+        // (`++this.standaloneGen` supersedes any earlier pre-panel fetch still in flight!).
+        this.standaloneIssues = Array.isArray(bus.issues) ? [...bus.issues] : [];
+        this.standaloneMetas = bus.metas ? { ...bus.metas } : {};
+        this.standaloneConfig = bus.config ? { ...bus.config } : this.standaloneConfig;
+        this.wasLiveBacked = false;
+        this.fetchStandalone(cx);
+        return;
+      }
+      this.wasLiveBacked = nowLive;
+      cx.notify();
+    };
+    bus.listeners.add(this.listener);
+
+    if (hasLivePanel) {
+      this.standaloneIssues = Array.isArray(bus.issues) ? [...bus.issues] : [];
+      this.standaloneMetas = bus.metas ? { ...bus.metas } : {};
+      this.standaloneConfig = bus.config ? { ...bus.config } : this.standaloneConfig;
+    } else {
+      if (Array.isArray(bus.issues) && bus.issues.length) {
+        this.standaloneIssues = bus.issues;
+        this.standaloneMetas = bus.metas ?? {};
+        this.standaloneConfig = bus.config ?? this.standaloneConfig;
+      } else {
+        try {
+          const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CACHE_KEY) : null;
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed?.issues)) {
+              this.standaloneIssues = parsed.issues.filter(
+                (i) => Boolean(i && typeof i === "object" && typeof i.id === "string" && i.id.trim()),
+              );
+            }
+            if (parsed?.metas && typeof parsed.metas === "object" && !Array.isArray(parsed.metas)) {
+              this.standaloneMetas = parsed.metas;
+            }
+          }
+        } catch {
+          // ignore cache error
+        }
+      }
+      this.fetchStandalone(cx);
+    }
+  }
+
+  close() {
+    this.alive = false;
+    const bus = getBus();
+    if (this.listener) bus.listeners.delete(this.listener);
+    this.searchInput?.release();
+    for (const h of Object.values(this.colScrolls)) h?.release();
+    this.focusHandle?.release();
+  }
+
+  async resolveStandaloneCredentials() {
+    const win = window()?.platform === "windows";
+    const readEnvName = async (name) => {
+      if (!isValidEnvName(name)) return "";
+      if (win) {
+        const psArgs = [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$v = (Get-Item -LiteralPath 'Env:${name.trim()}' -ErrorAction SilentlyContinue).Value; if ($v) { Write-Host -NoNewline $v }`,
+        ];
+        for (const shell of ["pwsh", "powershell"]) {
+          const res = await exec(shell, psArgs, { timeout: 6_000 }).catch(() => null);
+          if (res?.code === 0 && res.stdout.trim()) return res.stdout.trim();
+          if (res?.code === 0) return "";
+        }
+        return "";
+      }
+      const res = await exec(
+        "sh",
+        [
+          "-c",
+          'v=$(printenv "$1" 2>/dev/null || true); if [ -n "$v" ]; then printf %s "$v"; fi',
+          "--",
+          name.trim(),
+        ],
+        { timeout: 6_000 },
+      ).catch(() => null);
+      return res?.code === 0 ? res.stdout.trim() : "";
+    };
+
+    const h = home() ?? "";
+    const cfgText = await readTextFile(`${appHome()}/linear.json`).catch(() => null);
+    let raw = {};
+    if (cfgText && cfgText.trim()) {
+      try {
+        raw = JSON.parse(cfgText) ?? {};
+      } catch {
+        throw new Error("linear.json is not valid JSON");
+      }
+    }
+
+    const repos = {};
+    for (const [team, folder] of Object.entries(raw?.repos ?? {})) {
+      const k = team.trim().toUpperCase();
+      const f = Array.isArray(folder) ? folder[0] : folder;
+      if (k && typeof f === "string" && f.trim()) repos[k] = expandHome(f, h);
+    }
+    const projects = {};
+    for (const [proj, folder] of Object.entries(raw?.projects ?? {})) {
+      const k = proj.trim().toLowerCase();
+      if (k && typeof folder === "string" && folder.trim()) projects[k] = expandHome(folder, h);
+    }
+    const repoChoices = [];
+    for (const f of Array.isArray(raw?.repoChoices) ? raw.repoChoices : []) {
+      if (typeof f === "string" && f.trim()) {
+        const exp = expandHome(f, h);
+        if (exp && !repoChoices.includes(exp)) repoChoices.push(exp);
+      }
+    }
+    for (const mapped of [...Object.values(repos), ...Object.values(projects)]) {
+      if (mapped && !repoChoices.includes(mapped)) repoChoices.push(mapped);
+    }
+
+    const keys = {};
+    const labels = {};
+    for (const [wsId, spec] of Object.entries(raw?.workspaces ?? {})) {
+      if (!spec || typeof spec !== "object") continue;
+      const id = wsId.trim().toLowerCase();
+      if (!id || id === "__proto__" || id === "constructor" || id === "prototype") continue;
+      const envVar = typeof spec.envVar === "string" ? spec.envVar.trim() : "";
+      if (envVar && !isValidEnvName(envVar)) {
+        throw new Error(`Invalid envVar name in linear.json: ${envVar}`);
+      }
+      let k = typeof spec.apiKey === "string" ? spec.apiKey.trim() : "";
+      if (!k && typeof spec.dotenv === "string" && spec.dotenv.trim()) {
+        const dp = expandHome(spec.dotenv, h);
+        const envText = await readTextFile(dp).catch(() => null);
+        k = parseDotenvValue(envText, envVar || "LINEAR_API_KEY");
+      }
+      if (!k && envVar) k = await readEnvName(envVar);
+      if (k && !Object.values(keys).includes(k)) {
+        keys[id] = k;
+        labels[id] = typeof spec.label === "string" && spec.label.trim() ? spec.label.trim() : wsId;
+      }
+    }
+
+    if (!Object.keys(keys).length) {
+      const fallback =
+        (typeof raw?.apiKey === "string" && raw.apiKey.trim() ? raw.apiKey.trim() : "") ||
+        (await readEnvName("LINEAR_API_KEY"));
+      if (fallback) {
+        keys.personal = fallback;
+        labels.personal = "Personal";
+      }
+    }
+
+    return { keys, labels, config: { repos, projects, repoChoices } };
+  }
+
+  reconcileStandalone(fetchedIssues, fetchStartSeq, nowTs = Date.now()) {
+    for (const [id, ov] of this.standaloneOverrides.entries()) {
+      if (!ov) {
+        this.standaloneOverrides.delete(id);
+        continue;
+      }
+      if (fetchStartSeq >= (ov.seq || 0) && !(ov.until > nowTs)) {
+        this.standaloneOverrides.delete(id);
+      }
+    }
+    if (this.standaloneOverrides.size === 0) return fetchedIssues;
+
+    const out = [];
+    for (const item of fetchedIssues) {
+      const ov = this.standaloneOverrides.get(item.id);
+      if (!ov) {
+        out.push(item);
+        continue;
+      }
+      if (ov.closed) continue;
+      if (ov.patch) {
+        const refreshPredates = fetchStartSeq < (ov.seq || 0);
+        const serverTs = Date.parse(item.updatedAt ?? "");
+        const localTs = Date.parse(ov.patch.updatedAt ?? "");
+        if (!refreshPredates && Number.isFinite(serverTs) && Number.isFinite(localTs) && serverTs > localTs) {
+          this.standaloneOverrides.delete(item.id);
+          out.push(item);
+        } else {
+          out.push({ ...item, ...ov.patch });
+        }
+        continue;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  fetchStandalone(cx) {
+    if (checking()) return;
+    const gen = ++this.standaloneGen;
+    const fetchStartSeq = this.standaloneMutSeq;
+    this.standaloneLoading = true;
+    this.standaloneError = null;
+    cx.spawn(async (cx) => {
+      try {
+        const { keys, labels, config } = await this.resolveStandaloneCredentials();
+        if (!this.alive || gen !== this.standaloneGen || Boolean(peekBus()?.actions)) return;
+
+        const entries = Object.entries(keys);
+        if (!entries.length) {
+          this.boardKeys.clear();
+          this.standaloneConfig = config;
+          throw new Error("Open the Linear panel or set LINEAR_API_KEY");
+        }
+
+        const settled = await Promise.allSettled(
+          entries.map(async ([wsKey, apiKey]) => {
+            const byId = new Map();
+            const teamsMap = new Map();
+            let orgName = labels[wsKey] || wsKey;
+            let after = null;
+            let truncated = false;
+            for (let page = 0; page < 10; page++) {
+              const { ok, status, body } = await fetchBoardGraphql(apiKey, STANDALONE_QUERY, { after }, cx);
+              if (!ok) {
+                throw new Error(status === 401 || status === 403 ? "Invalid Linear API key" : `Linear HTTP ${status}`);
+              }
+              const j = JSON.parse(body);
+              const gqlErr = j?.errors?.[0]?.message;
+              if (gqlErr) throw new Error(gqlErr);
+
+              if (j.data?.organization?.name && !labels[wsKey]) {
+                orgName = j.data.organization.name;
+              }
+              for (const n of j.data?.issues?.nodes ?? []) {
+                if (!n || typeof n !== "object" || !n.id) continue;
+                const rawStates = (n.team?.states?.nodes ?? [])
+                  .filter((s) => Boolean(s && typeof s === "object"))
+                  .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+                if (n.team?.id && !teamsMap.has(n.team.id)) {
+                  teamsMap.set(n.team.id, {
+                    id: n.team.id,
+                    key: n.team.key ?? "",
+                    name: n.team.name ?? "",
+                    states: rawStates,
+                  });
+                }
+                const prev = byId.get(n.id);
+                const nextUpd = n.updatedAt ?? "";
+                if (!prev || String(nextUpd) >= String(prev.updatedAt ?? "")) {
+                  byId.set(n.id, {
+                    id: n.id,
+                    ws: wsKey,
+                    identifier: n.identifier ?? "",
+                    title: n.title ?? "",
+                    url: n.url ?? "",
+                    branchName: n.branchName ?? null,
+                    priority: n.priority ?? 0,
+                    updatedAt: nextUpd,
+                    dueDate: n.dueDate ?? null,
+                    reminderAt: null,
+                    description: n.description ?? null,
+                    project: n.project?.name ?? null,
+                    stateId: n.state?.id ?? null,
+                    state: n.state?.name ?? "",
+                    stateType: n.state?.type ?? "",
+                    stateColor: n.state?.color ?? null,
+                    teamId: n.team?.id ?? null,
+                    team: n.team?.key ?? "",
+                    inlineStates: rawStates,
+                  });
+                }
+              }
+              const info = j.data?.issues?.pageInfo;
+              after = info?.hasNextPage && info.endCursor ? info.endCursor : null;
+              if (!after) {
+                if (info?.hasNextPage) truncated = true;
+                break;
+              }
+              if (page + 1 === 10) truncated = true;
+            }
+            return {
+              wsKey,
+              meta: {
+                ws: wsKey,
+                label: labels[wsKey] || orgName,
+                teams: [...teamsMap.values()],
+                projects: [],
+                issuesTruncated: truncated,
+              },
+              issues: [...byId.values()],
+            };
+          }),
+        );
+
+        if (!this.alive || gen !== this.standaloneGen || Boolean(peekBus()?.actions)) return;
+
+        // Commit credentials, config, and active workspace atomically for the winning generation only.
+        this.standaloneConfig = config;
+        this.boardKeys.clear();
+        for (const [k, v] of entries) this.boardKeys.set(k, v);
+        if (this.ws !== "all" && !this.boardKeys.has(this.ws)) {
+          this.ws = entries.length > 1 ? "all" : entries[0][0];
+        }
+
+        const nextMetas = {};
+        const rawMerged = [];
+        const fulfilledWs = new Set();
+        const errors = [];
+        for (let idx = 0; idx < settled.length; idx++) {
+          const item = settled[idx];
+          const wsId = entries[idx][0];
+          if (item.status === "fulfilled") {
+            fulfilledWs.add(item.value.wsKey);
+            nextMetas[item.value.wsKey] = item.value.meta;
+            rawMerged.push(...item.value.issues);
+          } else {
+            errors.push(`${labels[wsId] ?? wsId}: ${String(item.reason?.message ?? item.reason ?? "Failed")}`);
+          }
+        }
+        if (!fulfilledWs.size) {
+          throw new Error(errors[0] || "Failed to load Linear workspaces");
+        }
+        for (const [wsId] of entries) {
+          if (!fulfilledWs.has(wsId) && this.standaloneMetas[wsId]) {
+            nextMetas[wsId] = this.standaloneMetas[wsId];
+            for (const prev of this.standaloneIssues) {
+              if (prev.ws === wsId) rawMerged.push(prev);
+            }
+          }
+        }
+
+        const merged = this.reconcileStandalone(rawMerged, fetchStartSeq, Date.now());
+        this.standaloneMetas = nextMetas;
+        this.standaloneIssues = merged;
+        this.standaloneError = errors.length ? errors.join(" · ") : null;
+        const today = todayIso();
+        const dueUrgent = merged.filter((i) => Boolean(i.dueDate) && i.dueDate <= today).length;
+        if (!Boolean(peekBus()?.actions) && (shared("linear.dueToday") ?? 0) !== dueUrgent) {
+          setShared("linear.dueToday", dueUrgent);
+        }
+      } catch (e) {
+        if (this.alive && gen === this.standaloneGen && !Boolean(peekBus()?.actions)) {
+          this.standaloneError = String(e.message ?? e);
+        }
+      } finally {
+        if (this.alive && gen === this.standaloneGen) {
+          this.standaloneLoading = false;
+          cx.notify();
+        } else if (this.alive) {
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  nextStateFor(issue, metas) {
+    const teamMeta = metas?.[issue.ws]?.teams?.find((t) => t.id === issue.teamId || t.key === issue.team);
+    const states = teamMeta?.states ?? issue.inlineStates ?? [];
+    if (!states.length) return null;
+    if (issue.stateType === "triage" || issue.stateType === "backlog") {
+      return states.find((s) => s.type === "unstarted") ?? null;
+    }
+    if (issue.stateType === "unstarted") {
+      return states.find((s) => s.type === "started") ?? null;
+    }
+    if (issue.stateType === "started") {
+      return states.find((s) => s.type === "completed") ?? null;
+    }
+    return null;
+  }
+
+  advanceIssue(issue, nextState, cx) {
+    if (checking() || this.movingIds.has(issue.id)) return;
+    const bus = getBus();
+    if (bus.actions?.mutateState) {
+      bus.actions.mutateState(issue, nextState.id);
+      return;
+    }
+    const targetId = issue.id;
+    this.movingIds.add(targetId);
+    cx.spawn(async (cx) => {
+      try {
+        if (!this.boardKeys.size) {
+          const { keys } = await this.resolveStandaloneCredentials();
+          for (const [k, v] of Object.entries(keys)) this.boardKeys.set(k, v);
+        }
+        const apiKey = this.boardKeys.get(issue.ws) ?? (issue.ws ? null : [...this.boardKeys.values()][0]);
+        if (!apiKey) throw new Error(`Missing Linear API key for workspace '${issue.ws || "default"}'`);
+        const { ok, status, body } = await fetchBoardGraphql(
+          apiKey,
+          STANDALONE_MUTATION,
+          {
+            id: targetId,
+            input: { stateId: nextState.id },
+          },
+          cx,
+        );
+        if (!ok) throw new Error(`Linear HTTP ${status}`);
+        const j = JSON.parse(body);
+        const gqlErr = j?.errors?.[0]?.message;
+        if (gqlErr) throw new Error(gqlErr);
+        const upd = j?.data?.issueUpdate?.issue;
+        if (!j?.data?.issueUpdate?.success || !upd) throw new Error("Linear rejected state update");
+
+        const closed = upd.state?.type === "completed" || upd.state?.type === "canceled";
+        const seq = ++this.standaloneMutSeq;
+        const patchFields = {
+          stateId: upd.state?.id ?? nextState.id,
+          state: upd.state?.name ?? nextState.name,
+          stateType: upd.state?.type ?? nextState.type,
+          stateColor: upd.state?.color ?? issue.stateColor,
+          updatedAt: upd.updatedAt ?? new Date().toISOString(),
+        };
+        this.standaloneOverrides.set(
+          targetId,
+          closed
+            ? { seq, until: Date.now() + 25_000, closed: true }
+            : { seq, until: Date.now() + 15_000, closed: false, patch: patchFields },
+        );
+        this.standaloneIssues = closed
+          ? this.standaloneIssues.filter((x) => x.id !== targetId)
+          : this.standaloneIssues.map((x) => (x.id === targetId ? { ...x, ...patchFields } : x));
+        if (!Boolean(peekBus()?.actions)) {
+          const today = todayIso();
+          setShared(
+            "linear.dueToday",
+            this.standaloneIssues.filter((i) => Boolean(i.dueDate) && i.dueDate <= today).length,
+          );
+        }
+        notify({
+          title: "State updated",
+          body: `${issue.identifier} -> ${upd.state?.name ?? nextState.name}`,
+          level: "success",
+          timeout: 3000,
+        });
+      } catch (e) {
+        this.standaloneError = String(e.message ?? e);
+      } finally {
+        this.movingIds.delete(targetId);
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  launchAgent(issue) {
+    if (checking()) return;
+    const bus = getBus();
+    if (bus.actions?.startAgent) {
+      closeOverlay(props()?.overlay);
+      bus.actions.startAgent(issue);
+      return;
+    }
+    const space = spaces().find((s) => s.active);
+    const f = focused();
+    const fallbackCwd = normPath(f?.cwd || space?.folder || home());
+    const liveCfg = {
+      ...this.standaloneConfig,
+      worktreeRoot: typeof settings === "function" ? normPath(settings()?.worktrees?.directory ?? "") : "",
+    };
+    const mapped = resolveRepoForIssue(issue, liveCfg);
+    const cwd = mapped || fallbackCwd;
+    const on = mapped ? null : (space?.machine ?? null);
+    const repos = [{ cwd, on }];
+    for (const choice of liveCfg.repoChoices ?? []) {
+      const clean = normPath(choice);
+      const cid = pathIdentity(clean);
+      if (clean && !repos.some((r) => pathIdentity(r.cwd) === cid && !r.on)) {
+        repos.push({ cwd: clean, on: null });
+      }
+    }
+    closeOverlay(props()?.overlay);
+    openOverlay({
+      mod: "linear-agent",
+      kind: "dialog",
+      width: 480,
+      height: 660,
+      props: { issue, cwd, on, terminalId: f?.shown || f?.terminal || null, repos },
+    });
+  }
+
+  inspectCard(issue, cx) {
+    if (checking()) return;
+    const bus = getBus();
+    if (bus.actions?.inspectIssue) {
+      bus.actions.inspectIssue(issue);
+      closeOverlay(props()?.overlay);
+      return;
+    }
+    this.expandedIssueId = this.expandedIssueId === issue.id ? null : issue.id;
+    cx.notify();
+  }
+
+  renderCard(issue, metas, liveMatch, today, p) {
+    const nextState = this.nextStateFor(issue, metas);
+    const prioColor = p.priorityColor(issue.priority, p.bg);
+    const isOverdue = issue.dueDate && issue.dueDate < today;
+    const isToday = issue.dueDate && issue.dueDate === today;
+    const dueBase = isOverdue ? p.danger : isToday ? p.warning : p.accent;
+    const dueBg = p.tintBg(dueBase);
+    const dueInk = p.tintInk(dueBase);
+    const hasFutureReminder = Boolean(issue.reminderAt && Date.parse(issue.reminderAt) > Date.now());
+
+    return v_flex()
+      .id(`bcard-${issue.id}`)
+      .flex_none()
+      .p(9)
+      .gap(6)
+      .rounded(7)
+      .border_1()
+      .border_color(p.border)
+      .bg(p.bg)
+      .hover((s) => s.bg(p.hover))
+      .cursor_pointer()
+      .on_click((_e, cx) => this.inspectCard(issue, cx))
+      .child(
+        h_flex()
+          .gap(5)
+          .items_center()
+          .when(issue.priority > 0, (el) => el.child(icon(prioIcon(issue.priority), 11.5, prioColor)))
+          .child(div().text_size(11).font_semibold().text_color(p.accent).child(issue.identifier))
+          .when(Boolean(issue.dueDate), (el) =>
+            el.child(
+              h_flex()
+                .h(18)
+                .px(5)
+                .gap(3)
+                .items_center()
+                .rounded(4)
+                .border_1()
+                .border_color(p.border)
+                .bg(dueBg)
+                .text_size(9.5)
+                .text_color(dueInk)
+                .child(icon(hasFutureReminder ? "bell" : "calendar", 9.5, dueInk))
+                .child(isToday ? "Today" : shortDate(issue.dueDate)),
+            ),
+          )
+          .when(Boolean(liveMatch), (el) => {
+            const st = liveMatch.status;
+            const liveBase =
+              st === "working"
+                ? p.warning
+                : st === "blocked"
+                  ? p.danger
+                  : st === "done"
+                    ? p.success
+                    : p.accent;
+            const liveLabel =
+              st === "working"
+                ? "Working"
+                : st === "blocked"
+                  ? "Blocked"
+                  : st === "done"
+                    ? "Done"
+                    : "Tab";
+            const liveBg = p.tintBg(liveBase);
+            const liveInk = p.tintInk(liveBase);
+            return el.child(
+              h_flex()
+                .id(`blive-${issue.id}`)
+                .h(18)
+                .px(5)
+                .gap(3)
+                .items_center()
+                .rounded(4)
+                .border_1()
+                .border_color(p.border)
+                .bg(liveBg)
+                .text_size(9.5)
+                .text_color(liveInk)
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  if (checking()) return;
+                  if (liveMatch.spaceId) run("space.select", { id: liveMatch.spaceId });
+                  if (liveMatch.tabId) run("tab.select", { id: liveMatch.tabId });
+                  if (liveMatch.paneId) run("pane.focus", { pane: liveMatch.paneId });
+                  closeOverlay(props()?.overlay);
+                })
+                .when(st === "working", (sp) =>
+                  sp.child(svg("mods/workspace-chrome/spinner.svg").size(9).text_color(liveInk).spin(900)),
+                )
+                .when(st !== "working", (sp) => sp.child(icon("terminal", 9.5, liveInk)))
+                .child(liveLabel),
+            );
+          })
+          .child(div().flex_1())
+          .child(
+            div()
+              .id(`bext-${issue.id}`)
+              .size(20)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .hover((s) => s.bg(p.raised))
+              .tooltip("Open in Linear browser")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                openExternal(issue.url, cx);
+              })
+              .child(icon("external", 10.5, p.muted)),
+          ),
+      )
+      .child(div().w_full().min_w(0).text_size(12).text_color(p.fg).child(issue.title))
+      .when(this.expandedIssueId === issue.id && Boolean(issue.description), (el) =>
+        el.child(
+          div()
+            .w_full()
+            .min_w(0)
+            .p(6)
+            .rounded(5)
+            .bg(p.raised)
+            .text_size(10.5)
+            .text_color(p.muted)
+            .child(String(issue.description).slice(0, 280)),
+        ),
+      )
+      .child(
+        h_flex()
+          .gap(5)
+          .items_center()
+          .text_size(10)
+          .text_color(p.dim)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(3.5)
+              .items_center()
+              .child(icon("folder", 10, p.dim))
+              .child(div().flex_1().min_w(0).truncate().child(issue.project || issue.team)),
+          )
+          .when(Boolean(nextState), (el) =>
+            el.child(
+              h_flex()
+                .id(`bnext-${issue.id}`)
+                .h(20)
+                .px(6)
+                .gap(3.5)
+                .flex_none()
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(p.border)
+                .text_color(p.muted)
+                .hover((s) => s.bg(p.raised).text_color(p.fg))
+                .tooltip(`Move to ${nextState.name}`)
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.advanceIssue(issue, nextState, cx);
+                })
+                .child(
+                  this.movingIds.has(issue.id)
+                    ? icon("refresh", 10, p.warning).spin(900)
+                    : icon("arrow-right", 10, p.muted),
+                )
+                .child(nextState.type === "completed" ? "Done" : nextState.name),
+            ),
+          )
+          .child(
+            h_flex()
+              .id(`bagent-${issue.id}`)
+              .h(20)
+              .px(6)
+              .gap(3.5)
+              .flex_none()
+              .items_center()
+              .rounded(5)
+              .border_1()
+              .border_color(p.border)
+              .text_color(p.muted)
+              .hover((s) => s.bg(p.raised).text_color(p.fg))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.launchAgent(issue);
+              })
+              .child(icon("bot", 10, p.muted))
+              .child("Agent"),
+          ),
+      );
+  }
+
+  render() {
+    const p = themmeyPalette(theme());
+    const bus = peekBus();
+    const hasLivePanel = Boolean(bus?.actions);
+    const sourceIssues = hasLivePanel ? (bus.issues ?? []) : this.standaloneIssues;
+    const metas = hasLivePanel ? (bus.metas ?? {}) : this.standaloneMetas;
+    const wtRoot = typeof settings === "function" ? normPath(settings()?.worktrees?.directory ?? "") : "";
+    const config = {
+      ...(hasLivePanel ? (bus.config ?? {}) : this.standaloneConfig),
+      worktreeRoot: wtRoot,
+    };
+    const rawWsKeys = hasLivePanel ? (bus.workspaceIds ?? []) : [...this.boardKeys.keys()];
+    const availableWsSet = new Set([
+      ...rawWsKeys,
+      ...sourceIssues.map((i) => i.ws).filter(Boolean),
+    ]);
+    const wsKeys = [...availableWsSet];
+    const effectiveWs = this.ws === "all" || availableWsSet.has(this.ws) ? this.ws : "all";
+
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const activeSpace = allSpaces.find((s) => s.active);
+    const cwd = focused()?.cwd || activeSpace?.folder || "";
+    const spaceScope = scopeForFolder(cwd, config, sourceIssues, metas, effectiveWs);
+    const hasSpaceMatch = Boolean(spaceScope.label);
+    const effectiveRepoScope = this.repoScope === "space" && hasSpaceMatch ? "space" : "all";
+    const projScopeSet =
+      effectiveRepoScope === "space" && spaceScope.projects.length
+        ? new Set(spaceScope.projects.map((pr) => pr.toLowerCase()))
+        : null;
+    const teamScopeSet =
+      effectiveRepoScope === "space" && spaceScope.teams.length
+        ? new Set(spaceScope.teams.map((tm) => tm.toUpperCase()))
+        : null;
+    const today = todayIso();
+    const needle = this.text.trim().toLowerCase();
+    const busy = Boolean((hasLivePanel && bus?.loading) || this.standaloneLoading);
+
+    const baseScoped = sourceIssues.filter((i) => {
+      if (effectiveWs !== "all" && i.ws !== effectiveWs) return false;
+      if (projScopeSet || teamScopeSet) {
+        const inProj = Boolean(projScopeSet && projScopeSet.has(String(i.project ?? "").toLowerCase()));
+        const inTeam = Boolean(teamScopeSet && teamScopeSet.has(String(i.team ?? "").toUpperCase()));
+        if (!inProj && !inTeam) return false;
+      }
+      return true;
+    });
+
+    const projectCounts = new Map();
+    for (const i of baseScoped) {
+      if (i.project) projectCounts.set(i.project, (projectCounts.get(i.project) ?? 0) + 1);
+    }
+    const effectiveProject =
+      this.project !== "all" && !busy && baseScoped.length > 0 && !projectCounts.has(this.project)
+        ? "all"
+        : this.project;
+    const topProjects = [...projectCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 7);
+
+    const filtered = baseScoped.filter((i) => {
+      if (effectiveProject !== "all" && i.project !== effectiveProject) return false;
+      if (this.dueOnly && !i.dueDate) return false;
+      if (needle && !`${i.identifier} ${i.title} ${i.project ?? ""} ${i.team} ${i.state}`.toLowerCase().includes(needle)) {
+        return false;
+      }
+      return true;
+    });
+
+    const hasActiveFilter =
+      effectiveWs !== "all" ||
+      effectiveProject !== "all" ||
+      this.dueOnly ||
+      Boolean(needle) ||
+      effectiveRepoScope === "space";
+
+    const liveMatches = matchLivePanes(sourceIssues, allSpaces, allPanes, config);
+    const activeCols = COLUMNS;
+
+    const chip = (id, label, active, onClick, iconName = null, tooltip = null) => {
+      const chipSurface = active ? p.selected : p.raised;
+      const baseRole = active ? p.fg : p.muted;
+      const chipInk = p.ink(baseRole, chipSurface);
+      const hoverInk = p.ink(baseRole, p.hover);
+      return h_flex()
+        .id(id)
+        .h(24)
+        .px(8)
+        .gap(4.5)
+        .flex_none()
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .text_size(11)
+        .bg(chipSurface)
+        .text_color(chipInk)
+        .hover((s) => s.bg(p.hover).text_color(hoverInk))
+        .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+        .on_click((_e, cx) => {
+          onClick(cx);
+          cx.notify();
+        })
+        .when(Boolean(iconName), (el) => el.child(icon(iconName, 11, p.ink(active ? p.accent : p.dim, chipSurface))))
+        .child(label);
+    };
+
+    const refreshSvg = icon("refresh", 13, busy ? p.accent : p.muted);
+
+    return v_flex()
+      .id("linear-board")
+      .size_full()
+      .min_h(0)
+      .bg(p.canvas)
+      .text_color(p.fg)
+      .text_size(12.5)
+      .track_focus(this.focusHandle)
+      .on_key_down((e, cx) => {
+        if (e.keystroke === "escape") {
+          if (this.focusedInput) {
+            this.searchInput.blur();
+            this.focusHandle.focus();
+            cx.notify();
+          } else if (this.expandedIssueId) {
+            this.expandedIssueId = null;
+            cx.notify();
+          } else {
+            closeOverlay(props()?.overlay);
+          }
+        }
+      })
+      .child(
+        h_flex()
+          .h(46)
+          .flex_none()
+          .px(16)
+          .gap(8)
+          .items_center()
+          .bg(p.chrome)
+          .border_b(1)
+          .border_color(p.border)
+          .child(icon("linear", 15, p.accent))
+          .child(div().text_size(14).font_semibold().child("Linear Board"))
+          .child(
+            div()
+              .px(6)
+              .py(1)
+              .rounded(5)
+              .border_1()
+              .border_color(p.border)
+              .bg(p.raised)
+              .text_size(10.5)
+              .text_color(p.ink(p.muted, p.raised))
+              .tooltip(
+                Object.values(metas ?? {}).some((m) => m?.issuesTruncated)
+                  ? "Showing first 1,000 open issues per workspace"
+                  : "Filtered issues",
+              )
+              .child(`${filtered.length}${Object.values(metas ?? {}).some((m) => m?.issuesTruncated) ? "+" : ""}`),
+          )
+          .when(wsKeys.length > 1, (el) =>
+            el.child(
+              h_flex()
+                .gap(4)
+                .child(chip("bws-all", "All orgs", effectiveWs === "all", () => { this.ws = "all"; this.project = "all"; this.colLimit = 100; }, "layers"))
+                .children(
+                  wsKeys.map((wk) =>
+                    chip(`bws-${wk}`, metas[wk]?.label ?? wk, effectiveWs === wk, () => {
+                      this.ws = wk;
+                      this.project = "all";
+                      this.colLimit = 100;
+                    }),
+                  ),
+                ),
+            ),
+          )
+          .when(hasSpaceMatch, (el) =>
+            el.child(
+              chip(
+                "bscope",
+                effectiveRepoScope === "space" ? `This space · ${spaceScope.label}` : "This space",
+                effectiveRepoScope === "space",
+                () => { this.repoScope = this.repoScope === "space" ? "all" : "space"; },
+                "git-branch",
+                `Auto-filter to the Linear Project/Team linked to your active Herdr space (${spaceScope.label})`,
+              ),
+            ),
+          )
+          .child(
+            chip("bdue", "Due only", this.dueOnly, () => {
+              this.dueOnly = !this.dueOnly;
+            }, "calendar"),
+          )
+          .child(div().flex_1())
+          .child(
+            h_flex()
+              .w(210)
+              .h(27)
+              .px(8.5)
+              .gap(6)
+              .items_center()
+              .rounded(7)
+              .border_1()
+              .border_color(p.border)
+              .bg(p.input)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(icon("search", 12, this.text.trim() ? p.accent : p.dim))
+              .child(div().flex_1().h_full().child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(p.fg)))
+              .when(Boolean(this.text), (el) =>
+                el.child(
+                  div()
+                    .id("bclear-search")
+                    .size(16)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(4)
+                    .cursor_pointer()
+                    .on_click((_e, cx) => {
+                      this.searchInput.set_value("");
+                      this.text = "";
+                      cx.notify();
+                    })
+                    .child(icon("x", 10.5, p.muted)),
+                ),
+              ),
+          )
+          .child(
+            div()
+              .id("brefresh")
+              .size(26)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .cursor_pointer()
+              .bg(p.raised)
+              .hover((s) => s.bg(p.hover))
+              .tooltip("Refresh Linear issues")
+              .on_click((_e, cx) => {
+                const liveBus = getBus();
+                if (liveBus.actions?.refresh) liveBus.actions.refresh();
+                else this.fetchStandalone(cx);
+              })
+              .child(busy ? refreshSvg.spin(900) : refreshSvg),
+          )
+          .child(
+            div()
+              .id("bclose")
+              .size(26)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .cursor_pointer()
+              .bg(p.raised)
+              .hover((s) => s.bg(p.hover))
+              .tooltip("Close board (Esc)")
+              .on_click(() => closeOverlay(props()?.overlay))
+              .child(icon("x", 13, p.muted)),
+          ),
+      )
+      .when(Boolean(this.standaloneError || (hasLivePanel ? bus?.error : null)), (errEl) => {
+        const bannerMsg = this.standaloneError || (hasLivePanel ? bus?.error : null) || "";
+        return errEl.child(
+          h_flex()
+            .flex_none()
+            .px(16)
+            .py(6)
+            .gap(8)
+            .items_center()
+            .bg(p.tintBg(p.danger, p.isDark ? 0.14 : 0.1, p.bg))
+            .border_b(1)
+            .border_color(p.border)
+            .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.tintInk(p.danger, p.isDark ? 0.14 : 0.1, p.bg)).child(bannerMsg))
+            .when(Boolean(this.standaloneError), (dismissEl) =>
+              dismissEl.child(
+                div()
+                  .id("bdismiss-err")
+                  .size(18)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(4)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(p.hover))
+                  .on_click((_e, cx) => {
+                    this.standaloneError = null;
+                    cx.notify();
+                  })
+                  .child(icon("x", 10.5, p.muted)),
+              ),
+            ),
+        );
+      })
+      .when(topProjects.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .px(16)
+            .py(7)
+            .gap(5)
+            .flex_wrap()
+            .items_center()
+            .bg(p.bg)
+            .border_b(1)
+            .border_color(p.border)
+            .child(
+              h_flex()
+                .gap(4)
+                .items_center()
+                .text_size(10.5)
+                .text_color(p.dim)
+                .child(icon("folder", 11.5, p.dim))
+                .child("Projects:"),
+            )
+            .child(chip("bproj-all", `All (${baseScoped.length})`, effectiveProject === "all", () => { this.project = "all"; }))
+            .children(
+              topProjects.map(([name, cnt], idx) =>
+                chip(`bproj-${idx}`, `${name} (${cnt})`, effectiveProject === name, () => {
+                  this.project = effectiveProject === name ? "all" : name;
+                }, "folder"),
+              ),
+            ),
+        ),
+      )
+      .child(
+        h_flex()
+          .flex_1()
+          .min_h(0)
+          .p(12)
+          .gap(10)
+          .children(
+            activeCols.map((col) => {
+              const items = filtered.filter(col.match);
+              const maxColItems = this.colLimit || 100;
+              const visibleItems = items.slice(0, maxColItems);
+              const colIconColor = p.stateColor(col.stateType, col.stateName || "", p.raised);
+              const errMsg = this.standaloneError || (hasLivePanel ? bus?.error : null);
+              return v_flex()
+                .flex_1()
+                .min_w(0)
+                .h_full()
+                .min_h(0)
+                .rounded(10)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.raised)
+                .child(
+                  h_flex()
+                    .h(34)
+                    .flex_none()
+                    .px(11)
+                    .gap(6)
+                    .items_center()
+                    .border_b(1)
+                    .border_color(p.border)
+                    .child(icon(col.icon, 13, colIconColor))
+                    .child(div().font_medium().text_size(11.5).text_color(p.ink(p.fg, p.raised)).child(col.title))
+                    .child(div().flex_1())
+                    .child(div().text_size(10.5).text_color(p.ink(p.dim, p.raised)).child(`${items.length}`)),
+                )
+                .child(
+                  div()
+                    .flex_1()
+                    .min_h(0)
+                    .relative()
+                    .child(
+                      v_flex()
+                        .id(`bcol-${col.id}`)
+                        .absolute()
+                        .inset_0()
+                        .overflow_y_scroll()
+                        .track_scroll(this.colScrolls[col.id])
+                        .px(8)
+                        .py(10)
+                        .gap(7)
+                        .children(
+                          visibleItems.map((item) =>
+                            this.renderCard(item, metas, liveMatches.get(item.id) ?? null, today, p),
+                          ),
+                        )
+                        .when(items.length > visibleItems.length, (moreEl) =>
+                          moreEl.child(
+                            h_flex()
+                              .id(`bmore-${col.id}`)
+                              .h(26)
+                              .px(8)
+                              .flex_none()
+                              .items_center()
+                              .justify_center()
+                              .rounded(6)
+                              .cursor_pointer()
+                              .border_1()
+                              .border_color(p.border)
+                              .bg(p.bg)
+                              .text_size(10.5)
+                              .text_color(p.accent)
+                              .hover((s) => s.bg(p.hover))
+                              .on_click((_e, cx) => {
+                                this.colLimit = maxColItems + 100;
+                                cx.notify();
+                              })
+                              .child(`Showing ${visibleItems.length} of ${items.length} — Load more`),
+                          ),
+                        )
+                        .when(!items.length, (emptyEl) =>
+                          emptyEl.child(
+                            v_flex()
+                              .p(10)
+                              .gap(6)
+                              .items_start()
+                              .child(
+                                div()
+                                  .text_size(11)
+                                  .text_color(errMsg ? p.danger : p.ink(p.dim, p.raised))
+                                  .child(errMsg || "No issues"),
+                              )
+                              .when(filtered.length === 0 && sourceIssues.length > 0 && hasActiveFilter, (rstEl) =>
+                                rstEl.child(
+                                  h_flex()
+                                    .id(`breset-${col.id}`)
+                                    .h(22)
+                                    .px(8)
+                                    .gap(4)
+                                    .items_center()
+                                    .rounded(5)
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.bg)
+                                    .text_size(10)
+                                    .text_color(p.fg)
+                                    .hover((s) => s.bg(p.hover))
+                                    .on_click((_e, cx) => {
+                                      this.ws = "all";
+                                      this.project = "all";
+                                      this.repoScope = "all";
+                                      this.dueOnly = false;
+                                      this.text = "";
+                                      this.colLimit = 100;
+                                      this.searchInput.set_value("");
+                                      cx.notify();
+                                    })
+                                    .child(icon("layers", 10, p.accent))
+                                    .child("Reset filters"),
+                                ),
+                              ),
+                          ),
+                        ),
+                    )
+                    .child(Scrollbar.vertical(`bcol-${col.id}`).absolute().inset_0()),
+                );
+            }),
+          ),
+      );
+  }
+}

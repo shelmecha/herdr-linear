@@ -1,0 +1,3314 @@
+// Native Herdr Linear workspace: docked sidebar list, in-app issue detail & Markdown inspector,
+// inline state/priority/project/due+reminder pickers, threaded comments, + New Issue form,
+// live Herdr branch/tab matching, native toast due reminders, Kanban board sync, and live Themmey sync.
+
+import { View, div, svg } from "gpui-kit";
+import {
+  v_flex,
+  h_flex,
+  InputState,
+  Input,
+  TextareaState,
+  Textarea,
+  Scrollbar,
+  ScrollHandle,
+  TextView,
+} from "gpui-base";
+import {
+  spaces,
+  panes,
+  terminals,
+  focused,
+  exec,
+  hc,
+  theme,
+  home,
+  appHome,
+  readTextFile,
+  nextCommand,
+  openOverlay,
+  closeOverlay,
+  props,
+  checking,
+  window,
+  shared,
+  setShared,
+  notify,
+  run,
+  layout,
+  settings,
+} from "herdr";
+import {
+  PRIORITIES,
+  isValidEnvVarName,
+  buildPwshEnvLookupArgs,
+  parseConfig,
+  parseEnvKeyFromDotenv,
+  repoOptions,
+  fetchWorkspaceBundle,
+  fetchIssueDetail,
+  updateIssueFields,
+  setIssueDueAndReminder,
+  createLinearIssue,
+  postIssueComment,
+  serializeCache,
+  hydrateCache,
+  normPath,
+} from "./api.js";
+import {
+  STATUSES,
+  GROUP_MODES,
+  DUE_PRESETS,
+  stateIconName,
+  priorityIconName,
+  todayIso,
+  isValidIsoDate,
+  presetDueDate,
+  localNineAmReminderIso,
+  pruneReminders,
+  reconcileRefreshedIssues,
+  shortDate,
+  dueInfo,
+  ago,
+  urgentIssues,
+  buildDailyToastPayload,
+  scopeForFolder,
+  resolveRepoForIssue,
+  projectsForScope,
+  filterIssues,
+  groupIssues,
+  matchLiveHerdrTargets,
+  formatTerminalBrief,
+} from "./model.js";
+import { themmeyPalette } from "./themmey.js";
+import { openUrl } from "./open.js";
+
+const REFRESH_MS = 90_000;
+const CACHE_KEY = "herdr.linear.cache.v1";
+const PREFS_KEY = "herdr.linear.prefs.v1";
+const REMINDERS_KEY = "herdr.linear.reminders.v1";
+const DRAFT_PREFIX = "herdr.linear.commentDraft.";
+const TOAST_PREFIX = "herdr.linear.toasted.";
+const BUS_SYM = Symbol.for("herdr.linear.bus.v2");
+
+const NO_KEY =
+  "No Linear API key found in LINEAR_API_KEY or ~/.config/herdr-app/linear.json.";
+
+function mergeDetailComments(fetched = [], existing = []) {
+  const byId = new Map();
+  for (const c of fetched) {
+    if (c?.id) byId.set(c.id, c);
+  }
+  for (const c of existing) {
+    if (c?.id && !byId.has(c.id)) byId.set(c.id, c);
+  }
+  return [...byId.values()].sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")));
+}
+
+function makeScheduleTimeout(cx) {
+  if (checking() || !cx?.timer?.after) return null;
+  return (ms, onTimeout) => {
+    const task = cx.timer.after(ms, () => onTimeout());
+    return () => {
+      try {
+        task?.cancel?.();
+      } catch {}
+    };
+  };
+}
+
+const icon = (name, size = 12, color = null) => {
+  const el = svg(`mods/linear/icons/${name}.svg`).size(size).flex_none();
+  return color ? el.text_color(color) : el;
+};
+
+function getBus() {
+  const b = (globalThis[BUS_SYM] ??= {
+    issues: [],
+    metas: {},
+    config: { repos: {}, projects: {}, repoChoices: [], worktreeRoot: "" },
+    workspaceIds: [],
+    ws: "personal",
+    project: "all",
+    repoScope: "all",
+    loading: false,
+    error: null,
+    ready: false,
+    owner: null,
+    instances: new Map(),
+    listeners: new Set(),
+    actions: null,
+  });
+  if (!(b.instances instanceof Map)) b.instances = new Map();
+  return b;
+}
+
+function readStorage(key) {
+  if (checking() || typeof localStorage === "undefined") return null;
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key, value) {
+  if (checking() || typeof localStorage === "undefined") return;
+  try {
+    if (value == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function readEnvVar(varNames = ["LINEAR_API_KEY"]) {
+  const valid = varNames.map((v) => String(v ?? "").trim()).filter(isValidEnvVarName);
+  if (!valid.length) return null;
+  const win = window()?.platform === "windows";
+  if (win) {
+    const args = buildPwshEnvLookupArgs(valid);
+    if (!args) return null;
+    for (const shell of ["pwsh", "powershell"]) {
+      const r = await exec(shell, args, { timeout: 6_000 }).catch(() => null);
+      if (r?.code === 0 && r.stdout.trim()) return r.stdout.trim();
+      if (r?.code === 0) return null;
+    }
+    return null;
+  }
+  const r = await exec(
+    "sh",
+    [
+      "-c",
+      'for n in "$@"; do v=$(printenv "$n" 2>/dev/null || true); if [ -n "$v" ]; then printf %s "$v"; exit 0; fi; done',
+      "--",
+      ...valid,
+    ],
+    { timeout: 6_000 },
+  ).catch(() => null);
+  return r?.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+}
+
+async function loadWorkspacesAndConfig() {
+  const h = home();
+  const text = await readTextFile(`${appHome()}/linear.json`).catch(() => null);
+  const config = parseConfig(text, h);
+  const keys = {};
+  const labels = {};
+
+  for (const [wsId, spec] of Object.entries(config.workspaces ?? {})) {
+    let k = spec.apiKey;
+    if (!k && spec.dotenv) {
+      const dotenvText = await readTextFile(spec.dotenv).catch(() => null);
+      k = parseEnvKeyFromDotenv(dotenvText, spec.envVar || "LINEAR_API_KEY");
+    }
+    if (!k && spec.envVar) k = await readEnvVar([spec.envVar]);
+    if (k && !Object.values(keys).includes(k)) {
+      keys[wsId] = k;
+      labels[wsId] = spec.label;
+    }
+  }
+
+  if (!Object.keys(keys).length) {
+    const defaultKey = config.apiKey || (await readEnvVar(["LINEAR_API_KEY"]));
+    if (defaultKey) {
+      keys.personal = defaultKey;
+      labels.personal = labels.personal || "Personal";
+    }
+  }
+
+  return { config, keys, labels };
+}
+
+function activeLocation() {
+  const allSpaces = spaces();
+  const allPanes = panes();
+  const space = allSpaces.find((s) => s.active) ?? allSpaces[0] ?? null;
+  const f = focused();
+  const pane = f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
+  const activeTab = space?.tabs?.find((t) => t.active) ?? null;
+  const tabPane = activeTab
+    ? (allPanes.find((p) => p.tab === activeTab.id && p.terminal) ?? allPanes.find((p) => p.tab === activeTab.id))
+    : null;
+  const on =
+    f?.pane === null
+      ? f.terminal?.includes("/")
+        ? f.terminal.split("/")[0]
+        : null
+      : (space?.machine ?? null);
+  const cwd = pane?.cwd || f?.cwd || tabPane?.cwd || space?.folder || "";
+  const terminalId = f?.shown || f?.terminal || pane?.terminal || tabPane?.terminal || null;
+  return { cwd, on, terminalId, space, allSpaces, allPanes };
+}
+
+export default class Linear extends View {
+  init(_props, cx) {
+    this.alive = true;
+    this.issues = [];
+    this.metas = {};
+    this.labels = {};
+    this.workspaceKeys = new Map();
+    this.config = { repos: {}, projects: {}, repoChoices: [] };
+    this.remindersByIssue = {};
+
+    this.mode = "list"; // "list" | "detail" | "create"
+    this.ws = "personal";
+    this.status = "todo";
+    this.groupBy = "none";
+    this.repoScope = "all"; // "all" | "space"
+    this.project = "all";
+    this.projectMenuOpen = false;
+    this.collapsedGroups = {};
+    this.text = "";
+    this.selectedIdx = 0;
+    this.rowLimit = 200;
+
+    // Detail view state
+    this.detailIssueId = null;
+    this.detailReqSeq = 0;
+    this.detailPicker = null; // null | "state" | "priority" | "project" | "due"
+    this.detailComments = [];
+    this.detailLoading = false;
+    this.detailRev = 0;
+    this.copiedTag = null;
+    this.suppressDraftSync = false;
+
+    // Create view state
+    this.createWs = "personal";
+    this.createTeamId = null;
+    this.createStateId = null;
+    this.createPriority = 0;
+    this.createProjectId = null;
+    this.createDueDate = null;
+    this.createDuePreset = null;
+    this.createAssignMe = true;
+    this.createPicker = null; // null | "state" | "priority" | "project"
+    this.creatingSeq = null;
+    this.createSessionSeq = 0;
+
+    this.generation = 0;
+    this.mutationSeq = 0;
+    this.issueTouchSeq = new Map();
+    this.lastFetchedAt = 0;
+    this.lastAttemptAt = 0;
+    this.wasVisible = true;
+    this.loading = false;
+    this.localOverrides = new Map();
+    this.busyIssueIds = new Set();
+    this.completingIds = new Set();
+    this.postingCommentIds = new Set();
+    this.error = null;
+    this.focusedInputs = new Set();
+
+    // Retained GPUI handles (MUST be created before checking() guard and never in render())
+    this.focusHandle = cx.focus_handle();
+    this.listScroll = ScrollHandle.new();
+    this.detailScroll = ScrollHandle.new();
+    this.createScroll = ScrollHandle.new();
+    this.projectScroll = ScrollHandle.new();
+
+    this.searchInput = InputState.new({ placeholder: "Search id, title, label…" });
+    this.customDueInput = InputState.new({ placeholder: "YYYY-MM-DD" });
+    this.commentInput = TextareaState.new({ placeholder: "Add comment… (Cmd/Ctrl+Enter)", rows: 3 });
+    this.commentInput.set_auto_grow(2, 6);
+
+    this.newTitleInput = InputState.new({ placeholder: "Issue title" });
+    this.newDescInput = TextareaState.new({ placeholder: "Markdown description (optional)", rows: 4 });
+    this.newDescInput.set_auto_grow(3, 8);
+    this.newDueInput = InputState.new({ placeholder: "YYYY-MM-DD" });
+
+    const trackInput = (name, state) => {
+      state.on("focus", () => {
+        this.focusedInputs.add(name);
+      });
+      state.on("blur", () => {
+        this.focusedInputs.delete(name);
+      });
+    };
+    trackInput("search", this.searchInput);
+    trackInput("customDue", this.customDueInput);
+    trackInput("comment", this.commentInput);
+    trackInput("newTitle", this.newTitleInput);
+    trackInput("newDesc", this.newDescInput);
+    trackInput("newDue", this.newDueInput);
+    this.allInputStates = [
+      this.searchInput,
+      this.customDueInput,
+      this.commentInput,
+      this.newTitleInput,
+      this.newDescInput,
+      this.newDueInput,
+    ];
+
+    this.searchInput.on("change", (_e, cx) => {
+      this.text = this.searchInput.value();
+      this.selectedIdx = 0;
+      cx.notify();
+    });
+    this.customDueInput.on("submit", (_e, cx) => {
+      this.applyCustomDueInDetail(cx);
+    });
+    this.newDueInput.on("change", () => {
+      if (this.newDueInput.value().trim()) this.createDuePreset = null;
+    });
+    this.newDueInput.on("submit", (_e, cx) => {
+      const v = this.newDueInput.value().trim();
+      if (isValidIsoDate(v)) {
+        this.createDueDate = v;
+        this.createDuePreset = null;
+        this.createPicker = null;
+        cx.notify();
+      }
+    });
+    this.commentInput.on("change", () => {
+      if (!this.suppressDraftSync && this.detailIssueId) {
+        const val = this.commentInput.value();
+        writeStorage(`${DRAFT_PREFIX}${this.detailIssueId}`, val || null);
+      }
+    });
+    this.commentInput.on("submit", (e, cx) => {
+      if (e?.secondary) this.submitComment(cx);
+    });
+
+    if (checking()) return;
+
+    this.hydrateLocalState();
+    this.wasVisible = window()?.visible !== false;
+    this.bindBus(cx);
+    this.refresh(cx);
+
+    cx.timer.every(5_000, (cx) => {
+      if (!this.alive) return;
+      if (this.pruneExpiredReminders()) {
+        this.publishBus({ claim: true });
+        cx.notify();
+      }
+      const vis = window()?.visible !== false;
+      const becameVisible = vis && !this.wasVisible;
+      this.wasVisible = vis;
+      const lastCheck = Math.max(this.lastFetchedAt, this.lastAttemptAt);
+      const elapsed = Date.now() - lastCheck;
+      if (vis && !this.loading && (becameVisible ? elapsed > REFRESH_MS : elapsed >= REFRESH_MS)) {
+        this.refresh(cx);
+      }
+    });
+
+    cx.spawn(async (cx) => {
+      while (this.alive) {
+        const command = await nextCommand();
+        if (!this.alive) break;
+        if (command === "focus") {
+          this.focusHandle.focus();
+        } else if (command === "refresh") {
+          this.refresh(cx);
+        } else if (command === "new") {
+          this.openCreateForm(cx);
+        } else if (command === "board") {
+          this.openBoard();
+        }
+        cx.notify();
+      }
+    });
+  }
+
+  close() {
+    this.alive = false;
+    const bus = getBus();
+    if (this.busListener) bus.listeners.delete(this.busListener);
+    bus.instances.delete(this);
+    if (bus.owner === this) {
+      if (bus.instances.size > 0) {
+        const [survivingInst, survivingActions] = [...bus.instances.entries()].pop();
+        bus.owner = survivingInst;
+        bus.actions = survivingActions;
+        survivingInst.publishBus?.();
+      } else {
+        bus.owner = null;
+        bus.actions = null;
+        bus.ready = false;
+        if (!checking()) {
+          for (const fn of bus.listeners) fn();
+        }
+      }
+    }
+    this.searchInput?.release();
+    this.customDueInput?.release();
+    this.commentInput?.release();
+    this.newTitleInput?.release();
+    this.newDescInput?.release();
+    this.newDueInput?.release();
+    this.listScroll?.release();
+    this.detailScroll?.release();
+    this.createScroll?.release();
+    this.projectScroll?.release();
+    this.focusHandle?.release();
+  }
+
+  hydrateLocalState() {
+    const rawRem = readStorage(REMINDERS_KEY);
+    if (rawRem) {
+      try {
+        const parsed = JSON.parse(rawRem);
+        const { next } = pruneReminders(parsed, Date.now());
+        this.remindersByIssue = next;
+      } catch {
+        // ignore corrupt reminder state
+      }
+    }
+    const cached = hydrateCache(readStorage(CACHE_KEY));
+    if (cached) {
+      this.issues = cached.issues.map((i) => {
+        const storedRem = this.remindersByIssue[i.id] ?? null;
+        const cachedRem = i.reminderAt && Date.parse(i.reminderAt) > Date.now() ? i.reminderAt : null;
+        return {
+          ...i,
+          reminderAt: storedRem ?? cachedRem,
+        };
+      });
+      this.metas = cached.metas;
+    }
+    const rawPrefs = readStorage(PREFS_KEY);
+    if (rawPrefs) {
+      try {
+        const p = JSON.parse(rawPrefs);
+        if (p.ws) this.ws = p.ws;
+        if (p.status) this.status = p.status;
+        if (p.groupBy) this.groupBy = p.groupBy;
+        if (p.repoScope) this.repoScope = p.repoScope;
+        if (p.collapsedGroups && typeof p.collapsedGroups === "object") {
+          this.collapsedGroups = p.collapsedGroups;
+        }
+      } catch {
+        // ignore corrupt prefs
+      }
+    }
+  }
+
+  pruneExpiredReminders() {
+    const { next, changed } = pruneReminders(this.remindersByIssue, Date.now());
+    if (!changed) return false;
+    this.remindersByIssue = next;
+    this.saveReminders();
+    const nowTs = Date.now();
+    this.issues = this.issues.map((i) => {
+      if (!i.reminderAt) return i;
+      if (Object.hasOwn(this.remindersByIssue, i.id) && this.remindersByIssue[i.id]) return i;
+      return Date.parse(i.reminderAt) > nowTs ? i : { ...i, reminderAt: null };
+    });
+    if (this.lastDetailIssue?.reminderAt && !Object.hasOwn(this.remindersByIssue, this.lastDetailIssue.id)) {
+      if (!(Date.parse(this.lastDetailIssue.reminderAt) > nowTs)) {
+        this.lastDetailIssue = { ...this.lastDetailIssue, reminderAt: null };
+      }
+    }
+    return true;
+  }
+
+  saveReminders() {
+    writeStorage(REMINDERS_KEY, JSON.stringify(this.remindersByIssue));
+  }
+
+  savePrefs() {
+    writeStorage(
+      PREFS_KEY,
+      JSON.stringify({
+        ws: this.ws,
+        status: this.status,
+        groupBy: this.groupBy,
+        repoScope: this.repoScope,
+        collapsedGroups: this.collapsedGroups,
+      }),
+    );
+  }
+
+  saveCache() {
+    writeStorage(CACHE_KEY, serializeCache({ metas: this.metas, issues: this.issues }));
+  }
+
+  bindBus(cx) {
+    const bus = getBus();
+    this.notifySelf = () => {
+      if (this.alive) cx.notify();
+    };
+    this.busListener = () => {
+      if (this.alive) cx.notify();
+    };
+    bus.listeners.add(this.busListener);
+    const myActions = {
+      refresh: () => this.refresh(cx),
+      startAgent: (issue) => this.startAgent(issue),
+      jumpToMatch: (match) => this.jumpToMatch(match),
+      inspectIssue: (issue) => {
+        const root = layout();
+        const panel = findNode(root, "panel");
+        const body = findNode(root, "panel-body");
+        if (body?.children?.some((c) => c.id === "linear")) {
+          if (body.active !== "linear") run("layout.select", { stack: "panel-body", child: "linear" });
+          if (panel?.hidden) run("layout.show", { id: "panel" });
+        }
+        this.openDetail(issue, cx);
+      },
+      mutateState: (issue, stateId) => this.mutateIssue(issue, { stateId }, "State updated", cx),
+      setWorkspace: (ws) => {
+        this.ws = ws;
+        this.project = "all";
+        this.selectedIdx = 0;
+        this.rowLimit = 200;
+        this.savePrefs();
+        this.publishBus({ claim: true });
+        cx.notify();
+      },
+    };
+    bus.instances.set(this, myActions);
+    bus.owner = this;
+    bus.actions = myActions;
+    this.publishBus({ claim: true });
+  }
+
+  syncPeersFromRefresh() {
+    if (checking()) return;
+    const bus = getBus();
+    const activeWsSet = new Set(this.activeWorkspaceIds());
+    for (const peer of bus.instances.keys()) {
+      if (peer === this || !peer?.alive) continue;
+      peer.config = this.config;
+      peer.labels = this.labels;
+      peer.workspaceKeys = new Map(this.workspaceKeys);
+      peer.metas = this.metas;
+      peer.issues = reconcileRefreshedIssues(this.issues, peer.localOverrides, Date.now(), 0, activeWsSet);
+      peer.lastFetchedAt = this.lastFetchedAt;
+      peer.lastAttemptAt = this.lastAttemptAt;
+      peer.error = this.error;
+      const peerBump = ++peer.mutationSeq;
+      for (const item of peer.issues) peer.issueTouchSeq.set(item.id, peerBump);
+      peer.detailRev++;
+      peer.notifySelf?.();
+    }
+  }
+
+  syncPeersFromPatch({ id, closed, merged, overrideEntry }) {
+    if (checking()) return;
+    const bus = getBus();
+    for (const peer of bus.instances.keys()) {
+      if (peer === this || !peer?.alive) continue;
+      const pSeq = ++peer.mutationSeq;
+      peer.issueTouchSeq.set(id, pSeq);
+      peer.remindersByIssue = { ...this.remindersByIssue };
+      peer.localOverrides.set(id, { ...overrideEntry, seq: pSeq });
+      if (closed) {
+        peer.issues = peer.issues.filter((i) => i.id !== id);
+        if (peer.detailIssueId === id) {
+          peer.detailIssueId = null;
+          peer.lastDetailIssue = null;
+          if (peer.mode === "detail") peer.mode = "list";
+        }
+      } else if (merged) {
+        const has = peer.issues.some((i) => i.id === id);
+        peer.issues = has ? peer.issues.map((i) => (i.id === id ? merged : i)) : [merged, ...peer.issues];
+        if (peer.detailIssueId === id) peer.lastDetailIssue = merged;
+      }
+      peer.detailRev++;
+      peer.notifySelf?.();
+    }
+  }
+
+  liveConfig() {
+    const wtDir = typeof settings === "function" ? normPath(settings()?.worktrees?.directory ?? "") : "";
+    return {
+      repos: this.config?.repos ?? {},
+      projects: this.config?.projects ?? {},
+      repoChoices: this.config?.repoChoices ?? [],
+      worktreeRoot: wtDir,
+    };
+  }
+
+  activeKeyFor(ws) {
+    return this.workspaceKeys.get(ws) ?? null;
+  }
+
+  activeWorkspaceIds() {
+    return [...this.workspaceKeys.keys()];
+  }
+
+  publishBus({ claim = false } = {}) {
+    if (checking()) return;
+    const bus = getBus();
+    if (claim && this.alive && bus.instances.has(this)) {
+      bus.owner = this;
+      bus.actions = bus.instances.get(this) ?? bus.actions;
+    }
+    if (bus.owner && bus.owner !== this && bus.owner.alive) return;
+    bus.issues = this.issues;
+    bus.metas = this.metas;
+    bus.config = this.liveConfig();
+    bus.workspaceIds = this.activeWorkspaceIds();
+    bus.ws = this.ws;
+    bus.project = this.project;
+    bus.repoScope = this.repoScope;
+    bus.loading = this.loading;
+    bus.error = this.error;
+    bus.ready = Boolean(this.alive && (this.lastFetchedAt > 0 || this.issues.length > 0));
+    for (const fn of bus.listeners) {
+      if (fn !== this.busListener) fn();
+    }
+  }
+
+  syncDueBadgeAndToast(issues) {
+    if (checking()) return;
+    const today = todayIso();
+    const urgent = urgentIssues(issues, today);
+    if ((shared("linear.dueToday") ?? 0) !== urgent.length) {
+      setShared("linear.dueToday", urgent.length);
+    }
+    if (urgent.length > 0) {
+      const toastKey = `${TOAST_PREFIX}${today}`;
+      if (!readStorage(toastKey)) {
+        const payload = buildDailyToastPayload(issues, today);
+        if (payload) {
+          writeStorage(toastKey, "1");
+          notify(payload);
+        }
+      }
+    }
+  }
+
+  refresh(cx) {
+    if (checking()) return;
+    const generation = ++this.generation;
+    const refreshStartSeq = this.mutationSeq;
+    this.lastAttemptAt = Date.now();
+    this.loading = true;
+    this.publishBus();
+    cx.spawn(async (cx) => {
+      try {
+        const { config, keys, labels } = await loadWorkspacesAndConfig();
+        if (generation !== this.generation || !this.alive) return;
+
+        const nextConfig = {
+          repos: config.repos ?? {},
+          projects: config.projects ?? {},
+          repoChoices: config.repoChoices ?? [],
+        };
+        if (config.error) throw new Error(config.error);
+        const entries = Object.entries(keys);
+        if (!entries.length) {
+          this.workspaceKeys.clear();
+          this.config = nextConfig;
+          this.labels = labels;
+          this.syncPeersFromRefresh();
+          throw new Error(NO_KEY);
+        }
+
+        const scheduleTimeout = makeScheduleTimeout(cx);
+        const settled = await Promise.allSettled(
+          entries.map(([wsKey, apiKey]) =>
+            fetchWorkspaceBundle(apiKey, wsKey, labels[wsKey] ?? null, fetch, scheduleTimeout).then((res) => ({
+              wsKey,
+              res,
+            })),
+          ),
+        );
+        if (generation !== this.generation || !this.alive) return;
+
+        // Commit workspace credentials & config atomically on this instance only for the winning generation.
+        this.config = nextConfig;
+        this.labels = labels;
+        this.workspaceKeys.clear();
+        for (const [k, v] of entries) this.workspaceKeys.set(k, v);
+        if (this.ws !== "all" && !this.workspaceKeys.has(this.ws)) this.ws = entries[0][0];
+
+        const fulfilled = [];
+        const errors = [];
+        for (let idx = 0; idx < settled.length; idx++) {
+          const item = settled[idx];
+          const wsId = entries[idx][0];
+          if (item.status === "fulfilled") {
+            fulfilled.push(item.value.res);
+          } else {
+            const msg = String(item.reason?.message ?? item.reason ?? "Failed");
+            errors.push(`${labels[wsId] ?? wsId}: ${msg}`);
+          }
+        }
+        if (!fulfilled.length) {
+          throw new Error(errors[0] || "Failed to load Linear workspaces");
+        }
+
+        this.pruneExpiredReminders();
+        const nextMetas = {};
+        const mergedIssues = [];
+        const activeWsSet = new Set();
+        for (const res of fulfilled) {
+          activeWsSet.add(res.meta.ws);
+          nextMetas[res.meta.ws] = res.meta;
+          for (const item of res.issues) {
+            mergedIssues.push({
+              ...item,
+              reminderAt: this.remindersByIssue[item.id] ?? null,
+            });
+          }
+        }
+        // Preserve previous cached issues/meta for any workspace that suffered a transient error
+        for (const [wsId] of entries) {
+          if (!activeWsSet.has(wsId) && this.metas[wsId]) {
+            activeWsSet.add(wsId);
+            nextMetas[wsId] = this.metas[wsId];
+            for (const prev of this.issues) {
+              if (prev.ws === wsId) mergedIssues.push(prev);
+            }
+          }
+        }
+
+        const reconciled = reconcileRefreshedIssues(
+          mergedIssues,
+          this.localOverrides,
+          Date.now(),
+          refreshStartSeq,
+          new Set(entries.map(([k]) => k)),
+        );
+        const bumpSeq = ++this.mutationSeq;
+        for (const item of reconciled) {
+          this.issueTouchSeq.set(item.id, bumpSeq);
+        }
+        this.metas = nextMetas;
+        this.issues = reconciled;
+        this.lastFetchedAt = Date.now();
+        this.error = errors.length ? errors.join(" · ") : null;
+        this.saveCache();
+        this.syncDueBadgeAndToast(reconciled);
+        this.syncPeersFromRefresh();
+      } catch (e) {
+        if (generation === this.generation) this.error = String(e.message ?? e);
+      } finally {
+        if (generation === this.generation) {
+          this.lastAttemptAt = Date.now();
+          this.loading = false;
+          this.publishBus({ claim: true });
+        }
+        if (this.alive) cx.notify();
+      }
+    });
+    if (cx?.phase?.() !== "render") cx.notify();
+  }
+
+  currentDetailIssue() {
+    if (!this.detailIssueId) return null;
+    return this.issues.find((i) => i.id === this.detailIssueId) ?? this.lastDetailIssue ?? null;
+  }
+
+  openDetail(issue, cx) {
+    const reqSeq = ++this.detailReqSeq;
+    const startTouch = this.issueTouchSeq.get(issue.id) ?? 0;
+    this.focusedInputs.clear();
+    this.mode = "detail";
+    this.detailIssueId = issue.id;
+    this.lastDetailIssue = issue;
+    this.detailPicker = null;
+    this.detailComments = [];
+    this.detailLoading = false;
+    this.detailRev++;
+    this.customDueInput.set_value(issue.dueDate ?? "");
+    this.suppressDraftSync = true;
+    this.commentInput.set_value(readStorage(`${DRAFT_PREFIX}${issue.id}`) ?? "");
+    this.suppressDraftSync = false;
+
+    if (checking()) return;
+    const apiKey = this.activeKeyFor(issue.ws);
+    if (!apiKey) {
+      cx.notify();
+      return;
+    }
+    this.detailLoading = true;
+    const targetId = issue.id;
+    cx.spawn(async (cx) => {
+      try {
+        const detail = await fetchIssueDetail(apiKey, targetId, fetch, makeScheduleTimeout(cx));
+        if (!this.alive || this.detailReqSeq !== reqSeq || this.detailIssueId !== targetId) return;
+        this.detailComments = mergeDetailComments(detail.comments, this.detailComments);
+        const touchedSinceStart = (this.issueTouchSeq.get(targetId) ?? 0) > startTouch;
+        if (detail.hasIssue) {
+          this.issues = this.issues.map((item) => {
+            if (item.id !== targetId) return item;
+            const serverOlder = Boolean(
+              detail.updatedAt && item.updatedAt && String(detail.updatedAt) < String(item.updatedAt),
+            );
+            const stale = touchedSinceStart || serverOlder;
+            return stale
+              ? item
+              : {
+                  ...item,
+                  description: detail.description,
+                  dueDate: detail.dueDate,
+                  snoozedUntilAt: detail.snoozedUntilAt,
+                };
+          });
+        }
+        if (this.lastDetailIssue?.id === targetId) {
+          this.lastDetailIssue = this.issues.find((x) => x.id === targetId) ?? this.lastDetailIssue;
+        }
+        this.detailRev++;
+        this.publishBus({ claim: true });
+      } catch (e) {
+        if (this.detailReqSeq === reqSeq && this.detailIssueId === targetId) {
+          this.error = String(e.message ?? e);
+        }
+      } finally {
+        if (this.detailReqSeq === reqSeq && this.detailIssueId === targetId) {
+          this.detailLoading = false;
+        }
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  openCreateForm(cx) {
+    this.createSessionSeq++;
+    const wsOrder = this.activeWorkspaceIds();
+    const defaultWs = this.ws !== "all" && this.activeKeyFor(this.ws) ? this.ws : (wsOrder[0] ?? "personal");
+    this.createWs = defaultWs;
+    const { cwd } = activeLocation();
+    const spaceScope = scopeForFolder(cwd, this.liveConfig(), this.issues, this.metas, defaultWs);
+    const teams = this.metas[defaultWs]?.teams ?? [];
+    const projects = this.metas[defaultWs]?.projects ?? [];
+    const matchedProj = spaceScope.projects.length
+      ? projects.find((pr) => spaceScope.projects.some((sp) => sp.toLowerCase() === pr.name.toLowerCase()))
+      : null;
+    const matchedTeam =
+      (matchedProj?.teamIds?.length ? teams.find((t) => matchedProj.teamIds.includes(t.id)) : null) ??
+      teams.find((t) => spaceScope.teams.includes(t.key.toUpperCase())) ??
+      teams[0] ??
+      null;
+    this.createTeamId = matchedTeam?.id ?? null;
+    this.createStateId = matchedTeam?.defaultTodoStateId ?? null;
+    this.createPriority = 0;
+    this.createProjectId = matchedProj?.id ?? null;
+    this.createDueDate = null;
+    this.createDuePreset = null;
+    this.createAssignMe = true;
+    this.createPicker = null;
+    this.newTitleInput.set_value("");
+    this.newDescInput.set_value("");
+    this.newDueInput.set_value("");
+    this.error = null;
+    this.focusedInputs.clear();
+    this.mode = "create";
+    cx.notify();
+  }
+
+  patchIssueInMemory(patched, { created = false, startSeq = this.mutationSeq, reminderUpdated = false } = {}) {
+    if (!patched) return;
+    const existingOverride = this.localOverrides.get(patched.id);
+    if (
+      existingOverride?.closed &&
+      (existingOverride.seq || 0) > startSeq &&
+      patched.stateType !== "completed" &&
+      patched.stateType !== "canceled"
+    ) {
+      // Never allow an older in-flight field edit to resurrect an issue that was subsequently closed!
+      return;
+    }
+    const seq = ++this.mutationSeq;
+    this.issueTouchSeq.set(patched.id, seq);
+    const isClosed = patched.stateType === "completed" || patched.stateType === "canceled";
+    let overrideEntry = null;
+    let merged = null;
+    if (isClosed) {
+      overrideEntry = { seq, until: Date.now() + 25_000, closed: true };
+      this.localOverrides.set(patched.id, overrideEntry);
+      this.issues = this.issues.filter((i) => i.id !== patched.id);
+      if (this.detailIssueId === patched.id) {
+        this.detailIssueId = null;
+        this.lastDetailIssue = null;
+        if (this.mode === "detail") this.mode = "list";
+      }
+    } else {
+      const existing = this.issues.find((i) => i.id === patched.id);
+      const explicitReminder = reminderUpdated || Boolean(patched.reminderMutated);
+      const nextReminderAt = explicitReminder
+        ? (patched.reminderAt ?? null)
+        : (this.remindersByIssue[patched.id] ?? existing?.reminderAt ?? patched.reminderAt ?? null);
+      merged = existing
+        ? {
+            ...existing,
+            ...patched,
+            description: patched.description ?? existing.description,
+            reminderAt: nextReminderAt,
+            parent: patched.parent ?? existing.parent,
+            children: patched.children?.length ? patched.children : (existing.children ?? []),
+            labels: patched.labels?.length ? patched.labels : (existing.labels ?? []),
+          }
+        : { ...patched, reminderAt: nextReminderAt };
+      overrideEntry = {
+        seq,
+        until: Date.now() + 15_000,
+        closed: false,
+        created,
+        patch: merged,
+      };
+      this.localOverrides.set(patched.id, overrideEntry);
+      this.issues = existing
+        ? this.issues.map((i) => (i.id === patched.id ? merged : i))
+        : [merged, ...this.issues];
+      if (this.detailIssueId === patched.id) {
+        this.lastDetailIssue = merged;
+      }
+    }
+    this.detailRev++;
+    this.saveCache();
+    this.syncDueBadgeAndToast(this.issues);
+    this.syncPeersFromPatch({ id: patched.id, closed: isClosed, merged, overrideEntry });
+    this.publishBus({ claim: true });
+  }
+
+  mutateIssue(issue, input, toastTitle, cx) {
+    if (checking() || this.busyIssueIds.has(issue.id)) return;
+    const apiKey = this.activeKeyFor(issue.ws);
+    if (!apiKey) return;
+    const targetId = issue.id;
+    const startSeq = this.mutationSeq;
+    this.busyIssueIds.add(targetId);
+    if (this.detailIssueId === targetId) this.detailPicker = null;
+    cx.spawn(async (cx) => {
+      try {
+        const updated = await updateIssueFields(
+          apiKey,
+          targetId,
+          input,
+          issue.ws,
+          this.metas[issue.ws],
+          fetch,
+          makeScheduleTimeout(cx),
+        );
+        if (updated) {
+          this.patchIssueInMemory(updated, { startSeq });
+          notify({
+            title: toastTitle,
+            body: `${updated.identifier} — ${updated.title}`,
+            level: "success",
+            timeout: 3500,
+          });
+        }
+      } catch (e) {
+        this.error = String(e.message ?? e);
+      } finally {
+        this.busyIssueIds.delete(targetId);
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  applyDuePresetInDetail(issue, presetId, cx) {
+    const iso = presetDueDate(presetId);
+    this.applyDueIsoInDetail(issue, iso, cx);
+  }
+
+  applyCustomDueInDetail(cx) {
+    const issue = this.currentDetailIssue();
+    if (!issue) return;
+    const raw = this.customDueInput.value().trim();
+    if (!raw) {
+      this.applyDueIsoInDetail(issue, null, cx);
+      return;
+    }
+    if (!isValidIsoDate(raw)) {
+      this.error = "Enter a valid YYYY-MM-DD date";
+      cx.notify();
+      return;
+    }
+    this.applyDueIsoInDetail(issue, raw, cx);
+  }
+
+  applyDueIsoInDetail(issue, dueDate, cx) {
+    if (checking() || this.busyIssueIds.has(issue.id)) return;
+    const apiKey = this.activeKeyFor(issue.ws);
+    if (!apiKey) return;
+    const targetId = issue.id;
+    const startSeq = this.mutationSeq;
+    const hadFutureReminder = Boolean(
+      this.remindersByIssue[targetId] && Date.parse(this.remindersByIssue[targetId]) > Date.now(),
+    );
+    const reminderAt = dueDate ? localNineAmReminderIso(dueDate) : null;
+    this.busyIssueIds.add(targetId);
+    if (this.detailIssueId === targetId) {
+      this.detailPicker = null;
+      this.customDueInput.set_value(dueDate ?? "");
+    }
+    cx.spawn(async (cx) => {
+      try {
+        const updated = await setIssueDueAndReminder(
+          apiKey,
+          targetId,
+          { dueDate, reminderAt },
+          issue.ws,
+          this.metas[issue.ws],
+          fetch,
+          makeScheduleTimeout(cx),
+        );
+        if (updated) {
+          if (dueDate && updated.reminderScheduled && reminderAt) {
+            this.remindersByIssue[targetId] = reminderAt;
+          } else {
+            delete this.remindersByIssue[targetId];
+          }
+          this.saveReminders();
+          this.patchIssueInMemory(updated, { startSeq, reminderUpdated: true });
+          if (updated.reminderWarning) {
+            this.error = updated.reminderWarning;
+            notify({
+              title: `Due ${shortDate(dueDate)} saved (reminder warning)`,
+              body: updated.reminderWarning,
+              level: "warning",
+              timeout: 5000,
+            });
+          } else {
+            this.error = null;
+            const title = !dueDate
+              ? "Due date cleared"
+              : updated.reminderScheduled
+                ? `Due ${shortDate(dueDate)} + 9:00 AM reminder`
+                : `Due ${shortDate(dueDate)} saved`;
+            const body =
+              !dueDate && hadFutureReminder
+                ? `${updated.identifier} — manage any prior reminder in Linear`
+                : `${updated.identifier} — ${updated.title}`;
+            notify({
+              title,
+              body,
+              level: "success",
+              timeout: 4500,
+            });
+          }
+        }
+      } catch (e) {
+        this.error = String(e.message ?? e);
+      } finally {
+        this.busyIssueIds.delete(targetId);
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  submitComment(cx) {
+    const issue = this.currentDetailIssue();
+    if (!issue || checking() || this.postingCommentIds.has(issue.id)) return;
+    const rawDraft = this.commentInput.value();
+    const body = rawDraft.trim();
+    if (!body) return;
+    const apiKey = this.activeKeyFor(issue.ws);
+    if (!apiKey) return;
+    const targetId = issue.id;
+    const targetIdent = issue.identifier;
+    this.postingCommentIds.add(targetId);
+    cx.spawn(async (cx) => {
+      try {
+        const created = await postIssueComment(apiKey, targetId, body, fetch, makeScheduleTimeout(cx));
+        if (this.detailIssueId === targetId) {
+          this.detailComments = mergeDetailComments(this.detailComments, [created]);
+          // Only clear composer & saved draft if the user hasn't started typing a new draft mid-flight.
+          if (this.commentInput.value() === rawDraft) {
+            this.suppressDraftSync = true;
+            this.commentInput.set_value("");
+            this.suppressDraftSync = false;
+            writeStorage(`${DRAFT_PREFIX}${targetId}`, null);
+          }
+          this.detailRev++;
+        } else if (readStorage(`${DRAFT_PREFIX}${targetId}`) === rawDraft) {
+          writeStorage(`${DRAFT_PREFIX}${targetId}`, null);
+        }
+        notify({ title: "Comment posted", body: targetIdent, level: "success", timeout: 3000 });
+      } catch (e) {
+        if (this.detailIssueId === targetId) this.error = String(e.message ?? e);
+      } finally {
+        this.postingCommentIds.delete(targetId);
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  resolveCreateSelection() {
+    const meta = this.metas?.[this.createWs];
+    const teams = meta?.teams ?? [];
+    const selectedTeam = teams.find((tm) => tm.id === this.createTeamId) ?? teams[0] ?? null;
+    const states = selectedTeam?.states ?? [];
+    const defaultStateId = selectedTeam?.defaultTodoStateId ?? states[0]?.id ?? null;
+    const selectedState =
+      (this.createStateId ? states.find((st) => st.id === this.createStateId) : null) ??
+      (defaultStateId ? states.find((st) => st.id === defaultStateId) : null) ??
+      states[0] ??
+      null;
+    const projects = (meta?.projects ?? []).filter(
+      (pr) => !pr.teamIds?.length || !selectedTeam || pr.teamIds.includes(selectedTeam.id),
+    );
+    const selectedProject =
+      (this.createProjectId ? projects.find((pr) => pr.id === this.createProjectId) : null) ?? null;
+    return { meta, teams, selectedTeam, states, selectedState, projects, selectedProject };
+  }
+
+  submitNewIssue(cx) {
+    const createSeq = this.createSessionSeq;
+    if (checking() || this.creatingSeq === createSeq) return;
+    const title = this.newTitleInput.value().trim();
+    if (!title) {
+      this.error = "Issue title is required";
+      cx.notify();
+      return;
+    }
+    const apiKey = this.activeKeyFor(this.createWs);
+    const { meta, selectedTeam: effectiveTeam, selectedState, selectedProject } = this.resolveCreateSelection();
+    if (!apiKey || !effectiveTeam?.id) {
+      this.error = "Select a Linear team first";
+      cx.notify();
+      return;
+    }
+    const customDue = this.newDueInput.value().trim();
+    const resolvedPresetDue = this.createDuePreset ? presetDueDate(this.createDuePreset) : this.createDueDate;
+    const dueDate = customDue ? (isValidIsoDate(customDue) ? customDue : null) : resolvedPresetDue;
+    if (customDue && !dueDate) {
+      this.error = "Custom due date must be YYYY-MM-DD";
+      cx.notify();
+      return;
+    }
+    const effectiveStateId = selectedState?.id ?? null;
+    const safeProjectId = selectedProject?.id ?? null;
+    const input = {
+      teamId: effectiveTeam.id,
+      title,
+      ...(this.newDescInput.value().trim() ? { description: this.newDescInput.value().trim() } : {}),
+      ...(effectiveStateId ? { stateId: effectiveStateId } : {}),
+      ...(this.createPriority > 0 ? { priority: this.createPriority } : {}),
+      ...(safeProjectId ? { projectId: safeProjectId } : {}),
+      ...(dueDate ? { dueDate } : {}),
+      ...(this.createAssignMe && meta?.viewerId ? { assigneeId: meta.viewerId } : {}),
+    };
+    const reminderAt = dueDate ? localNineAmReminderIso(dueDate) : null;
+    this.creatingSeq = createSeq;
+    this.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        const { issue: created, reminderWarning } = await createLinearIssue(
+          apiKey,
+          input,
+          reminderAt,
+          this.createWs,
+          meta,
+          fetch,
+          makeScheduleTimeout(cx),
+        );
+        if (created.reminderAt) {
+          this.remindersByIssue[created.id] = created.reminderAt;
+          this.saveReminders();
+        }
+        this.patchIssueInMemory(created, { created: true });
+        notify({
+          title: reminderWarning ? "Issue created (reminder warning)" : "Issue created",
+          body: reminderWarning || `${created.identifier} — ${created.title}`,
+          level: reminderWarning ? "warning" : "success",
+          timeout: 4500,
+        });
+        if (this.mode === "create" && this.createSessionSeq === createSeq) {
+          this.openDetail(created, cx);
+        }
+      } catch (e) {
+        if (this.mode === "create" && this.createSessionSeq === createSeq) {
+          this.error = String(e.message ?? e);
+        }
+      } finally {
+        if (this.creatingSeq === createSeq) {
+          this.creatingSeq = null;
+        }
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  completeIssue(issue, cx) {
+    if (checking() || !issue.doneStateId || this.busyIssueIds.has(issue.id)) return;
+    const apiKey = this.activeKeyFor(issue.ws);
+    if (!apiKey) return;
+    const targetId = issue.id;
+    const startSeq = this.mutationSeq;
+    this.busyIssueIds.add(targetId);
+    this.completingIds.add(targetId);
+    cx.spawn(async (cx) => {
+      try {
+        const updated = await updateIssueFields(
+          apiKey,
+          targetId,
+          { stateId: issue.doneStateId },
+          issue.ws,
+          this.metas[issue.ws],
+          fetch,
+          makeScheduleTimeout(cx),
+        );
+        this.patchIssueInMemory(
+          updated ?? { ...issue, stateId: issue.doneStateId, stateType: "completed" },
+          { startSeq },
+        );
+        notify({ title: "Marked Done", body: `${issue.identifier} — ${issue.title}`, level: "success", timeout: 3500 });
+      } catch (e) {
+        this.error = String(e.message ?? e);
+      } finally {
+        this.busyIssueIds.delete(targetId);
+        this.completingIds.delete(targetId);
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  startAgent(issue) {
+    if (checking()) return;
+    const { cwd, on, terminalId } = activeLocation();
+    const mapped = resolveRepoForIssue(issue, this.config);
+    const start = { cwd: mapped ?? cwd, on: mapped ? null : on };
+    openOverlay({
+      mod: "linear-agent",
+      kind: "dialog",
+      width: 480,
+      height: 660,
+      props: {
+        issue,
+        ...start,
+        terminalId,
+        repos: repoOptions(start, this.config?.repoChoices ?? []),
+      },
+    });
+  }
+
+  openBoard() {
+    if (checking()) return;
+    this.publishBus();
+    openOverlay({
+      mod: "linear-board",
+      kind: "dialog",
+      width: 1060,
+      height: 720,
+    });
+  }
+
+  jumpToMatch(match) {
+    if (checking() || !match) return;
+    if (match.spaceId) run("space.select", { id: match.spaceId });
+    if (match.tabId) run("tab.select", { id: match.tabId });
+    if (match.paneId) run("pane.focus", { pane: match.paneId });
+  }
+
+  sendToTerminal(issue, cx) {
+    if (checking()) return;
+    const { terminalId, allPanes } = activeLocation();
+    if (!terminalId) {
+      notify({ title: "No active terminal", body: "Focus or open a terminal tab first", level: "warning", timeout: 3500 });
+      return;
+    }
+    const targetProg =
+      allPanes.find((pn) => pn.terminal === terminalId)?.program ??
+      terminals().find((tm) => tm.address === terminalId || tm.id === terminalId)?.program ??
+      null;
+    if (!targetProg?.agent) {
+      notify({
+        title: "Agent terminal required",
+        body: "Focus an AI agent terminal (Claude, Codex, Gemini) or click Agent to launch one.",
+        level: "warning",
+        timeout: 4500,
+      });
+      return;
+    }
+    const brief = formatTerminalBrief(issue, this.detailComments);
+    cx.spawn(async () => {
+      const r = await hc(["send", "--", terminalId, brief]).catch(() => null);
+      if (r?.code === 0) {
+        notify({ title: "Sent to terminal", body: `${issue.identifier} -> ${terminalId}`, level: "success", timeout: 3000 });
+      } else {
+        notify({ title: "Could not send to terminal", body: r?.stderr?.trim() || terminalId, level: "error", timeout: 4000 });
+      }
+    });
+  }
+
+  copyText(text, label, cx) {
+    cx.write_to_clipboard(text);
+    this.copiedTag = label;
+    cx.notify();
+    if (!checking()) {
+      cx.timer.after(1400, (cx) => {
+        if (this.copiedTag === label) {
+          this.copiedTag = null;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  cycleWorkspace(cx) {
+    const wsSet = new Set([...this.activeWorkspaceIds(), ...this.issues.map((i) => i.ws).filter(Boolean)]);
+    const wsKeys = [...wsSet];
+    if (wsKeys.length < 2) return;
+    const order = [...wsKeys, "all"];
+    this.ws = order[(order.indexOf(this.ws) + 1) % order.length];
+    this.project = "all";
+    this.selectedIdx = 0;
+    this.rowLimit = 200;
+    this.savePrefs();
+    this.publishBus({ claim: true });
+    cx.notify();
+  }
+
+  cycleGroupBy(cx) {
+    const ids = GROUP_MODES.map((g) => g.id);
+    this.groupBy = ids[(ids.indexOf(this.groupBy) + 1) % ids.length];
+    this.savePrefs();
+    cx.notify();
+  }
+
+  handleKeyDown(e, visibleFlat, cx) {
+    if (this.focusedInputs.size > 0) {
+      if (e.keystroke === "escape") {
+        for (const st of this.allInputStates) st?.blur();
+        this.focusHandle.focus();
+        cx.notify();
+      }
+      return;
+    }
+    const k = e.keystroke;
+    if (k === "escape") {
+      if (this.projectMenuOpen) {
+        this.projectMenuOpen = false;
+        cx.notify();
+      } else if (this.detailPicker) {
+        this.detailPicker = null;
+        cx.notify();
+      } else if (this.createPicker) {
+        this.createPicker = null;
+        cx.notify();
+      } else if (this.mode !== "list") {
+        if (this.mode === "create") this.createSessionSeq++;
+        this.mode = "list";
+        cx.notify();
+      } else if (props()?.overlay) {
+        closeOverlay(props()?.overlay);
+      }
+      return;
+    }
+    if (this.mode === "list") {
+      const curIdx = visibleFlat.length > 0 ? Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1) : 0;
+      if ((k === "j" || k === "down") && visibleFlat.length > 0) {
+        this.selectedIdx = Math.min(visibleFlat.length - 1, curIdx + 1);
+        const target = visibleFlat[this.selectedIdx];
+        if (target) this.listScroll.scroll_to_item(target.childIndex);
+        cx.notify();
+      } else if ((k === "k" || k === "up") && visibleFlat.length > 0) {
+        this.selectedIdx = Math.max(0, curIdx - 1);
+        const target = visibleFlat[this.selectedIdx];
+        if (target) this.listScroll.scroll_to_item(target.childIndex);
+        cx.notify();
+      } else if (k === "enter" && visibleFlat[curIdx]) {
+        this.selectedIdx = curIdx;
+        this.openDetail(visibleFlat[curIdx].issue, cx);
+      } else if (k === "n") {
+        this.openCreateForm(cx);
+      } else if (k === "b") {
+        this.openBoard();
+      } else if (k === "g") {
+        this.cycleGroupBy(cx);
+      } else if (k === "r") {
+        this.refresh(cx);
+      }
+    }
+  }
+
+  headerIconBtn(id, iconEl, tooltip, onClick, p, active = false) {
+    return div()
+      .id(id)
+      .size(24)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .cursor_pointer()
+      .bg(active ? p.selected : p.chrome)
+      .text_color(active ? p.fg : p.muted)
+      .hover((s) => s.bg(p.hover).text_color(p.fg))
+      .accessibility_label(tooltip)
+      .tooltip(tooltip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        onClick(cx);
+        cx.notify();
+      })
+      .child(iconEl);
+  }
+
+  rowIconBtn(id, iconEl, tooltip, onClick, p) {
+    return div()
+      .id(id)
+      .size(20)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .cursor_pointer()
+      .border_1()
+      .border_color(p.border)
+      .text_color(p.muted)
+      .hover((s) => s.bg(p.raised).text_color(p.fg))
+      .accessibility_label(tooltip)
+      .tooltip(tooltip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        onClick(cx);
+        cx.notify();
+      })
+      .child(iconEl);
+  }
+
+  pillActionBtn(id, iconName, label, tooltip, onClick, p) {
+    return h_flex()
+      .id(id)
+      .flex_none()
+      .h(20)
+      .px(6)
+      .gap(4)
+      .items_center()
+      .rounded(5)
+      .cursor_pointer()
+      .border_1()
+      .border_color(p.border)
+      .text_size(10)
+      .text_color(p.muted)
+      .hover((s) => s.bg(p.raised).text_color(p.fg))
+      .accessibility_label(tooltip)
+      .tooltip(tooltip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        onClick(cx);
+      })
+      .child(icon(iconName, 10.5, p.muted))
+      .child(label);
+  }
+
+  dueBadge(issue, p) {
+    const info = dueInfo(issue.dueDate);
+    const hasFutureReminder = Boolean(issue.reminderAt && Date.parse(issue.reminderAt) > Date.now());
+    if (!info && !hasFutureReminder) return null;
+    const baseHex =
+      info?.kind === "overdue"
+        ? p.danger
+        : info?.kind === "today"
+          ? p.warning
+          : p.accent;
+    const bgHex = p.tintBg(baseHex);
+    const inkHex = p.tintInk(baseHex);
+    const text = info ? info.label : "Reminder";
+    const leadIcon = hasFutureReminder ? "bell" : "calendar";
+    return h_flex()
+      .flex_none()
+      .h(19)
+      .px(5.5)
+      .gap(3.5)
+      .items_center()
+      .rounded(5)
+      .border_1()
+      .border_color(p.border)
+      .bg(bgHex)
+      .text_size(9.5)
+      .text_color(inkHex)
+      .child(icon(leadIcon, 10, inkHex))
+      .child(text);
+  }
+
+  liveMatchPill(issue, match, p) {
+    if (!match) return null;
+    const st = match.status;
+    const isWorking = st === "working";
+    const baseHex =
+      isWorking
+        ? p.warning
+        : st === "blocked"
+          ? p.danger
+          : st === "done"
+            ? p.success
+            : p.accent;
+    const bgHex = p.tintBg(baseHex);
+    const inkHex = p.tintInk(baseHex);
+    const label =
+      isWorking
+        ? "Working"
+        : st === "blocked"
+          ? "Blocked"
+          : st === "done"
+            ? "Done"
+            : "Tab";
+    return h_flex()
+      .id(`live-${issue.id}`)
+      .flex_none()
+      .h(19)
+      .px(5.5)
+      .gap(4)
+      .items_center()
+      .rounded(5)
+      .cursor_pointer()
+      .border_1()
+      .border_color(p.border)
+      .bg(bgHex)
+      .text_size(9.5)
+      .text_color(inkHex)
+      .hover((s) => s.bg(p.hover))
+      .tooltip(`Jump to active Herdr tab (${match.tabName || match.branch || "open"})`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        this.jumpToMatch(match);
+      })
+      .when(isWorking, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(inkHex).spin(900)))
+      .when(!isWorking, (el) => el.child(icon("terminal", 10, inkHex)))
+      .child(label);
+  }
+
+  renderRow(issue, isSelected, match, p) {
+    const rowSurface = isSelected ? p.selected : p.bg;
+    const prioColor = p.priorityColor(issue.priority, rowSurface);
+    const stateColor = p.stateColor(issue.stateType, issue.state, rowSurface);
+    const stIcon = stateIconName(issue.stateType, issue.state);
+    const prIcon = priorityIconName(issue.priority);
+    const badge = this.dueBadge(issue, p);
+    const livePill = this.liveMatchPill(issue, match, p);
+    const doneBusy = this.completingIds.has(issue.id);
+
+    return v_flex()
+      .id(`issue-${issue.id}`)
+      .flex_none()
+      .px(9)
+      .py(7.5)
+      .gap(3.5)
+      .rounded(8)
+      .cursor_pointer()
+      .when(isSelected, (el) => el.bg(p.selected))
+      .hover((s) => s.bg(p.hover))
+      .on_click((_e, cx) => this.openDetail(issue, cx))
+      .child(
+        h_flex()
+          .gap(5)
+          .items_center()
+          .child(icon(stIcon, 13.5, stateColor))
+          .when(issue.priority > 0, (el) => el.child(icon(prIcon, 11.5, prioColor)))
+          .child(div().flex_none().text_size(11).font_medium().text_color(p.accent).child(issue.identifier))
+          .when(Boolean(badge), (e) => e.child(badge))
+          .when(Boolean(livePill), (e) => e.child(livePill))
+          .child(div().flex_1())
+          .child(this.rowIconBtn(`ext-${issue.id}`, icon("external", 10.5, p.muted), "Open in Linear browser", (cx) => openUrl(issue.url, cx), p))
+          .when(Boolean(issue.doneStateId), (e) =>
+            e.child(
+              this.rowIconBtn(
+                `done-${issue.id}`,
+                doneBusy ? icon("refresh", 10.5, p.warning).spin(900) : icon("check", 11, p.muted),
+                "Mark Done",
+                (cx) => this.completeIssue(issue, cx),
+                p,
+              ),
+            ),
+          )
+          .child(this.pillActionBtn(`agent-${issue.id}`, "bot", "Agent", "Start agent in worktree", () => this.startAgent(issue), p)),
+      )
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .pl(18)
+          .truncate()
+          .text_size(12)
+          .text_color(p.fg)
+          .child(issue.title),
+      )
+      .child(
+        h_flex()
+          .pl(18)
+          .gap(6)
+          .items_center()
+          .text_size(10.5)
+          .text_color(p.dim)
+          .child(div().flex_none().text_color(p.muted).child(issue.state))
+          .when(Boolean(issue.project) && this.groupBy !== "project", (e) =>
+            e.child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(3.5)
+                .items_center()
+                .child(icon("folder", 10, p.dim))
+                .child(div().flex_1().min_w(0).truncate().child(issue.project)),
+            ),
+          )
+          .when(!issue.project || this.groupBy === "project", (e) => e.child(div().flex_1()))
+          .when(Boolean(issue.children?.length), (e) =>
+            e.child(
+              h_flex()
+                .flex_none()
+                .gap(2.5)
+                .items_center()
+                .child(icon("git-branch", 10, p.dim))
+                .child(div().child(`${issue.children.length}`)),
+            ),
+          )
+          .child(div().flex_none().child(ago(issue.updatedAt))),
+      );
+  }
+
+  renderDetail(issue, liveMatch, p, bare) {
+    const meta = this.metas?.[issue.ws];
+    const teamMeta = meta?.teams?.find((tm) => tm.id === issue.teamId || tm.key === issue.team) ?? null;
+    const states = teamMeta?.states ?? [];
+    const projects = meta?.projects ?? [];
+    const prioObj = PRIORITIES.find((pr) => pr.value === (issue.priority ?? 0)) ?? PRIORITIES[0];
+    const prioColor = p.priorityColor(issue.priority, p.raised);
+    const stateColor = p.stateColor(issue.stateType, issue.state, p.raised);
+    const hasFutureReminder = Boolean(issue.reminderAt && Date.parse(issue.reminderAt) > Date.now());
+    const dueLabel = issue.dueDate ? `${shortDate(issue.dueDate)}${hasFutureReminder ? " · 9am" : ""}` : "Set due";
+    const { terminalId } = activeLocation();
+
+    const propChip = (id, iconName, iconColor, val, active, onClick, textColor = null) =>
+      h_flex()
+        .id(id)
+        .h(25)
+        .px(8)
+        .gap(5)
+        .flex_none()
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .border_1()
+        .border_color(p.border)
+        .bg(active ? p.selected : p.raised)
+        .hover((s) => s.bg(p.hover))
+        .on_click((_e, cx) => {
+          onClick(cx);
+          cx.notify();
+        })
+        .child(icon(iconName, 12, iconColor))
+        .child(div().text_size(10.5).text_color(textColor ?? p.fg).child(val));
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .child(
+        h_flex()
+          .h(bare ? 34 : 40)
+          .flex_none()
+          .px(10)
+          .gap(5)
+          .items_center()
+          .bg(p.chrome)
+          .border_b(1)
+          .border_color(p.border)
+          .child(
+            this.headerIconBtn(
+              "detail-back",
+              icon("back", 13.5, p.muted),
+              "Back to issues (Esc)",
+              (cx) => {
+                this.focusedInputs.clear();
+                this.mode = "list";
+                cx.notify();
+              },
+              p,
+            ),
+          )
+          .child(div().text_size(11.5).font_semibold().text_color(p.accent).child(issue.identifier))
+          .child(
+            this.headerIconBtn(
+              "detail-copy",
+              this.copiedTag === "id" ? icon("check", 12.5, p.success) : icon("copy", 12, p.muted),
+              "Copy issue identifier",
+              (cx) => this.copyText(issue.identifier, "id", cx),
+              p,
+            ),
+          )
+          .child(
+            this.headerIconBtn(
+              "detail-open",
+              icon("external", 12.5, p.muted),
+              "Open in Linear browser",
+              (cx) => openUrl(issue.url, cx),
+              p,
+            ),
+          )
+          .child(div().flex_1())
+          .when(Boolean(terminalId), (el) =>
+            el.child(this.pillActionBtn("detail-term", "terminal", "Term", "Send issue brief to active terminal", (cx) => this.sendToTerminal(issue, cx), p)),
+          )
+          .when(Boolean(liveMatch), (el) => el.child(this.liveMatchPill(issue, liveMatch, p)))
+          .child(this.pillActionBtn("detail-agent", "bot", "Agent", "Start agent in worktree", () => this.startAgent(issue), p))
+          .when(Boolean(props()?.overlay), (el) =>
+            el.child(
+              this.headerIconBtn(
+                "detail-overlay-close",
+                icon("x", 13.5, p.muted),
+                "Close Linear overlay",
+                () => closeOverlay(props()?.overlay),
+                p,
+              ),
+            ),
+          ),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_h(0)
+          .relative()
+          .child(
+            v_flex()
+              .id("linear-detail-scroll")
+              .absolute()
+              .inset_0()
+              .overflow_y_scroll()
+              .track_scroll(this.detailScroll)
+              .px(12)
+              .py(12)
+              .gap(11)
+              .child(
+                v_flex()
+                  .gap(5)
+                  .child(div().w_full().min_w(0).text_size(13.5).font_semibold().text_color(p.fg).child(issue.title))
+                  .child(
+                    h_flex()
+                      .flex_wrap()
+                      .gap(8)
+                      .items_center()
+                      .text_size(10.5)
+                      .text_color(p.dim)
+                      .child(
+                        h_flex()
+                          .gap(4)
+                          .items_center()
+                          .child(icon("layers", 10.5, p.dim))
+                          .child(div().child(`${meta?.label ?? issue.ws} · ${issue.teamName || issue.team}`)),
+                      )
+                      .when(Boolean(issue.assigneeName), (e) =>
+                        e.child(
+                          h_flex()
+                            .gap(3.5)
+                            .items_center()
+                            .child(icon("user", 10.5, p.dim))
+                            .child(div().child(issue.assigneeName)),
+                        ),
+                      )
+                      .when(Boolean(issue.branchName), (e) =>
+                        e.child(
+                          h_flex()
+                            .id("copy-branch")
+                            .gap(3.5)
+                            .items_center()
+                            .cursor_pointer()
+                            .text_color(p.muted)
+                            .hover((s) => s.text_color(p.fg))
+                            .tooltip("Click to copy git branch name")
+                            .on_click((_e, cx) => this.copyText(issue.branchName, "branch", cx))
+                            .child(icon(this.copiedTag === "branch" ? "check" : "git-branch", 10.5, this.copiedTag === "branch" ? p.success : p.dim))
+                            .child(div().truncate().max_w(180).child(this.copiedTag === "branch" ? "Copied branch" : issue.branchName)),
+                        ),
+                      ),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .flex_wrap()
+                  .gap(5)
+                  .child(
+                    propChip(
+                      "pick-state",
+                      stateIconName(issue.stateType, issue.state),
+                      stateColor,
+                      issue.state,
+                      this.detailPicker === "state",
+                      () => { this.detailPicker = this.detailPicker === "state" ? null : "state"; },
+                    ),
+                  )
+                  .child(
+                    propChip(
+                      "pick-prio",
+                      priorityIconName(issue.priority),
+                      prioColor,
+                      prioObj.short,
+                      this.detailPicker === "priority",
+                      () => { this.detailPicker = this.detailPicker === "priority" ? null : "priority"; },
+                    ),
+                  )
+                  .child(
+                    propChip(
+                      "pick-proj",
+                      "folder",
+                      p.muted,
+                      issue.project || "No project",
+                      this.detailPicker === "project",
+                      () => { this.detailPicker = this.detailPicker === "project" ? null : "project"; },
+                    ),
+                  )
+                  .child(
+                    propChip(
+                      "pick-due",
+                      hasFutureReminder ? "bell" : "calendar",
+                      issue.dueDate ? p.warning : p.muted,
+                      dueLabel,
+                      this.detailPicker === "due",
+                      () => { this.detailPicker = this.detailPicker === "due" ? null : "due"; },
+                      issue.dueDate ? p.warning : null,
+                    ),
+                  ),
+              )
+              .when(this.detailPicker === "state" && states.length > 0, (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .p(8)
+                    .gap(4)
+                    .rounded(8)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .children(
+                      states.map((st) =>
+                        h_flex()
+                          .id(`st-${st.id}`)
+                          .h(23)
+                          .px(7.5)
+                          .gap(4.5)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .bg(st.id === issue.stateId ? p.selected : p.bg)
+                          .hover((s) => s.bg(p.hover))
+                          .on_click((_e, cx) => this.mutateIssue(issue, { stateId: st.id }, "State updated", cx))
+                          .child(icon(stateIconName(st.type, st.name), 11.5, p.stateColor(st.type, st.name, p.bg)))
+                          .child(div().text_size(10.5).child(st.name)),
+                      ),
+                    ),
+                ),
+              )
+              .when(this.detailPicker === "priority", (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .p(8)
+                    .gap(4)
+                    .rounded(8)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .children(
+                      PRIORITIES.map((pr) =>
+                        h_flex()
+                          .id(`pr-${pr.value}`)
+                          .h(23)
+                          .px(8)
+                          .gap(5)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(pr.value === issue.priority ? p.selected : p.bg)
+                          .hover((s) => s.bg(p.hover))
+                          .on_click((_e, cx) => this.mutateIssue(issue, { priority: pr.value }, "Priority updated", cx))
+                          .child(icon(priorityIconName(pr.value), 11.5, p.priorityColor(pr.value, p.bg)))
+                          .child(pr.label),
+                      ),
+                    ),
+                ),
+              )
+              .when(this.detailPicker === "project", (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .p(8)
+                    .gap(4)
+                    .rounded(8)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .child(
+                      h_flex()
+                        .id("proj-clear")
+                        .h(23)
+                        .px(7.5)
+                        .gap(4)
+                        .items_center()
+                        .rounded(5)
+                        .cursor_pointer()
+                        .text_size(10.5)
+                        .bg(!issue.projectId ? p.selected : p.bg)
+                        .hover((s) => s.bg(p.hover))
+                        .on_click((_e, cx) => this.mutateIssue(issue, { projectId: null }, "Project cleared", cx))
+                        .child(icon("x", 10.5, p.dim))
+                        .child("No project"),
+                    )
+                    .children(
+                      projects.map((proj) =>
+                        h_flex()
+                          .id(`proj-set-${proj.id}`)
+                          .h(23)
+                          .px(7.5)
+                          .gap(4)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(proj.id === issue.projectId ? p.selected : p.bg)
+                          .hover((s) => s.bg(p.hover))
+                          .on_click((_e, cx) => this.mutateIssue(issue, { projectId: proj.id }, "Project updated", cx))
+                          .child(icon("folder", 10.5, p.muted))
+                          .child(proj.name),
+                      ),
+                    ),
+                ),
+              )
+              .when(this.detailPicker === "due", (el) =>
+                el.child(
+                  v_flex()
+                    .p(9)
+                    .gap(7)
+                    .rounded(8)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .child(
+                      h_flex()
+                        .gap(5)
+                        .items_center()
+                        .text_size(10)
+                        .text_color(p.muted)
+                        .child(icon("bell", 11, p.warning))
+                        .child("Sets Linear dueDate + 9:00 AM Linear reminder (when future):"),
+                    )
+                    .child(
+                      h_flex()
+                        .flex_wrap()
+                        .gap(4)
+                        .children(
+                          DUE_PRESETS.map((pr) =>
+                            h_flex()
+                              .id(`due-preset-${pr.id}`)
+                              .h(23)
+                              .px(7.5)
+                              .gap(4)
+                              .items_center()
+                              .rounded(5)
+                              .cursor_pointer()
+                              .text_size(10.5)
+                              .bg(p.bg)
+                              .hover((s) => s.bg(p.hover))
+                              .on_click((_e, cx) => this.applyDuePresetInDetail(issue, pr.id, cx))
+                              .child(icon(pr.id === "clear" ? "x" : "calendar", 10.5, p.muted))
+                              .child(pr.label),
+                          ),
+                        ),
+                    )
+                    .child(
+                      h_flex()
+                        .gap(5)
+                        .items_center()
+                        .child(
+                          h_flex()
+                            .flex_1()
+                            .h(26)
+                            .px(8)
+                            .gap(5)
+                            .items_center()
+                            .rounded(5)
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.input)
+                            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                            .child(icon("calendar", 11.5, p.dim))
+                            .child(div().flex_1().h_full().child(Input.new(this.customDueInput).h_full().text_size(11).text_color(p.fg))),
+                        )
+                        .child(
+                          h_flex()
+                            .id("due-apply-btn")
+                            .h(26)
+                            .px(10)
+                            .gap(4)
+                            .flex_none()
+                            .items_center()
+                            .rounded(5)
+                            .cursor_pointer()
+                            .bg(p.ctaBg)
+                            .text_color(p.ctaFg)
+                            .text_size(10.5)
+                            .font_medium()
+                            .on_click((_e, cx) => this.applyCustomDueInDetail(cx))
+                            .child(icon("bell", 11, p.ctaFg))
+                            .child("Schedule"),
+                        ),
+                    ),
+                ),
+              )
+              .when(Boolean(issue.labels?.length), (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .gap(4)
+                    .children(
+                      issue.labels.map((lb) => {
+                        const lbHex = p.labelColor(lb.color);
+                        const lbBg = p.tintBg(lbHex, p.isDark ? 0.14 : 0.1);
+                        const lbInk = p.tintInk(lbHex, p.isDark ? 0.14 : 0.1);
+                        return h_flex()
+                          .px(6.5)
+                          .py(1.5)
+                          .gap(4)
+                          .items_center()
+                          .rounded(5)
+                          .border_1()
+                          .border_color(p.border)
+                          .bg(lbBg)
+                          .text_size(10)
+                          .text_color(lbInk)
+                          .child(div().size(5.5).rounded_full().bg(lbInk))
+                          .child(lb.name);
+                      }),
+                    ),
+                ),
+              )
+              .when(Boolean(issue.parent) || Boolean(issue.children?.length), (el) =>
+                el.child(
+                  v_flex()
+                    .p(8)
+                    .gap(5)
+                    .rounded(8)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .when(Boolean(issue.parent), (pEl) =>
+                      pEl.child(
+                        h_flex()
+                          .gap(5)
+                          .items_center()
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .on_click((_e, cx) => {
+                            const found = this.issues.find((x) => x.id === issue.parent.id);
+                            if (found) this.openDetail(found, cx);
+                            else openUrl(issue.parent.url, cx);
+                          })
+                          .child(icon("git-branch", 11, p.dim))
+                          .child(div().text_color(p.dim).child("Parent:"))
+                          .child(div().text_color(p.accent).child(issue.parent.identifier))
+                          .child(div().flex_1().min_w(0).truncate().text_color(p.muted).child(issue.parent.title)),
+                      ),
+                    )
+                    .children(
+                      (issue.children ?? []).map((ch) =>
+                        h_flex()
+                          .id(`sub-${ch.id}`)
+                          .gap(5)
+                          .items_center()
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .on_click((_e, cx) => {
+                            const found = this.issues.find((x) => x.id === ch.id);
+                            if (found) this.openDetail(found, cx);
+                            else openUrl(ch.url, cx);
+                          })
+                          .child(icon(stateIconName(ch.stateType, ch.state), 11, p.stateColor(ch.stateType, ch.state, p.raised)))
+                          .child(div().text_color(p.accent).child(ch.identifier))
+                          .child(div().flex_1().min_w(0).truncate().text_color(p.muted).child(ch.title)),
+                      ),
+                    ),
+                ),
+              )
+              .child(
+                v_flex()
+                  .p(9)
+                  .gap(6)
+                  .rounded(8)
+                  .border_1()
+                  .border_color(p.border)
+                  .bg(p.raised)
+                  .child(div().text_size(10.5).font_medium().text_color(p.ink(p.dim, p.raised)).child("Description"))
+                  .when(Boolean(issue.description?.trim()), (el) =>
+                    el.child(
+                      div()
+                        .w_full()
+                        .min_w(0)
+                        .child(
+                          TextView.markdown(`desc-${issue.id}-${this.detailRev}-${p.key}`, issue.description)
+                            .raw_html(false)
+                            .on_link_click((url, cx) => openUrl(url, cx)),
+                        ),
+                    ),
+                  )
+                  .when(!issue.description?.trim(), (el) =>
+                    el.child(
+                      div()
+                        .text_size(11)
+                        .text_color(p.ink(p.dim, p.raised))
+                        .child(this.detailLoading ? "Loading description…" : "No description."),
+                    ),
+                  ),
+              )
+              .child(
+                v_flex()
+                  .gap(7)
+                  .child(
+                    h_flex()
+                      .gap(5)
+                      .items_center()
+                      .child(icon("message-square", 12, p.muted))
+                      .child(
+                        div()
+                          .text_size(11)
+                          .font_medium()
+                          .text_color(p.muted)
+                          .child(
+                            `Comments (${this.detailComments.length})${
+                              this.detailComments.length > 100 ? " · latest 100 shown" : ""
+                            }${this.detailLoading ? " · loading…" : ""}`,
+                          ),
+                      ),
+                  )
+                  .children(
+                    this.detailComments.slice(-100).map((c, idx) =>
+                      v_flex()
+                        .p(8)
+                        .gap(4)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.raised)
+                        .child(
+                          h_flex()
+                            .gap(4)
+                            .items_center()
+                            .child(icon("user", 10.5, p.dim))
+                            .child(div().text_size(10.5).font_medium().text_color(p.fg).child(c.author))
+                            .child(div().flex_1())
+                            .child(div().text_size(10).text_color(p.dim).child(ago(c.createdAt))),
+                        )
+                        .child(
+                          div()
+                            .w_full()
+                            .min_w(0)
+                            .child(
+                              TextView.markdown(`cmt-${c.id}-${idx}-${this.detailRev}-${p.key}`, c.body)
+                                .raw_html(false)
+                                .on_link_click((url, cx) => openUrl(url, cx)),
+                            ),
+                        ),
+                    ),
+                  )
+                  .child(
+                    v_flex()
+                      .gap(6)
+                      .child(
+                        div()
+                          .px(9)
+                          .py(7)
+                          .rounded(8)
+                          .border_1()
+                          .border_color(p.border)
+                          .bg(p.input)
+                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                          .child(Textarea.new(this.commentInput).w_full().text_size(11.5).text_color(p.fg)),
+                      )
+                      .child(
+                        h_flex()
+                          .items_center()
+                          .child(div().flex_1().text_size(10.5).text_color(p.danger).truncate().child(this.error ?? ""))
+                          .child(
+                            h_flex()
+                              .id("post-comment-btn")
+                              .h(26)
+                              .px(10)
+                              .gap(5)
+                              .flex_none()
+                              .items_center()
+                              .rounded(6)
+                              .cursor_pointer()
+                              .bg(p.ctaBg)
+                              .text_color(p.ctaFg)
+                              .text_size(11)
+                              .font_medium()
+                              .on_click((_e, cx) => this.submitComment(cx))
+                              .child(icon("send", 11, p.ctaFg))
+                              .child(this.postingCommentIds.has(issue.id) ? "Saving…" : "Post comment"),
+                          ),
+                      ),
+                  ),
+              ),
+          )
+          .child(Scrollbar.vertical("linear-detail-scroll").absolute().inset_0()),
+      );
+  }
+
+  renderCreateForm(p, bare) {
+    const wsKeys = this.activeWorkspaceIds();
+    const { meta, teams, selectedTeam, states, selectedState, projects, selectedProject } = this.resolveCreateSelection();
+    const prioObj = PRIORITIES.find((pr) => pr.value === this.createPriority) ?? PRIORITIES[0];
+    const prioColor = p.priorityColor(this.createPriority, p.raised);
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .child(
+        h_flex()
+          .h(bare ? 34 : 40)
+          .flex_none()
+          .px(10)
+          .gap(6)
+          .items_center()
+          .bg(p.chrome)
+          .border_b(1)
+          .border_color(p.border)
+          .child(
+            this.headerIconBtn(
+              "create-back",
+              icon("back", 13.5, p.muted),
+              "Cancel (Esc)",
+              (cx) => {
+                this.createSessionSeq++;
+                this.focusedInputs.clear();
+                this.mode = "list";
+                cx.notify();
+              },
+              p,
+            ),
+          )
+          .child(icon("plus", 13.5, p.accent))
+          .child(div().font_semibold().text_size(12.5).child("New Linear Issue"))
+          .child(div().flex_1())
+          .when(Boolean(props()?.overlay), (el) =>
+            el.child(
+              this.headerIconBtn(
+                "create-overlay-close",
+                icon("x", 13.5, p.muted),
+                "Close Linear overlay",
+                () => closeOverlay(props()?.overlay),
+                p,
+              ),
+            ),
+          ),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_h(0)
+          .relative()
+          .child(
+            v_flex()
+              .id("linear-create-scroll")
+              .absolute()
+              .inset_0()
+              .overflow_y_scroll()
+              .track_scroll(this.createScroll)
+              .px(12)
+              .py(12)
+              .gap(11)
+              .when(wsKeys.length > 1, (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .gap(4)
+                    .children(
+                      wsKeys.map((wk) =>
+                        h_flex()
+                          .id(`cws-${wk}`)
+                          .h(24)
+                          .px(8)
+                          .gap(4)
+                          .items_center()
+                          .rounded(6)
+                          .cursor_pointer()
+                          .text_size(11)
+                          .bg(this.createWs === wk ? p.selected : p.raised)
+                          .on_click((_e, cx) => {
+                            this.createWs = wk;
+                            const firstTeam = this.metas?.[wk]?.teams?.[0] ?? null;
+                            this.createTeamId = firstTeam?.id ?? null;
+                            this.createStateId = firstTeam?.defaultTodoStateId ?? null;
+                            this.createProjectId = null;
+                            cx.notify();
+                          })
+                          .child(icon("layers", 11, p.muted))
+                          .child(this.metas?.[wk]?.label ?? wk),
+                      ),
+                    ),
+                ),
+              )
+              .child(
+                v_flex()
+                  .gap(5)
+                  .child(div().text_size(10.5).text_color(p.dim).child("Team"))
+                  .child(
+                    h_flex()
+                      .flex_wrap()
+                      .gap(4)
+                      .children(
+                        teams.map((tm) =>
+                          div()
+                            .id(`cteam-${tm.id}`)
+                            .h(24)
+                            .px(8)
+                            .flex()
+                            .items_center()
+                            .rounded(6)
+                            .cursor_pointer()
+                            .text_size(11)
+                            .bg(selectedTeam?.id === tm.id ? p.selected : p.raised)
+                            .on_click((_e, cx) => {
+                              this.createTeamId = tm.id;
+                              this.createStateId = tm.defaultTodoStateId;
+                              if (this.createProjectId) {
+                                const curProj = (meta?.projects ?? []).find((pr) => pr.id === this.createProjectId);
+                                if (!curProj || (curProj.teamIds?.length && !curProj.teamIds.includes(tm.id))) {
+                                  this.createProjectId = null;
+                                }
+                              }
+                              cx.notify();
+                            })
+                            .child(`${tm.key} · ${tm.name}`),
+                        ),
+                      ),
+                  ),
+              )
+              .child(
+                v_flex()
+                  .gap(5)
+                  .child(div().text_size(10.5).text_color(p.dim).child("Title"))
+                  .child(
+                    div()
+                      .h(29)
+                      .px(9)
+                      .flex()
+                      .items_center()
+                      .rounded(7)
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.input)
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .child(Input.new(this.newTitleInput).h_full().text_size(12).text_color(p.fg)),
+                  ),
+              )
+              .child(
+                v_flex()
+                  .gap(5)
+                  .child(div().text_size(10.5).text_color(p.dim).child("Description"))
+                  .child(
+                    div()
+                      .px(9)
+                      .py(7)
+                      .rounded(7)
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.input)
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .child(Textarea.new(this.newDescInput).w_full().text_size(11.5).text_color(p.fg)),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .flex_wrap()
+                  .gap(5)
+                  .child(
+                    h_flex()
+                      .id("cpick-state")
+                      .h(24)
+                      .px(8)
+                      .gap(4.5)
+                      .items_center()
+                      .rounded(6)
+                      .cursor_pointer()
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.raised)
+                      .text_size(10.5)
+                      .on_click((_e, cx) => {
+                        this.createPicker = this.createPicker === "state" ? null : "state";
+                        cx.notify();
+                      })
+                      .child(icon(stateIconName(selectedState?.type, selectedState?.name), 11.5, p.stateColor(selectedState?.type, selectedState?.name, p.raised)))
+                      .child(selectedState?.name ?? "Default"),
+                  )
+                  .child(
+                    h_flex()
+                      .id("cpick-prio")
+                      .h(24)
+                      .px(8)
+                      .gap(4.5)
+                      .items_center()
+                      .rounded(6)
+                      .cursor_pointer()
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.raised)
+                      .text_size(10.5)
+                      .on_click((_e, cx) => {
+                        this.createPicker = this.createPicker === "priority" ? null : "priority";
+                        cx.notify();
+                      })
+                      .child(icon(priorityIconName(this.createPriority), 11.5, prioColor))
+                      .child(prioObj.short),
+                  )
+                  .child(
+                    h_flex()
+                      .id("cpick-proj")
+                      .h(24)
+                      .px(8)
+                      .gap(4.5)
+                      .items_center()
+                      .rounded(6)
+                      .cursor_pointer()
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.raised)
+                      .text_size(10.5)
+                      .on_click((_e, cx) => {
+                        this.createPicker = this.createPicker === "project" ? null : "project";
+                        cx.notify();
+                      })
+                      .child(icon("folder", 11.5, p.muted))
+                      .child(selectedProject?.name ?? "No project"),
+                  )
+                  .child(
+                    h_flex()
+                      .id("cpick-assign")
+                      .h(24)
+                      .px(8)
+                      .gap(4.5)
+                      .items_center()
+                      .rounded(6)
+                      .cursor_pointer()
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(this.createAssignMe ? p.selected : p.raised)
+                      .text_size(10.5)
+                      .on_click((_e, cx) => {
+                        this.createAssignMe = !this.createAssignMe;
+                        cx.notify();
+                      })
+                      .child(icon(this.createAssignMe ? "check" : "user", 11, this.createAssignMe ? p.accent : p.muted))
+                      .child(this.createAssignMe ? "Assign to me" : "Unassigned"),
+                  ),
+              )
+              .when(this.createPicker === "state", (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .p(7)
+                    .gap(4)
+                    .rounded(7)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .children(
+                      states.map((st) =>
+                        h_flex()
+                          .id(`cst-${st.id}`)
+                          .h(23)
+                          .px(7.5)
+                          .gap(4)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(this.createStateId === st.id ? p.selected : p.bg)
+                          .on_click((_e, cx) => {
+                            this.createStateId = st.id;
+                            this.createPicker = null;
+                            cx.notify();
+                          })
+                          .child(icon(stateIconName(st.type, st.name), 11, p.stateColor(st.type, st.name, p.bg)))
+                          .child(st.name),
+                      ),
+                    ),
+                ),
+              )
+              .when(this.createPicker === "priority", (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .p(7)
+                    .gap(4)
+                    .rounded(7)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .children(
+                      PRIORITIES.map((pr) =>
+                        h_flex()
+                          .id(`cpr-${pr.value}`)
+                          .h(23)
+                          .px(7.5)
+                          .gap(4.5)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(this.createPriority === pr.value ? p.selected : p.bg)
+                          .on_click((_e, cx) => {
+                            this.createPriority = pr.value;
+                            this.createPicker = null;
+                            cx.notify();
+                          })
+                          .child(icon(priorityIconName(pr.value), 11, p.priorityColor(pr.value, p.bg)))
+                          .child(pr.label),
+                      ),
+                    ),
+                ),
+              )
+              .when(this.createPicker === "project", (el) =>
+                el.child(
+                  h_flex()
+                    .flex_wrap()
+                    .p(7)
+                    .gap(4)
+                    .rounded(7)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.raised)
+                    .child(
+                      h_flex()
+                        .id("cproj-none")
+                        .h(23)
+                        .px(7.5)
+                        .gap(4)
+                        .items_center()
+                        .rounded(5)
+                        .cursor_pointer()
+                        .text_size(10.5)
+                        .bg(!this.createProjectId ? p.selected : p.bg)
+                        .on_click((_e, cx) => {
+                          this.createProjectId = null;
+                          this.createPicker = null;
+                          cx.notify();
+                        })
+                        .child(icon("x", 10.5, p.dim))
+                        .child("No project"),
+                    )
+                    .children(
+                      projects.map((proj) =>
+                        h_flex()
+                          .id(`cproj-${proj.id}`)
+                          .h(23)
+                          .px(7.5)
+                          .gap(4)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(this.createProjectId === proj.id ? p.selected : p.bg)
+                          .on_click((_e, cx) => {
+                            this.createProjectId = proj.id;
+                            this.createPicker = null;
+                            cx.notify();
+                          })
+                          .child(icon("folder", 10.5, p.muted))
+                          .child(proj.name),
+                      ),
+                    ),
+                ),
+              )
+              .child(
+                v_flex()
+                  .gap(6)
+                  .child(
+                    h_flex()
+                      .gap(4)
+                      .items_center()
+                      .text_size(10.5)
+                      .text_color(p.dim)
+                      .child(
+                        icon(
+                          "bell",
+                          11,
+                          (this.newDueInput.value().trim() ||
+                            (this.createDuePreset ? presetDueDate(this.createDuePreset) : this.createDueDate))
+                            ? p.warning
+                            : p.dim,
+                        ),
+                      )
+                      .child(
+                        (() => {
+                          const liveCreateDue =
+                            this.newDueInput.value().trim() ||
+                            (this.createDuePreset ? presetDueDate(this.createDuePreset) : this.createDueDate);
+                          return `Due & 9:00 AM Reminder: ${liveCreateDue ? shortDate(liveCreateDue) : "None"}`;
+                        })(),
+                      ),
+                  )
+                  .child(
+                    h_flex()
+                      .flex_wrap()
+                      .gap(4)
+                      .children(
+                        DUE_PRESETS.map((pr) => {
+                          const hasCustomText = Boolean(this.newDueInput.value().trim());
+                          const selected =
+                            pr.id === "clear"
+                              ? !hasCustomText && !this.createDuePreset && !this.createDueDate
+                              : !hasCustomText && this.createDuePreset === pr.id;
+                          return h_flex()
+                            .id(`cdue-${pr.id}`)
+                            .h(23)
+                            .px(7.5)
+                            .gap(4)
+                            .items_center()
+                            .rounded(5)
+                            .cursor_pointer()
+                            .text_size(10.5)
+                            .bg(selected ? p.selected : p.raised)
+                            .on_click((_e, cx) => {
+                              if (pr.id === "clear") {
+                                this.createDuePreset = null;
+                                this.createDueDate = null;
+                              } else {
+                                this.createDuePreset = pr.id;
+                                this.createDueDate = presetDueDate(pr.id);
+                              }
+                              this.newDueInput.set_value("");
+                              cx.notify();
+                            })
+                            .child(icon(pr.id === "clear" ? "x" : "calendar", 10.5, p.muted))
+                            .child(pr.label);
+                        }),
+                      ),
+                  )
+                  .child(
+                    h_flex()
+                      .h(27)
+                      .px(8)
+                      .gap(5)
+                      .items_center()
+                      .rounded(7)
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.input)
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .child(icon("calendar", 11.5, p.dim))
+                      .child(div().flex_1().h_full().child(Input.new(this.newDueInput).h_full().text_size(11).text_color(p.fg))),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(div().flex_1().text_size(10.5).text_color(p.danger).truncate().child(this.error ?? ""))
+                  .child(
+                    h_flex()
+                      .id("create-submit-btn")
+                      .h(29)
+                      .px(12)
+                      .gap(5)
+                      .flex_none()
+                      .items_center()
+                      .rounded(7)
+                      .cursor_pointer()
+                      .bg(p.ctaBg)
+                      .text_color(p.ctaFg)
+                      .text_size(11.5)
+                      .font_medium()
+                      .on_click((_e, cx) => this.submitNewIssue(cx))
+                      .child(icon("plus", 12, p.ctaFg))
+                      .child(this.creatingSeq === this.createSessionSeq ? "Creating…" : "Create issue"),
+                  ),
+              ),
+          )
+          .child(Scrollbar.vertical("linear-create-scroll").absolute().inset_0()),
+      );
+  }
+
+  emptyText() {
+    if (this.error) return this.error;
+    if (this.loading) return "Loading Linear…";
+    return this.issues.length ? "No issues match this filter" : "No open issues";
+  }
+
+  render(_cx) {
+    const p = themmeyPalette(theme());
+    const bare = Boolean(props()?.bare);
+    const liveCfg = this.liveConfig();
+
+    const availableWsSet = new Set([
+      ...this.activeWorkspaceIds(),
+      ...this.issues.map((i) => i.ws).filter(Boolean),
+    ]);
+    const wsKeys = [...availableWsSet];
+    const effectiveWs = this.ws === "all" || availableWsSet.has(this.ws) ? this.ws : "all";
+
+    const { cwd, allSpaces, allPanes } = activeLocation();
+    const spaceScope = scopeForFolder(cwd, liveCfg, this.issues, this.metas, effectiveWs);
+    const hasSpaceMatch = Boolean(spaceScope.label);
+    const effectiveRepoScope = this.repoScope === "space" && hasSpaceMatch ? "space" : "all";
+    const liveMatches = matchLiveHerdrTargets(this.issues, allSpaces, allPanes, liveCfg);
+
+    const detailIssue = this.currentDetailIssue();
+    const scopedBase = filterIssues(this.issues, {
+      status: "all",
+      text: "",
+      ws: effectiveWs,
+      project: "all",
+      repoScope: effectiveRepoScope,
+      repoTeams: spaceScope.teams,
+      repoProjects: spaceScope.projects,
+    });
+    const dueCount = scopedBase.filter((i) => Boolean(i.dueDate)).length;
+    const { projects, ungroupedCount } = projectsForScope(this.issues, this.metas, {
+      ws: effectiveWs,
+      repoScope: effectiveRepoScope,
+      repoTeams: spaceScope.teams,
+      repoProjects: spaceScope.projects,
+    });
+
+    const effectiveProject =
+      this.project !== "all" &&
+      this.project !== "__none__" &&
+      !this.loading &&
+      this.issues.length > 0 &&
+      !projects.some((pr) => pr.name === this.project)
+        ? "all"
+        : this.project;
+
+    const filtered = filterIssues(this.issues, {
+      status: this.status,
+      text: this.text,
+      ws: effectiveWs,
+      project: effectiveProject,
+      repoScope: effectiveRepoScope,
+      repoTeams: spaceScope.teams,
+      repoProjects: spaceScope.projects,
+    });
+    const groups = groupIssues(filtered, this.groupBy);
+
+    // Cap rendered issue rows per frame so GPUI QuickJS never hits instruction budget on huge orgs.
+    const maxRows = Math.max(this.rowLimit || 200, (this.selectedIdx || 0) + 20);
+    const visibleFlat = [];
+    let previewChildCount = 0;
+    let totalUncappedRows = 0;
+    for (const grp of groups) {
+      const collapsed = Boolean(grp.label && this.collapsedGroups[grp.key]);
+      if (!collapsed) totalUncappedRows += grp.issues.length;
+      if (visibleFlat.length >= maxRows) continue;
+      if (grp.label) previewChildCount++;
+      if (!collapsed) {
+        for (const issue of grp.issues) {
+          if (visibleFlat.length >= maxRows) break;
+          visibleFlat.push({ issue, childIndex: previewChildCount++ });
+        }
+      }
+    }
+    const clampedSelectedIdx =
+      visibleFlat.length > 0 ? Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1) : 0;
+
+    const wsLabel =
+      effectiveWs === "all"
+        ? "All orgs"
+        : (this.metas?.[effectiveWs]?.label ??
+          this.labels?.[effectiveWs] ??
+          (effectiveWs === "personal" ? "Personal" : effectiveWs));
+    const groupLabel = GROUP_MODES.find((g) => g.id === this.groupBy)?.label ?? "Flat";
+    const projLabel =
+      effectiveProject === "all"
+        ? "All projects"
+        : effectiveProject === "__none__"
+          ? "No project"
+          : effectiveProject;
+    const anyTruncated = Object.values(this.metas ?? {}).some((m) => m?.issuesTruncated);
+
+    const root = v_flex()
+      .id("linear")
+      .size_full()
+      .min_h(0)
+      .track_focus(this.focusHandle)
+      .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, cx))
+      .when(!bare, (el) => el.rounded(10).overflow_hidden().border_1().border_color(p.border))
+      .bg(p.bg)
+      .text_color(p.fg)
+      .text_size(12.5);
+
+    if (this.mode === "detail" && detailIssue) {
+      return root.child(this.renderDetail(detailIssue, liveMatches.get(detailIssue.id) ?? null, p, bare));
+    }
+    if (this.mode === "create") {
+      return root.child(this.renderCreateForm(p, bare));
+    }
+
+    const listChildren = [];
+    let flatCursor = 0;
+    for (const grp of groups) {
+      if (flatCursor >= maxRows) break;
+      const collapsed = Boolean(grp.label && this.collapsedGroups[grp.key]);
+      if (grp.label) {
+        const isStateGrp = grp.key.startsWith("state:");
+        const grpIconName = isStateGrp ? stateIconName(grp.stateType, grp.label) : "folder";
+        const grpIconColor = isStateGrp ? p.stateColor(grp.stateType, grp.label) : p.muted;
+        listChildren.push(
+          h_flex()
+            .id(`grp-${grp.key}`)
+            .h(26)
+            .px(7)
+            .gap(5)
+            .flex_none()
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .hover((s) => s.bg(p.hover))
+            .on_click((_e, cx) => {
+              this.collapsedGroups = { ...this.collapsedGroups, [grp.key]: !collapsed };
+              this.savePrefs();
+              cx.notify();
+            })
+            .child(icon(collapsed ? "chevron-right" : "chevron-down", 11.5, p.dim))
+            .child(icon(grpIconName, 12, grpIconColor))
+            .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(p.muted).child(grp.label))
+            .child(div().text_size(10).text_color(p.dim).child(`${grp.issues.length}`)),
+        );
+      }
+      if (!collapsed) {
+        for (const issue of grp.issues) {
+          if (flatCursor >= maxRows) break;
+          const idx = flatCursor++;
+          listChildren.push(
+            this.renderRow(issue, idx === clampedSelectedIdx, liveMatches.get(issue.id) ?? null, p),
+          );
+        }
+      }
+    }
+    if (totalUncappedRows > flatCursor) {
+      listChildren.push(
+        h_flex()
+          .id("linear-load-more")
+          .h(28)
+          .px(10)
+          .gap(6)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(6)
+          .cursor_pointer()
+          .border_1()
+          .border_color(p.border)
+          .bg(p.raised)
+          .text_size(11)
+          .text_color(p.accent)
+          .hover((s) => s.bg(p.hover))
+          .on_click((_e, cx) => {
+            this.rowLimit = maxRows + 200;
+            cx.notify();
+          })
+          .child(`Showing ${flatCursor} of ${totalUncappedRows} issues — Load 200 more`),
+      );
+    }
+
+    const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
+
+    return root
+      .child(
+        h_flex()
+          .h(bare ? 34 : 40)
+          .flex_none()
+          .px(12)
+          .gap(6)
+          .items_center()
+          .bg(p.chrome)
+          .border_b(1)
+          .border_color(p.border)
+          .child(icon("linear", 14, p.accent))
+          .child((bare ? div().font_medium() : div().font_semibold()).child("Linear"))
+          .child(
+            div()
+              .px(5.5)
+              .py(0.5)
+              .rounded(4)
+              .border_1()
+              .border_color(p.border)
+              .bg(p.raised)
+              .text_size(10)
+              .text_color(p.ink(p.muted, p.raised))
+              .tooltip(anyTruncated ? "Showing first 1,000 open issues per workspace" : "Open issues")
+              .child(`${scopedBase.length}${anyTruncated ? "+" : ""}`),
+          )
+          .when(wsKeys.length > 1, (el) =>
+            el.child(
+              h_flex()
+                .id("ws-toggle")
+                .h(21)
+                .px(6.5)
+                .gap(4)
+                .items_center()
+                .rounded(5)
+                .bg(p.tintBg(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome))
+                .cursor_pointer()
+                .text_size(10)
+                .text_color(p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome))
+                .hover((s) => s.bg(p.hover))
+                .tooltip("Switch Linear workspace (Personal / Work / All orgs)")
+                .on_click((_e, cx) => this.cycleWorkspace(cx))
+                .child(icon("layers", 10.5, p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome)))
+                .child(wsLabel),
+            ),
+          )
+          .child(div().flex_1())
+          .child(this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p))
+          .child(this.headerIconBtn("btn-board", icon("board", 13.5, p.muted), "Open Kanban board (b)", () => this.openBoard(), p))
+          .child(
+            this.headerIconBtn(
+              "btn-refresh",
+              this.loading ? refreshIcon.spin(900) : refreshIcon,
+              "Refresh issues (r)",
+              (cx) => this.refresh(cx),
+              p,
+            ),
+          )
+          .when(Boolean(props()?.overlay), (el) =>
+            el.child(
+              this.headerIconBtn(
+                "overlay-close",
+                icon("x", 13.5, p.muted),
+                "Close Linear (Esc)",
+                () => closeOverlay(props()?.overlay),
+                p,
+              ),
+            ),
+          ),
+      )
+      .child(
+        v_flex()
+          .flex_none()
+          .px(10)
+          .py(8)
+          .gap(6)
+          .border_b(1)
+          .border_color(p.border)
+          .child(
+            h_flex()
+              .flex_wrap()
+              .gap(4)
+              .items_center()
+              .children(
+                STATUSES.map((s) => {
+                  const active = this.status === s.id;
+                  const label = s.id === "due" && dueCount > 0 ? `Due (${dueCount})` : s.label;
+                  const icColor = active ? p.accent : p.dim;
+                  return h_flex()
+                    .id(`status-${s.id}`)
+                    .h(22)
+                    .px(7)
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .rounded(5)
+                    .cursor_pointer()
+                    .text_size(10.5)
+                    .bg(active ? p.selected : p.raised)
+                    .text_color(active ? p.fg : p.muted)
+                    .hover((st) => st.bg(p.hover))
+                    .on_click((_e, cx) => {
+                      this.status = s.id;
+                      this.selectedIdx = 0;
+                      this.savePrefs();
+                      cx.notify();
+                    })
+                    .child(icon(s.icon, 10.5, icColor))
+                    .child(label);
+                }),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .when(hasSpaceMatch, (el) => {
+                const spaceOn = effectiveRepoScope === "space";
+                const spBg = spaceOn ? p.tintBg(p.accentRaw) : p.raised;
+                const spInk = spaceOn ? p.tintInk(p.accentRaw) : p.ink(p.muted, p.raised);
+                const spHoverInk = p.ink(spaceOn ? p.accent : p.muted, p.hover);
+                return el.child(
+                  h_flex()
+                    .id("scope-toggle")
+                    .h(22)
+                    .px(7)
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .rounded(5)
+                    .cursor_pointer()
+                    .text_size(10)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(spBg)
+                    .text_color(spInk)
+                    .hover((s) => s.bg(p.hover).text_color(spHoverInk))
+                    .tooltip(
+                      `Auto-filter to the Linear Project/Team linked to your active Herdr space (${spaceScope.label})`,
+                    )
+                    .on_click((_e, cx) => {
+                      this.repoScope = this.repoScope === "space" ? "all" : "space";
+                      this.selectedIdx = 0;
+                      this.savePrefs();
+                      this.publishBus();
+                      cx.notify();
+                    })
+                    .child(icon("git-branch", 10.5, spaceOn ? spInk : p.dim))
+                    .child(spaceOn ? `This space · ${spaceScope.label}` : "This space"),
+                );
+              })
+              .child(
+                h_flex()
+                  .id("project-filter-btn")
+                  .h(22)
+                  .px(7)
+                  .gap(4.5)
+                  .flex_1()
+                  .min_w(0)
+                  .items_center()
+                  .rounded(5)
+                  .cursor_pointer()
+                  .bg(effectiveProject !== "all" || this.projectMenuOpen ? p.selected : p.raised)
+                  .text_size(10)
+                  .text_color(effectiveProject !== "all" ? p.fg : p.muted)
+                  .hover((s) => s.bg(p.hover))
+                  .tooltip("Filter by Linear Project (independent of your active Herdr folder)")
+                  .on_click((_e, cx) => {
+                    this.projectMenuOpen = !this.projectMenuOpen;
+                    cx.notify();
+                  })
+                  .child(icon("folder", 11, effectiveProject !== "all" ? p.accent : p.dim))
+                  .child(div().flex_1().min_w(0).truncate().child(projLabel))
+                  .child(icon("chevron-down", 11, p.dim)),
+              )
+              .child(
+                h_flex()
+                  .id("group-toggle")
+                  .h(22)
+                  .px(7)
+                  .gap(4)
+                  .flex_none()
+                  .items_center()
+                  .rounded(5)
+                  .cursor_pointer()
+                  .bg(this.groupBy !== "none" ? p.selected : p.raised)
+                  .text_size(10)
+                  .text_color(this.groupBy !== "none" ? p.fg : p.muted)
+                  .tooltip("Cycle grouping: Flat / Project / State (g)")
+                  .on_click((_e, cx) => this.cycleGroupBy(cx))
+                  .child(icon("group", 11, this.groupBy !== "none" ? p.accent : p.dim))
+                  .child(groupLabel),
+              ),
+          )
+          .when(this.projectMenuOpen, (el) =>
+            el.child(
+              div()
+                .h(Math.min(168, (projects.length + 2) * 24 + 8))
+                .w_full()
+                .relative()
+                .rounded(7)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.raised)
+                .child(
+                  v_flex()
+                    .id("linear-proj-menu")
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
+                    .track_scroll(this.projectScroll)
+                    .p(4)
+                    .gap(1)
+                    .child(
+                      h_flex()
+                        .id("pf-all")
+                        .h(23)
+                        .px(7)
+                        .gap(5)
+                        .items_center()
+                        .rounded(5)
+                        .cursor_pointer()
+                        .text_size(10.5)
+                        .bg(effectiveProject === "all" ? p.selected : p.raised)
+                        .hover((s) => s.bg(p.hover))
+                        .on_click((_e, cx) => {
+                          this.project = "all";
+                          this.projectMenuOpen = false;
+                          this.selectedIdx = 0;
+                          cx.notify();
+                        })
+                        .child(icon("layers", 10.5, p.dim))
+                        .child(div().flex_1().child("All projects"))
+                        .child(div().text_size(10).text_color(p.dim).child(`${scopedBase.length}`)),
+                    )
+                    .when(ungroupedCount > 0, (uEl) =>
+                      uEl.child(
+                        h_flex()
+                          .id("pf-none")
+                          .h(23)
+                          .px(7)
+                          .gap(5)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(effectiveProject === "__none__" ? p.selected : p.raised)
+                          .hover((s) => s.bg(p.hover))
+                          .on_click((_e, cx) => {
+                            this.project = "__none__";
+                            this.projectMenuOpen = false;
+                            this.selectedIdx = 0;
+                            cx.notify();
+                          })
+                          .child(icon("x", 10.5, p.dim))
+                          .child(div().flex_1().child("No project"))
+                          .child(div().text_size(10).text_color(p.dim).child(`${ungroupedCount}`)),
+                      ),
+                    )
+                    .children(
+                      projects.map((proj, i) =>
+                        h_flex()
+                          .id(`pf-item-${i}`)
+                          .h(23)
+                          .px(7)
+                          .gap(5)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(effectiveProject === proj.name ? p.selected : p.raised)
+                          .hover((s) => s.bg(p.hover))
+                          .on_click((_e, cx) => {
+                            this.project = proj.name;
+                            this.projectMenuOpen = false;
+                            this.selectedIdx = 0;
+                            cx.notify();
+                          })
+                          .child(icon("folder", 10.5, p.muted))
+                          .child(div().flex_1().min_w(0).truncate().child(proj.name))
+                          .child(div().text_size(10).text_color(p.dim).child(`${proj.count}`)),
+                      ),
+                    ),
+                )
+                .child(Scrollbar.vertical("linear-proj-menu").absolute().inset_0()),
+            ),
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .h(27)
+              .px(8.5)
+              .gap(6)
+              .items_center()
+              .rounded(7)
+              .border_1()
+              .border_color(p.border)
+              .bg(p.input)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(icon("search", 12.5, this.text.trim() ? p.accent : p.dim))
+              .child(div().flex_1().h_full().child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(p.fg)))
+              .when(Boolean(this.text), (el) =>
+                el.child(
+                  div()
+                    .id("clear-search")
+                    .size(18)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(4)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(p.hover))
+                    .on_click((_e, cx) => {
+                      this.searchInput.set_value("");
+                      this.text = "";
+                      cx.notify();
+                    })
+                    .child(icon("x", 11, p.muted)),
+                ),
+              ),
+          ),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_h(0)
+          .relative()
+          .child(
+            v_flex()
+              .id("linear-list")
+              .absolute()
+              .inset_0()
+              .overflow_y_scroll()
+              .track_scroll(this.listScroll)
+              .px(10)
+              .py(10)
+              .gap(3)
+              .children(listChildren)
+              .when(!listChildren.length, (e) =>
+                e.child(
+                  v_flex()
+                    .p(12)
+                    .gap(8)
+                    .items_start()
+                    .child(
+                      div()
+                        .text_size(11.5)
+                        .text_color(this.error ? p.danger : p.dim)
+                        .child(this.emptyText()),
+                    )
+                    .when(
+                      this.issues.length > 0 &&
+                        (this.status !== "all" ||
+                          effectiveWs !== "all" ||
+                          effectiveProject !== "all" ||
+                          Boolean(this.text.trim()) ||
+                          effectiveRepoScope === "space"),
+                      (btnEl) =>
+                        btnEl.child(
+                          h_flex()
+                            .id("reset-filters")
+                            .h(24)
+                            .px(9)
+                            .gap(5)
+                            .items_center()
+                            .rounded(6)
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.raised)
+                            .text_size(10.5)
+                            .text_color(p.fg)
+                            .hover((s) => s.bg(p.hover))
+                            .on_click((_e, cx) => {
+                              this.ws = "all";
+                              this.status = "all";
+                              this.project = "all";
+                              this.repoScope = "all";
+                              this.text = "";
+                              this.rowLimit = 200;
+                              this.searchInput.set_value("");
+                              this.selectedIdx = 0;
+                              this.savePrefs();
+                              this.publishBus({ claim: true });
+                              cx.notify();
+                            })
+                            .child(icon("layers", 11, p.accent))
+                            .child("Show all open issues"),
+                        ),
+                    ),
+                ),
+              ),
+          )
+          .child(Scrollbar.vertical("linear-list").absolute().inset_0()),
+      );
+  }
+}

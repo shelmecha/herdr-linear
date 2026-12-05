@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "checkJs": false,
+    "baseUrl": ".",
+    "paths": {
+      "gpui-kit": ["./types/gpui-kit.d.ts"],
+      "gpui-base": ["./types/gpui-kit.d.ts"],
+      "herdr": ["./types/herdr.d.ts"]
+    }
+  },
+  "include": ["mods/**/*.js", "tests/**/*.mjs"]
+}

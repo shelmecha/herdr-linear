@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Linear",
+  "focusable": true,
+  "overlay": { "width": 480, "height": 680 },
+  "palette": [
+    {
+      "title": "Linear: Open Issues",
+      "command": "mod.open",
+      "args": { "name": "linear" },
+      "words": "linear issues tasks todo tracker"
+    },
+    {
+      "title": "Linear: Open Kanban Board",
+      "command": "mod.open",
+      "args": { "name": "linear-board" },
+      "words": "linear kanban board columns sprint"
+    }
+  ]
+}

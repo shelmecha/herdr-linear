@@ -1,0 +1,11 @@
+{
+  "name": "herdr-linear",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Native Linear workspace, issue inspector, reminder scheduler, and worktree agent launcher for Herdr",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test --test-isolation=none tests/*.test.mjs"
+  }
+}

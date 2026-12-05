@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "Linear Board",
+  "focusable": true,
+  "overlay": { "width": 1060, "height": 720 }
+}

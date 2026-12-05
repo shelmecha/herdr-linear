@@ -1,0 +1,904 @@
+// Pure Linear GraphQL queries, mutations, config parsing, and cache serialization.
+// Zero Herdr host imports so `node --test` runs directly against this module.
+
+export const API_URL = "https://api.linear.app/graphql";
+export const PAGE_SIZE = 100;
+export const MAX_PAGES = 10;
+const REQUEST_TIMEOUT_MS = 15_000;
+
+export const PRIORITIES = [
+  { value: 0, label: "No priority", short: "None" },
+  { value: 1, label: "Urgent", short: "Urgent" },
+  { value: 2, label: "High", short: "High" },
+  { value: 3, label: "Medium", short: "Med" },
+  { value: 4, label: "Low", short: "Low" },
+];
+
+const STATE_TYPE_RANK = {
+  triage: 0,
+  backlog: 1,
+  unstarted: 2,
+  started: 3,
+  completed: 4,
+  canceled: 5,
+};
+
+export const METADATA_QUERY = `query WorkspaceMeta($teamsAfter: String, $projectsAfter: String) {
+  viewer { id name }
+  organization { id name urlKey }
+  teams(first: 50, after: $teamsAfter) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id key name
+      states(first: 50) { nodes { id name type color position } }
+    }
+  }
+  projects(first: 100, after: $projectsAfter) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id name state
+      teams(first: 15) { nodes { id key } }
+    }
+  }
+}`;
+
+export const TEAMS_PAGE_QUERY = `query TeamsPage($after: String!) {
+  teams(first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id key name
+      states(first: 50) { nodes { id name type color position } }
+    }
+  }
+}`;
+
+export const PROJECTS_PAGE_QUERY = `query ProjectsPage($after: String!) {
+  projects(first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id name state
+      teams(first: 15) { nodes { id key } }
+    }
+  }
+}`;
+
+export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
+  issues(first: $first, after: $after, orderBy: updatedAt, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
+      assignee { id isMe name }
+      project { id name }
+      parent { id identifier title url }
+      children(first: 12) { nodes { id identifier title url state { name type color } } }
+      state { id name type color }
+      team { id key name }
+      labels(first: 8) { nodes { id name color } }
+    }
+  }
+}`;
+
+export const ISSUE_DETAIL_QUERY = `query IssueDetail($id: String!, $commentsAfter: String) {
+  issue(id: $id) {
+    id updatedAt description dueDate snoozedUntilAt
+    comments(first: 50, after: $commentsAfter) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id body createdAt user { id name } }
+    }
+  }
+}`;
+
+export const ISSUE_COMMENTS_PAGE_QUERY = `query IssueCommentsPage($id: String!, $after: String!) {
+  issue(id: $id) {
+    comments(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id body createdAt user { id name } }
+    }
+  }
+}`;
+
+export const UPDATE_ISSUE_MUTATION = `mutation UpdateIssue($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) {
+    success
+    issue {
+      id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
+      assignee { id isMe name }
+      project { id name }
+      parent { id identifier title url }
+      children(first: 12) { nodes { id identifier title url state { name type color } } }
+      state { id name type color }
+      team { id key name }
+      labels(first: 8) { nodes { id name color } }
+    }
+  }
+}`;
+
+export const REMINDER_MUTATION = `mutation SetIssueReminder($id: String!, $reminderAt: DateTime!) {
+  issueReminder(id: $id, reminderAt: $reminderAt) {
+    success
+  }
+}`;
+
+export const CREATE_ISSUE_MUTATION = `mutation CreateIssue($input: IssueCreateInput!) {
+  issueCreate(input: $input) {
+    success
+    issue {
+      id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
+      assignee { id isMe name }
+      project { id name }
+      parent { id identifier title url }
+      children(first: 12) { nodes { id identifier title url state { name type color } } }
+      state { id name type color }
+      team { id key name }
+      labels(first: 8) { nodes { id name color } }
+    }
+  }
+}`;
+
+export const CREATE_COMMENT_MUTATION = `mutation CreateComment($input: CommentCreateInput!) {
+  commentCreate(input: $input) {
+    success
+    comment {
+      id body createdAt
+      user { id name }
+    }
+  }
+}`;
+
+export function isValidEnvVarName(name) {
+  return typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim());
+}
+
+export function buildPwshEnvLookupArgs(varNames = []) {
+  const valid = varNames.map((v) => String(v ?? "").trim()).filter(isValidEnvVarName);
+  if (!valid.length) return null;
+  const quotedList = valid.map((n) => `'${n}'`).join(",");
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    `foreach ($n in @(${quotedList})) { $v = (Get-Item -LiteralPath "Env:$n" -ErrorAction SilentlyContinue).Value; if ($v) { Write-Host -NoNewline $v; break } }`,
+  ];
+}
+
+export function isWindowsPath(p) {
+  const s = String(p ?? "").trim();
+  return (
+    /^[A-Za-z]:(?:[\\/]|$)/.test(s) ||
+    s.startsWith("\\\\") ||
+    /^\/\/[^/]/.test(s) ||
+    s.startsWith("~\\")
+  );
+}
+
+export function normPath(p) {
+  const s = String(p ?? "").trim();
+  if (!s) return "";
+  if (isWindowsPath(s)) {
+    const slashed = s.replace(/\\/g, "/");
+    return /^[A-Za-z]:\/$/.test(slashed) ? slashed : slashed.replace(/\/+$/, "");
+  }
+  return s.length > 1 ? s.replace(/\/+$/, "") : s;
+}
+
+export function pathIdentity(p) {
+  const clean = normPath(p);
+  if (!clean) return "";
+  return isWindowsPath(clean) ? clean.toLowerCase() : clean;
+}
+
+export function expandHome(rawPath, homeDir) {
+  const raw = String(rawPath ?? "").trim();
+  if (!raw) return "";
+  const h = normPath(homeDir);
+  if (raw === "~") return h;
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+    if (!h) return normPath(raw);
+    const base = h.replace(/\/+$/, "");
+    const rest = isWindowsPath(h) ? raw.slice(2).replace(/\\/g, "/") : raw.slice(2);
+    return normPath(`${base}/${rest}`);
+  }
+  return normPath(raw);
+}
+
+export function parseEnvKeyFromDotenv(text, varName = "LINEAR_API_KEY") {
+  if (typeof text !== "string" || !text || !isValidEnvVarName(varName)) return null;
+  const cleanVar = varName.trim();
+  let matched = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(trimmed);
+    if (!m || m[1] !== cleanVar) continue;
+    let val = m[2].trim();
+    const dq = /^"([^"]*)"/.exec(val);
+    const sq = /^'([^']*)'/.exec(val);
+    if (dq) {
+      val = dq[1].trim();
+    } else if (sq) {
+      val = sq[1].trim();
+    } else {
+      const commentMatch = /\s+#/.exec(val);
+      if (commentMatch) val = val.slice(0, commentMatch.index).trim();
+    }
+    matched = val || null;
+  }
+  return matched;
+}
+
+const RESERVED_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function parseConfig(text, homeDir) {
+  if (text == null || String(text).trim() === "") {
+    return { apiKey: null, workspaces: {}, repos: {}, projects: {}, repoChoices: [] };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { apiKey: null, workspaces: {}, repos: {}, projects: {}, repoChoices: [], error: "linear.json is not valid JSON" };
+  }
+  const apiKey = typeof raw?.apiKey === "string" && raw.apiKey.trim() ? raw.apiKey.trim() : null;
+  const workspaces = {};
+  for (const [wsId, spec] of Object.entries(raw?.workspaces ?? {})) {
+    if (!spec || typeof spec !== "object") continue;
+    const id = wsId.trim().toLowerCase();
+    if (!id || RESERVED_OBJ_KEYS.has(id)) continue;
+    const rawEnvVar = typeof spec.envVar === "string" ? spec.envVar.trim() : "";
+    if (rawEnvVar && !isValidEnvVarName(rawEnvVar)) {
+      return { apiKey: null, workspaces: {}, repos: {}, projects: {}, repoChoices: [], error: `Invalid envVar name in linear.json: ${rawEnvVar}` };
+    }
+    workspaces[id] = {
+      id,
+      label: typeof spec.label === "string" && spec.label.trim() ? spec.label.trim() : wsId,
+      apiKey: typeof spec.apiKey === "string" && spec.apiKey.trim() ? spec.apiKey.trim() : null,
+      envVar: rawEnvVar || null,
+      dotenv: typeof spec.dotenv === "string" && spec.dotenv.trim() ? expandHome(spec.dotenv, homeDir) : null,
+    };
+  }
+  const repos = {};
+  const extraRepoArrayChoices = [];
+  for (const [team, folder] of Object.entries(raw?.repos ?? {})) {
+    const key = team.trim().toUpperCase();
+    if (!key || RESERVED_OBJ_KEYS.has(key.toLowerCase())) continue;
+    if (typeof folder === "string" && folder.trim()) {
+      repos[key] = expandHome(folder, homeDir);
+    } else if (Array.isArray(folder)) {
+      const paths = folder.filter((f) => typeof f === "string" && f.trim()).map((f) => expandHome(f, homeDir));
+      if (paths.length) {
+        repos[key] = paths[0];
+        extraRepoArrayChoices.push(...paths);
+      }
+    }
+  }
+  const projects = {};
+  for (const [projName, folder] of Object.entries(raw?.projects ?? {})) {
+    const key = projName.trim().toLowerCase();
+    if (!key || RESERVED_OBJ_KEYS.has(key)) continue;
+    if (typeof folder === "string" && folder.trim()) {
+      projects[key] = expandHome(folder, homeDir);
+    }
+  }
+  const choices = Array.isArray(raw?.repoChoices) ? raw.repoChoices : [];
+  const repoChoices = [];
+  const seenChoiceIds = new Set();
+  const pushChoice = (candidate) => {
+    const clean = normPath(candidate);
+    const id = pathIdentity(clean);
+    if (clean && id && !seenChoiceIds.has(id)) {
+      seenChoiceIds.add(id);
+      repoChoices.push(clean);
+    }
+  };
+  for (const f of choices) {
+    if (typeof f !== "string" || !f.trim()) continue;
+    pushChoice(expandHome(f, homeDir));
+  }
+  for (const mapped of [...Object.values(repos), ...extraRepoArrayChoices, ...Object.values(projects)]) {
+    pushChoice(mapped);
+  }
+  return { apiKey, workspaces, repos, projects, repoChoices };
+}
+
+export function repoOptions(start, choices = []) {
+  const startNorm = start?.cwd ? { ...start, cwd: normPath(start.cwd) } : start;
+  const options = startNorm?.cwd ? [startNorm] : [];
+  for (const cwd of choices) {
+    const clean = normPath(cwd);
+    const cleanId = pathIdentity(clean);
+    if (clean && !options.some((o) => pathIdentity(o.cwd) === cleanId && !o.on)) {
+      options.push({ cwd: clean, on: null });
+    }
+  }
+  return options;
+}
+
+const isAuthError = (message) => /authenticat|invalid.*token|unauthorized/i.test(message ?? "");
+
+export function linearError(status, body) {
+  if (status === 401 || status === 403) return "Invalid or unauthorized Linear API key";
+  try {
+    const message = JSON.parse(body)?.errors?.[0]?.message;
+    if (message) return isAuthError(message) ? "Invalid Linear API key" : message;
+  } catch {
+    // ignore non-JSON body
+  }
+  return `Linear HTTP ${status}`;
+}
+
+export function sortWorkflowStates(states = []) {
+  return [...states]
+    .filter((s) => Boolean(s && typeof s === "object"))
+    .sort((a, b) => {
+      const ra = STATE_TYPE_RANK[a.type] ?? 99;
+      const rb = STATE_TYPE_RANK[b.type] ?? 99;
+      if (ra !== rb) return ra - rb;
+      return (a.position ?? 0) - (b.position ?? 0);
+    });
+}
+
+function normalizeTeamNode(t) {
+  if (!t || typeof t !== "object" || !t.id) return null;
+  const states = sortWorkflowStates(t.states?.nodes ?? []).map((s) => ({
+    id: s.id,
+    name: s.name ?? "",
+    type: s.type ?? "",
+    color: s.color ?? null,
+    position: s.position ?? 0,
+  }));
+  const doneStateId = states.find((s) => s.type === "completed")?.id ?? null;
+  const defaultTodoStateId =
+    states.find((s) => s.type === "unstarted")?.id ??
+    states.find((s) => s.type === "backlog")?.id ??
+    states[0]?.id ??
+    null;
+  return {
+    id: t.id,
+    key: t.key ?? "",
+    name: t.name ?? t.key ?? "",
+    states,
+    doneStateId,
+    defaultTodoStateId,
+  };
+}
+
+function normalizeProjectNodes(nodes = []) {
+  const closedProjectStates = new Set(["canceled", "completed"]);
+  return nodes
+    .filter((p) => Boolean(p && typeof p === "object" && p.id && !closedProjectStates.has(String(p.state ?? "").toLowerCase())))
+    .map((p) => {
+      const teamNodes = (p.teams?.nodes ?? []).filter((t) => Boolean(t && typeof t === "object"));
+      return {
+        id: p.id,
+        name: p.name ?? "",
+        state: p.state ?? "",
+        teamKeys: teamNodes.map((t) => t.key).filter(Boolean),
+        teamIds: teamNodes.map((t) => t.id).filter(Boolean),
+      };
+    });
+}
+
+export function parseWorkspaceMeta(json, wsKey = "personal", fallbackLabel = null, extraTeams = [], extraProjects = []) {
+  const message = json?.errors?.[0]?.message;
+  if (message) throw new Error(isAuthError(message) ? "Invalid Linear API key" : message);
+  const data = json?.data ?? {};
+  const teamById = new Map();
+  for (const rawT of [...(data.teams?.nodes ?? []), ...extraTeams]) {
+    const norm = normalizeTeamNode(rawT);
+    if (norm?.id) teamById.set(norm.id, norm);
+  }
+  const teams = [...teamById.values()];
+  const projById = new Map();
+  for (const normP of normalizeProjectNodes([...(data.projects?.nodes ?? []), ...extraProjects])) {
+    if (normP?.id) projById.set(normP.id, normP);
+  }
+  const projects = [...projById.values()].sort((a, b) => a.name.localeCompare(b.name));
+
+  return {
+    ws: wsKey,
+    label: fallbackLabel || data.organization?.name || (wsKey === "personal" ? "Personal" : wsKey),
+    orgName: data.organization?.name ?? "",
+    orgSlug: data.organization?.urlKey ?? "",
+    viewerId: data.viewer?.id ?? null,
+    viewerName: data.viewer?.name ?? "",
+    teams,
+    projects,
+    issuesTruncated: false,
+  };
+}
+
+export function normalizeIssueNode(n, wsKey = "personal", meta = null) {
+  if (!n || typeof n !== "object" || !n.id) return null;
+  const teamKey = n.team?.key ?? "";
+  const teamId = n.team?.id ?? null;
+  const teamMeta = meta?.teams?.find((t) => (teamId && t.id === teamId) || (teamKey && t.key === teamKey)) ?? null;
+  const inlineStates = (n.team?.states?.nodes ?? []).filter((s) => Boolean(s && typeof s === "object"));
+  const doneStateId =
+    teamMeta?.doneStateId ??
+    inlineStates.find((s) => s.type === "completed")?.id ??
+    null;
+
+  return {
+    id: n.id,
+    ws: wsKey,
+    identifier: n.identifier ?? "",
+    title: n.title ?? "",
+    url: n.url ?? "",
+    branchName: n.branchName ?? null,
+    priority: n.priority ?? 0,
+    priorityLabel: n.priorityLabel ?? (PRIORITIES.find((p) => p.value === (n.priority ?? 0))?.label ?? ""),
+    updatedAt: n.updatedAt ?? "",
+    dueDate: n.dueDate ?? null,
+    snoozedUntilAt: n.snoozedUntilAt ?? null,
+    reminderAt: n.reminderAt ?? null,
+    description: n.description ?? null,
+    isMe: Boolean(n.assignee?.isMe),
+    assigneeId: n.assignee?.id ?? null,
+    assigneeName: n.assignee?.name ?? null,
+    projectId: n.project?.id ?? null,
+    project: n.project?.name ?? null,
+    parent:
+      n.parent && typeof n.parent === "object" && n.parent.id
+        ? { id: n.parent.id, identifier: n.parent.identifier ?? "", title: n.parent.title ?? "", url: n.parent.url ?? "" }
+        : null,
+    children: (n.children?.nodes ?? [])
+      .filter((c) => Boolean(c && typeof c === "object" && c.id))
+      .map((c) => ({
+        id: c.id,
+        identifier: c.identifier ?? "",
+        title: c.title ?? "",
+        url: c.url ?? "",
+        state: c.state?.name ?? "",
+        stateType: c.state?.type ?? "",
+        stateColor: c.state?.color ?? null,
+      })),
+    stateId: n.state?.id ?? null,
+    state: n.state?.name ?? "",
+    stateType: n.state?.type ?? "",
+    stateColor: n.state?.color ?? null,
+    doneStateId,
+    teamId,
+    team: teamKey,
+    teamName: n.team?.name ?? teamKey,
+    labels: (n.labels?.nodes ?? [])
+      .filter((l) => Boolean(l && typeof l === "object" && (l.id || l.name)))
+      .map((l) => ({ id: l.id ?? l.name, name: l.name ?? "", color: l.color ?? null })),
+  };
+}
+
+export function parseIssues(json, wsKey = "personal", meta = null) {
+  const message = json?.errors?.[0]?.message;
+  if (message) throw new Error(isAuthError(message) ? "Invalid Linear API key" : message);
+  return (json?.data?.issues?.nodes ?? [])
+    .map((n) => normalizeIssueNode(n, wsKey, meta))
+    .filter(Boolean);
+}
+
+export function parseIssueComments(json, extraCommentNodes = []) {
+  const message = json?.errors?.[0]?.message;
+  if (message) throw new Error(isAuthError(message) ? "Invalid Linear API key" : message);
+  const issue = json?.data?.issue;
+  if (!issue || typeof issue !== "object") {
+    return { hasIssue: false, updatedAt: null, description: null, dueDate: null, snoozedUntilAt: null, comments: [] };
+  }
+  const byId = new Map();
+  for (const c of [...(issue.comments?.nodes ?? []), ...extraCommentNodes]) {
+    if (!c || typeof c !== "object" || !c.id) continue;
+    byId.set(c.id, {
+      id: c.id,
+      body: c.body ?? "",
+      createdAt: c.createdAt ?? "",
+      author: c.user?.name ?? "Unknown",
+    });
+  }
+  const comments = [...byId.values()].sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  return {
+    hasIssue: true,
+    updatedAt: issue.updatedAt ?? null,
+    description: issue.description ?? null,
+    dueDate: issue.dueDate ?? null,
+    snoozedUntilAt: issue.snoozedUntilAt ?? null,
+    comments,
+  };
+}
+
+export function nextCursor(json) {
+  const info = json?.data?.issues?.pageInfo;
+  return info?.hasNextPage && info.endCursor ? info.endCursor : null;
+}
+
+export async function graphqlRequest(
+  apiKey,
+  query,
+  variables = {},
+  fetchImpl = fetch,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  scheduleTimeout = null,
+) {
+  if (!apiKey) throw new Error("Missing Linear API key");
+  const requestTask = (async () => {
+    const res = await fetchImpl(API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: apiKey },
+      body: JSON.stringify({ query, variables }),
+    });
+    const text = await res.text();
+    return { r: res, body: text };
+  })();
+  let r;
+  let body;
+  if (typeof scheduleTimeout === "function" && timeoutMs > 0) {
+    let cancelTimer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      cancelTimer = scheduleTimeout(timeoutMs, () => {
+        reject(new Error("Linear API request timed out"));
+      });
+    });
+    try {
+      ({ r, body } = await Promise.race([requestTask, timeoutPromise]));
+    } catch (err) {
+      requestTask.catch(() => {});
+      throw err;
+    } finally {
+      if (typeof cancelTimer === "function") cancelTimer();
+    }
+  } else {
+    ({ r, body } = await requestTask);
+  }
+  if (!r.ok) throw new Error(linearError(r.status, body));
+  let json;
+  try {
+    json = JSON.parse(body);
+  } catch {
+    throw new Error("Invalid JSON response from Linear");
+  }
+  const message = json?.errors?.[0]?.message;
+  if (message) throw new Error(isAuthError(message) ? "Invalid Linear API key" : message);
+  return json;
+}
+
+export async function fetchWorkspaceBundle(
+  apiKey,
+  wsKey,
+  fallbackLabel = null,
+  fetchImpl = fetch,
+  scheduleTimeout = null,
+) {
+  let aborted = false;
+  const metaLoader = (async () => {
+    try {
+      const first = await graphqlRequest(
+        apiKey,
+        METADATA_QUERY,
+        { teamsAfter: null, projectsAfter: null },
+        fetchImpl,
+        REQUEST_TIMEOUT_MS,
+        scheduleTimeout,
+      );
+      const extraTeams = [];
+      let tCursor = first?.data?.teams?.pageInfo?.hasNextPage ? first.data.teams.pageInfo.endCursor : null;
+      for (let i = 0; i < MAX_PAGES && tCursor && !aborted; i++) {
+        const tj = await graphqlRequest(
+          apiKey,
+          TEAMS_PAGE_QUERY,
+          { after: tCursor },
+          fetchImpl,
+          REQUEST_TIMEOUT_MS,
+          scheduleTimeout,
+        );
+        extraTeams.push(...(tj?.data?.teams?.nodes ?? []));
+        tCursor = tj?.data?.teams?.pageInfo?.hasNextPage ? tj.data.teams.pageInfo.endCursor : null;
+      }
+      const extraProjects = [];
+      let pCursor = first?.data?.projects?.pageInfo?.hasNextPage ? first.data.projects.pageInfo.endCursor : null;
+      for (let i = 0; i < MAX_PAGES && pCursor && !aborted; i++) {
+        const pj = await graphqlRequest(
+          apiKey,
+          PROJECTS_PAGE_QUERY,
+          { after: pCursor },
+          fetchImpl,
+          REQUEST_TIMEOUT_MS,
+          scheduleTimeout,
+        );
+        extraProjects.push(...(pj?.data?.projects?.nodes ?? []));
+        pCursor = pj?.data?.projects?.pageInfo?.hasNextPage ? pj.data.projects.pageInfo.endCursor : null;
+      }
+      return parseWorkspaceMeta(first, wsKey, fallbackLabel, extraTeams, extraProjects);
+    } catch (err) {
+      aborted = true;
+      throw err;
+    }
+  })();
+
+  const issuesLoader = (async () => {
+    try {
+      const pages = [];
+      let after = null;
+      let truncated = false;
+      for (let page = 0; page < MAX_PAGES && !aborted; page++) {
+        const json = await graphqlRequest(
+          apiKey,
+          ISSUES_QUERY,
+          { first: PAGE_SIZE, after },
+          fetchImpl,
+          REQUEST_TIMEOUT_MS,
+          scheduleTimeout,
+        );
+        pages.push(json);
+        const info = json?.data?.issues?.pageInfo;
+        after = nextCursor(json);
+        if (!after) {
+          if (info?.hasNextPage) truncated = true;
+          break;
+        }
+        if (page + 1 === MAX_PAGES) truncated = true;
+      }
+      return { pages, truncated };
+    } catch (err) {
+      aborted = true;
+      throw err;
+    }
+  })();
+
+  const [meta, { pages, truncated }] = await Promise.all([metaLoader, issuesLoader]);
+  meta.issuesTruncated = truncated;
+  const byIssueId = new Map();
+  for (const json of pages) {
+    for (const item of parseIssues(json, wsKey, meta)) {
+      const prev = byIssueId.get(item.id);
+      if (!prev || String(item.updatedAt ?? "") >= String(prev.updatedAt ?? "")) {
+        byIssueId.set(item.id, item);
+      }
+    }
+  }
+  return { meta, issues: [...byIssueId.values()] };
+}
+
+export async function fetchIssueDetail(apiKey, issueId, fetchImpl = fetch, scheduleTimeout = null) {
+  const first = await graphqlRequest(
+    apiKey,
+    ISSUE_DETAIL_QUERY,
+    { id: issueId, commentsAfter: null },
+    fetchImpl,
+    REQUEST_TIMEOUT_MS,
+    scheduleTimeout,
+  );
+  const extraComments = [];
+  let cursor = first?.data?.issue?.comments?.pageInfo?.hasNextPage
+    ? first.data.issue.comments.pageInfo.endCursor
+    : null;
+  for (let page = 0; page < 20 && cursor; page++) {
+    const next = await graphqlRequest(
+      apiKey,
+      ISSUE_COMMENTS_PAGE_QUERY,
+      { id: issueId, after: cursor },
+      fetchImpl,
+      REQUEST_TIMEOUT_MS,
+      scheduleTimeout,
+    );
+    extraComments.push(...(next?.data?.issue?.comments?.nodes ?? []));
+    const info = next?.data?.issue?.comments?.pageInfo;
+    cursor = info?.hasNextPage && info.endCursor ? info.endCursor : null;
+  }
+  return parseIssueComments(first, extraComments);
+}
+
+export async function updateIssueFields(
+  apiKey,
+  issueId,
+  input,
+  wsKey = "personal",
+  meta = null,
+  fetchImpl = fetch,
+  scheduleTimeout = null,
+) {
+  const json = await graphqlRequest(
+    apiKey,
+    UPDATE_ISSUE_MUTATION,
+    { id: issueId, input },
+    fetchImpl,
+    REQUEST_TIMEOUT_MS,
+    scheduleTimeout,
+  );
+  const updated = json?.data?.issueUpdate?.issue;
+  if (!json?.data?.issueUpdate?.success || !updated) {
+    throw new Error("Linear rejected issueUpdate");
+  }
+  const normalized = normalizeIssueNode(updated, wsKey, meta);
+  if (!normalized) throw new Error("Linear returned an invalid issue payload");
+  return normalized;
+}
+
+export async function setIssueDueAndReminder(
+  apiKey,
+  issueId,
+  { dueDate, reminderAt },
+  wsKey = "personal",
+  meta = null,
+  fetchImpl = fetch,
+  scheduleTimeout = null,
+) {
+  // Linear's `snoozedUntilAt` on Issue is Triage Snooze, NOT `issueReminder`.
+  // `issueReminder(id, reminderAt: DateTime!)` schedules/replaces a future reminder; Linear exposes no GraphQL cancel mutation.
+  const input = { dueDate: dueDate ?? null };
+  let patched = await updateIssueFields(apiKey, issueId, input, wsKey, meta, fetchImpl, scheduleTimeout);
+  let reminderScheduled = false;
+  let reminderWarning = null;
+  if (dueDate && reminderAt) {
+    try {
+      const remJson = await graphqlRequest(
+        apiKey,
+        REMINDER_MUTATION,
+        { id: issueId, reminderAt },
+        fetchImpl,
+        REQUEST_TIMEOUT_MS,
+        scheduleTimeout,
+      );
+      if (remJson?.data?.issueReminder?.success) {
+        reminderScheduled = true;
+        if (patched) patched = { ...patched, reminderAt };
+      } else {
+        if (patched) patched = { ...patched, reminderAt: null };
+        reminderWarning = "Due date saved, but Linear rejected issueReminder";
+      }
+    } catch (err) {
+      if (patched) patched = { ...patched, reminderAt: null };
+      reminderWarning = `Due date saved, but reminder failed: ${err.message ?? err}`;
+    }
+  } else if (patched) {
+    patched = { ...patched, reminderAt: null };
+  }
+  return patched ? { ...patched, reminderScheduled, reminderWarning, reminderMutated: true } : null;
+}
+
+export async function createLinearIssue(
+  apiKey,
+  input,
+  reminderAt = null,
+  wsKey = "personal",
+  meta = null,
+  fetchImpl = fetch,
+  scheduleTimeout = null,
+) {
+  const json = await graphqlRequest(
+    apiKey,
+    CREATE_ISSUE_MUTATION,
+    { input },
+    fetchImpl,
+    REQUEST_TIMEOUT_MS,
+    scheduleTimeout,
+  );
+  const node = json?.data?.issueCreate?.issue;
+  const createdBase = normalizeIssueNode(node, wsKey, meta);
+  if (!createdBase) throw new Error("Linear did not return the created issue");
+  let created = createdBase;
+  let reminderWarning = null;
+  if (created.dueDate && reminderAt) {
+    try {
+      const remJson = await graphqlRequest(
+        apiKey,
+        REMINDER_MUTATION,
+        { id: created.id, reminderAt },
+        fetchImpl,
+        REQUEST_TIMEOUT_MS,
+        scheduleTimeout,
+      );
+      if (remJson?.data?.issueReminder?.success) {
+        created = { ...created, reminderAt };
+      } else {
+        reminderWarning = "Issue created, but Linear reminder could not be scheduled";
+      }
+    } catch (err) {
+      reminderWarning = `Issue created, but reminder failed: ${err.message ?? err}`;
+    }
+  }
+  return { issue: created, reminderWarning };
+}
+
+export async function postIssueComment(apiKey, issueId, body, fetchImpl = fetch, scheduleTimeout = null) {
+  const trimmed = String(body ?? "").trim();
+  if (!trimmed) throw new Error("Comment cannot be empty");
+  const json = await graphqlRequest(
+    apiKey,
+    CREATE_COMMENT_MUTATION,
+    { input: { issueId, body: trimmed } },
+    fetchImpl,
+    REQUEST_TIMEOUT_MS,
+    scheduleTimeout,
+  );
+  const c = json?.data?.commentCreate?.comment;
+  if (!c) throw new Error("Linear did not return the created comment");
+  return {
+    id: c.id,
+    body: c.body ?? trimmed,
+    createdAt: c.createdAt ?? new Date().toISOString(),
+    author: c.user?.name ?? "You",
+  };
+}
+
+function isCachedIssueRecord(i) {
+  return Boolean(i && typeof i === "object" && typeof i.id === "string" && i.id.trim());
+}
+
+function sanitizeCachedIssue(i) {
+  return {
+    id: i.id,
+    ws: typeof i.ws === "string" && i.ws ? i.ws : "personal",
+    identifier: typeof i.identifier === "string" ? i.identifier : "",
+    title: typeof i.title === "string" ? i.title : "",
+    url: typeof i.url === "string" ? i.url : "",
+    branchName: typeof i.branchName === "string" ? i.branchName : null,
+    priority: Number.isFinite(i.priority) ? i.priority : 0,
+    priorityLabel: typeof i.priorityLabel === "string" ? i.priorityLabel : "",
+    updatedAt: typeof i.updatedAt === "string" ? i.updatedAt : "",
+    dueDate: typeof i.dueDate === "string" ? i.dueDate : null,
+    reminderAt: typeof i.reminderAt === "string" ? i.reminderAt : null,
+    isMe: Boolean(i.isMe),
+    assigneeId: i.assigneeId ?? null,
+    assigneeName: i.assigneeName ?? null,
+    projectId: i.projectId ?? null,
+    project: typeof i.project === "string" && i.project ? i.project : null,
+    parent: i.parent && typeof i.parent === "object" ? i.parent : null,
+    children: Array.isArray(i.children) ? i.children.filter((c) => Boolean(c && typeof c === "object")) : [],
+    stateId: i.stateId ?? null,
+    state: typeof i.state === "string" ? i.state : "",
+    stateType: typeof i.stateType === "string" ? i.stateType : "",
+    stateColor: typeof i.stateColor === "string" ? i.stateColor : null,
+    doneStateId: i.doneStateId ?? null,
+    teamId: i.teamId ?? null,
+    team: typeof i.team === "string" ? i.team : "",
+    teamName: typeof i.teamName === "string" ? i.teamName : "",
+    labels: Array.isArray(i.labels) ? i.labels.filter((l) => Boolean(l && typeof l === "object")) : [],
+  };
+}
+
+export function serializeCache({ metas = {}, issues = [], savedAt = Date.now() }) {
+  const safeMetas = {};
+  for (const [k, m] of Object.entries(metas ?? {})) {
+    if (!m || typeof m !== "object") continue;
+    safeMetas[k] = {
+      ws: m.ws,
+      label: m.label,
+      orgName: m.orgName,
+      orgSlug: m.orgSlug,
+      viewerId: m.viewerId,
+      viewerName: m.viewerName,
+      teams: Array.isArray(m.teams) ? m.teams : [],
+      projects: Array.isArray(m.projects) ? m.projects : [],
+      issuesTruncated: Boolean(m.issuesTruncated),
+    };
+  }
+  const safeIssues = (Array.isArray(issues) ? issues : []).filter(isCachedIssueRecord).map(sanitizeCachedIssue);
+  return JSON.stringify({ v: 1, savedAt, metas: safeMetas, issues: safeIssues });
+}
+
+export function hydrateCache(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.issues)) return null;
+    const rawMetas = parsed.metas && typeof parsed.metas === "object" && !Array.isArray(parsed.metas) ? parsed.metas : {};
+    const safeMetas = {};
+    for (const [k, m] of Object.entries(rawMetas)) {
+      if (!m || typeof m !== "object" || Array.isArray(m) || RESERVED_OBJ_KEYS.has(k)) continue;
+      safeMetas[k] = {
+        ws: typeof m.ws === "string" ? m.ws : k,
+        label: typeof m.label === "string" ? m.label : k,
+        orgName: typeof m.orgName === "string" ? m.orgName : "",
+        orgSlug: typeof m.orgSlug === "string" ? m.orgSlug : "",
+        viewerId: m.viewerId ?? null,
+        viewerName: typeof m.viewerName === "string" ? m.viewerName : "",
+        teams: Array.isArray(m.teams) ? m.teams.filter((t) => Boolean(t && typeof t === "object")) : [],
+        projects: Array.isArray(m.projects) ? m.projects.filter((p) => Boolean(p && typeof p === "object")) : [],
+        issuesTruncated: Boolean(m.issuesTruncated),
+      };
+    }
+    return {
+      savedAt: Number(parsed.savedAt) || 0,
+      metas: safeMetas,
+      issues: parsed.issues.filter(isCachedIssueRecord).map((i) => ({ ...sanitizeCachedIssue(i), description: null })),
+    };
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,1079 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  isValidEnvVarName,
+  buildPwshEnvLookupArgs,
+  expandHome,
+  parseConfig,
+  parseEnvKeyFromDotenv,
+  parseWorkspaceMeta,
+  parseIssues,
+  parseIssueComments,
+  graphqlRequest,
+  fetchWorkspaceBundle,
+  fetchIssueDetail,
+  normPath,
+  updateIssueFields,
+  setIssueDueAndReminder,
+  createLinearIssue,
+  postIssueComment,
+  serializeCache,
+  hydrateCache,
+} from "../mods/linear/api.js";
+import {
+  safeHexColor,
+  stateIconName,
+  priorityIconName,
+  todayIso,
+  isValidIsoDate,
+  presetDueDate,
+  localNineAmReminderIso,
+  pruneReminders,
+  reconcileRefreshedIssues,
+  dueInfo,
+  urgentIssues,
+  buildDailyToastPayload,
+  teamsForFolder,
+  scopeForFolder,
+  resolveRepoForIssue,
+  projectsForScope,
+  filterIssues,
+  groupIssues,
+  matchLiveHerdrTargets,
+  formatTerminalBrief,
+} from "../mods/linear/model.js";
+
+test("parseEnvKeyFromDotenv handles export, quotes, comments, and CRLF", () => {
+  const sample = [
+    "# comment",
+    "OTHER_KEY=abc",
+    'export LINEAR_API_KEY="lin_api_example_123" # trailing',
+  ].join("\r\n");
+  assert.equal(parseEnvKeyFromDotenv(sample, "LINEAR_API_KEY"), "lin_api_example_123");
+  assert.equal(parseEnvKeyFromDotenv("LINEAR_API_KEY='lin_single'\n", "LINEAR_API_KEY"), "lin_single");
+  assert.equal(parseEnvKeyFromDotenv("LINEAR_API_KEY = spaced_val\n", "LINEAR_API_KEY"), "spaced_val");
+  assert.equal(parseEnvKeyFromDotenv("LINEAR_API_KEY=first\nLINEAR_API_KEY=last\n", "LINEAR_API_KEY"), "last");
+  assert.equal(parseEnvKeyFromDotenv("FOO=bar", "LINEAR_API_KEY"), null);
+  assert.equal(expandHome("~/repo", "C:/"), "C:/repo");
+  assert.equal(expandHome("~/repo", "/"), "/repo");
+});
+
+test("parseConfig expands tilde paths, normalizes Windows slashes, and merges repos into repoChoices", () => {
+  const raw = JSON.stringify({
+    repos: {
+      eng: "~/code/acme-api",
+      WEB: "C:\\Users\\demo\\code\\acme-web\\",
+    },
+    repoChoices: ["~/code/acme-infra"],
+    workspaces: {
+      Personal: { label: "Personal", envVar: "LINEAR_PERSONAL_KEY" },
+    },
+  });
+  const cfg = parseConfig(raw, "C:\\Users\\demo");
+  assert.equal(cfg.repos.ENG, "C:/Users/demo/code/acme-api");
+  assert.equal(cfg.repos.WEB, "C:/Users/demo/code/acme-web");
+  assert.deepEqual(cfg.repoChoices, [
+    "C:/Users/demo/code/acme-infra",
+    "C:/Users/demo/code/acme-api",
+    "C:/Users/demo/code/acme-web",
+  ]);
+  assert.equal(cfg.workspaces.personal.envVar, "LINEAR_PERSONAL_KEY");
+});
+
+test("parseWorkspaceMeta and parseIssues attach doneStateId and sort states", () => {
+  const metaJson = {
+    data: {
+      viewer: { id: "u1", name: "Alex" },
+      organization: { id: "o1", name: "Acme", urlKey: "acme" },
+      teams: {
+        nodes: [
+          {
+            id: "t1",
+            key: "ENG",
+            name: "Engineering",
+            states: {
+              nodes: [
+                { id: "s_done", name: "Done", type: "completed", position: 1 },
+                { id: "s_todo", name: "Todo", type: "unstarted", position: 0 },
+                { id: "s_prog", name: "In Progress", type: "started", position: 0 },
+              ],
+            },
+          },
+        ],
+      },
+      projects: {
+        nodes: [
+          { id: "p1", name: "Core API", state: "started", teams: { nodes: [{ id: "t1", key: "ENG" }] } },
+          { id: "p_done", name: "Archived Old", state: "completed", teams: { nodes: [] } },
+        ],
+      },
+    },
+  };
+  const meta = parseWorkspaceMeta(metaJson, "personal");
+  assert.equal(meta.teams[0].doneStateId, "s_done");
+  assert.equal(meta.teams[0].defaultTodoStateId, "s_todo");
+  assert.deepEqual(meta.teams[0].states.map((s) => s.id), ["s_todo", "s_prog", "s_done"]);
+  assert.equal(meta.projects.length, 1);
+
+  const issuesJson = {
+    data: {
+      issues: {
+        nodes: [
+          {
+            id: "i1",
+            identifier: "ENG-121",
+            title: "Fix token refresh race condition",
+            url: "https://linear.app/acme/issue/ENG-121",
+            priority: 2,
+            priorityLabel: "High",
+            dueDate: "2027-01-05",
+            snoozedUntilAt: "2027-01-05T01:00:00.000Z",
+            state: { id: "s_todo", name: "Todo", type: "unstarted", color: "#e2e2e2" },
+            team: { id: "t1", key: "ENG", name: "Engineering" },
+            project: { id: "p1", name: "Core API" },
+          },
+        ],
+      },
+    },
+  };
+  const issues = parseIssues(issuesJson, "personal", meta);
+  assert.equal(issues[0].doneStateId, "s_done");
+  assert.equal(issues[0].project, "Core API");
+});
+
+test("parseIssueComments sorts comments chronologically", () => {
+  const res = parseIssueComments({
+    data: {
+      issue: {
+        id: "i1",
+        description: "Body",
+        comments: {
+          nodes: [
+            { id: "c2", body: "Later", createdAt: "2026-12-04T10:00:00Z", user: { name: "Alex" } },
+            { id: "c1", body: "Earlier", createdAt: "2026-12-04T08:00:00Z", user: { name: "Sam" } },
+          ],
+        },
+      },
+    },
+  });
+  assert.deepEqual(res.comments.map((c) => c.id), ["c1", "c2"]);
+});
+
+test("setIssueDueAndReminder dispatches both issueUpdate and issueReminder", async () => {
+  const calls = [];
+  const fakeFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push(body);
+    if (body.query.includes("UpdateIssue")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              issueUpdate: {
+                success: true,
+                issue: {
+                  id: "i1",
+                  identifier: "ENG-121",
+                  title: "Auth",
+                  dueDate: body.variables.input.dueDate,
+                  state: { id: "s1", name: "Todo", type: "unstarted" },
+                  team: { id: "t1", key: "ENG", name: "Engineering" },
+                },
+              },
+            },
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          data: {
+            issueReminder: {
+              success: true,
+              issue: { id: "i1", snoozedUntilAt: body.variables.reminderAt },
+            },
+          },
+        }),
+    };
+  };
+
+  const updated = await setIssueDueAndReminder(
+    "fake_token",
+    "i1",
+    { dueDate: "2027-01-05", reminderAt: "2027-01-05T01:00:00.000Z" },
+    "personal",
+    null,
+    fakeFetch,
+  );
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].variables.input, { dueDate: "2027-01-05" });
+  assert.equal(calls[1].variables.reminderAt, "2027-01-05T01:00:00.000Z");
+  assert.equal(updated.reminderAt, "2027-01-05T01:00:00.000Z");
+  assert.equal(updated.reminderScheduled, true);
+
+  // Clearing due date must NOT touch snoozedUntilAt (Triage Snooze)
+  await setIssueDueAndReminder("fake_token", "i1", { dueDate: null, reminderAt: null }, "personal", null, fakeFetch);
+  assert.deepEqual(calls[2].variables.input, { dueDate: null });
+
+  // Partial reminder failure still returns the saved dueDate + reminderWarning
+  const failRemFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.query.includes("UpdateIssue")) return fakeFetch(_url, opts);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data: { issueReminder: { success: false } } }) };
+  };
+  const partial = await setIssueDueAndReminder(
+    "fake_token",
+    "i1",
+    { dueDate: "2027-01-10", reminderAt: "2027-01-10T01:00:00.000Z" },
+    "personal",
+    null,
+    failRemFetch,
+  );
+  assert.equal(partial.dueDate, "2027-01-10");
+  assert.equal(partial.reminderScheduled, false);
+  assert.match(partial.reminderWarning, /rejected issueReminder/);
+});
+
+test("createLinearIssue and postIssueComment work with mocked GraphQL", async () => {
+  const fakeFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.query.includes("CreateIssue")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              issueCreate: {
+                success: true,
+                issue: {
+                  id: "i99",
+                  identifier: "ENG-199",
+                  title: body.variables.input.title,
+                  dueDate: body.variables.input.dueDate ?? null,
+                  state: { id: "s1", name: "Todo", type: "unstarted" },
+                  team: { id: "t1", key: "ENG", name: "Engineering" },
+                },
+              },
+            },
+          }),
+      };
+    }
+    if (body.query.includes("SetIssueReminder")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: { issueReminder: { success: true } },
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          data: {
+            commentCreate: {
+              success: true,
+              comment: { id: "c9", body: body.variables.input.body, createdAt: "2026-12-04T07:00:00Z", user: { name: "Alex" } },
+            },
+          },
+        }),
+    };
+  };
+
+  const { issue: created, reminderWarning } = await createLinearIssue(
+    "fake_token",
+    { teamId: "t1", title: "Ship Herdr Linear v1", dueDate: "2026-12-05" },
+    "2026-12-05T01:00:00.000Z",
+    "personal",
+    null,
+    fakeFetch,
+  );
+  assert.equal(reminderWarning, null);
+  assert.equal(created.identifier, "ENG-199");
+  assert.equal(created.reminderAt, "2026-12-05T01:00:00.000Z");
+
+  const cmt = await postIssueComment("fake_token", "i99", "  Looks great!  ", fakeFetch);
+  assert.equal(cmt.body, "Looks great!");
+});
+
+test("serializeCache strips unexpected fields & descriptions, and envVar/color validators reject unsafe strings", () => {
+  assert.equal(isValidEnvVarName("LINEAR_API_KEY"), true);
+  assert.equal(isValidEnvVarName("BAD; rm -rf /"), false);
+  const pwshArgs = buildPwshEnvLookupArgs(["LINEAR_API_KEY", "BAD;evil"]);
+  assert.equal(pwshArgs.includes("--"), false);
+  assert.match(pwshArgs[3], /@('LINEAR_API_KEY')|\('LINEAR_API_KEY'\)/);
+  const badCfg = parseConfig(JSON.stringify({ workspaces: { p: { envVar: "BAD$(whoami)" } } }), "C:/Users/demo");
+  assert.match(badCfg.error, /Invalid envVar name/);
+
+  assert.equal(safeHexColor("#5e6ad2", "#000000"), "#5e6ad2");
+  assert.equal(safeHexColor("accent", "#888888"), "#888888");
+  assert.equal(stateIconName("started", "In Review"), "state-review");
+  assert.equal(stateIconName("started", "In Progress"), "state-started");
+  assert.equal(stateIconName("backlog", "Backlog"), "state-backlog");
+  assert.equal(priorityIconName(1), "prio-urgent");
+  assert.equal(priorityIconName(2), "prio-high");
+  assert.equal(priorityIconName(0), "prio-none");
+
+  const raw = serializeCache({
+    metas: { personal: { ws: "personal", label: "Personal", apiKey: "MUST_NOT_SAVE", teams: [], projects: [] } },
+    issues: [{ id: "1", identifier: "ENG-1", title: "Test", description: "SECRET_LONG_BODY" }],
+  });
+  assert.equal(raw.includes("MUST_NOT_SAVE"), false);
+  assert.equal(raw.includes("SECRET_LONG_BODY"), false);
+  const hydrated = hydrateCache(raw);
+  assert.equal(hydrated.issues.length, 1);
+  assert.equal(hydrated.issues[0].description, null);
+  assert.equal(hydrated.metas.personal.apiKey, undefined);
+});
+
+test("fetchWorkspaceBundle paginates teams, projects, and issues across multiple pages", async () => {
+  const fakeFetch = async (_url, opts) => {
+    const { query, variables } = JSON.parse(opts.body);
+    if (query.includes("WorkspaceMeta")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              viewer: { id: "u1", name: "Alex" },
+              organization: { id: "o1", name: "Org", urlKey: "org" },
+              teams: { pageInfo: { hasNextPage: true, endCursor: "tc1" }, nodes: [{ id: "t1", key: "ENG", name: "Eng", states: { nodes: [] } }] },
+              projects: { pageInfo: { hasNextPage: true, endCursor: "pc1" }, nodes: [{ id: "p1", name: "Alpha", state: "started", teams: { nodes: [] } }] },
+            },
+          }),
+      };
+    }
+    if (query.includes("TeamsPage")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: { teams: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ id: "t2", key: "WEB", name: "Web", states: { nodes: [] } }] } },
+          }),
+      };
+    }
+    if (query.includes("ProjectsPage")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: { projects: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ id: "p2", name: "Beta", state: "started", teams: { nodes: [] } }] } },
+          }),
+      };
+    }
+    const page2 = variables.after === "ic1";
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          data: {
+            issues: {
+              pageInfo: { hasNextPage: !page2, endCursor: page2 ? null : "ic1" },
+              nodes: [{ id: page2 ? "i2" : "i1", identifier: page2 ? "ENG-2" : "ENG-1", title: "Item", state: { id: "s", name: "Todo", type: "unstarted" }, team: { id: "t1", key: "ENG", name: "Eng" } }],
+            },
+          },
+        }),
+    };
+  };
+  const bundle = await fetchWorkspaceBundle("fake_token", "personal", "Personal", fakeFetch);
+  assert.equal(bundle.meta.teams.length, 2);
+  assert.equal(bundle.meta.projects.length, 2);
+  assert.equal(bundle.issues.length, 2);
+  assert.equal(bundle.meta.issuesTruncated, false);
+});
+
+test("due date presets, calendar validation, and 9:00 AM reminder math", () => {
+  assert.equal(isValidIsoDate("2026-12-04"), true);
+  assert.equal(isValidIsoDate("2026-02-30"), false);
+  assert.equal(isValidIsoDate("not-a-date"), false);
+
+  // Friday Dec 4, 2026 07:00 local time
+  const friMorning = new Date(2026, 11, 4, 7, 0, 0, 0);
+  assert.equal(todayIso(friMorning), "2026-12-04");
+  assert.equal(presetDueDate("today", friMorning), "2026-12-04");
+  assert.equal(presetDueDate("tomorrow", friMorning), "2026-12-05");
+  assert.equal(presetDueDate("next_mon", friMorning), "2026-12-07");
+  assert.equal(presetDueDate("plus_7d", friMorning), "2026-12-11");
+  assert.equal(presetDueDate("clear", friMorning), null);
+
+  // Before 9 AM: schedules 9:00 AM same day
+  const remMorning = new Date(localNineAmReminderIso("2026-12-04", friMorning));
+  assert.equal(remMorning.getHours(), 9);
+  assert.equal(remMorning.getMinutes(), 0);
+
+  // After 9 AM on same day: returns null rather than scheduling a surprise non-9AM time
+  const friAfternoon = new Date(2026, 11, 4, 14, 15, 0, 0);
+  assert.equal(localNineAmReminderIso("2026-12-04", friAfternoon), null);
+
+  assert.equal(dueInfo("2026-12-01", "2026-12-04").kind, "overdue");
+  assert.equal(dueInfo("2026-12-04", "2026-12-04").kind, "today");
+  assert.equal(dueInfo("2027-01-05", "2026-12-04").kind, "upcoming");
+});
+
+test("teamsForFolder matches both main checkout and D:/worktrees/<repo>/<branch>", () => {
+  const repos = {
+    ENG: "C:/Users/demo/code/acme-api",
+    WEB: "C:/Users/demo/code/acme-web",
+  };
+  assert.deepEqual(teamsForFolder("C:\\Users\\demo\\code\\acme-api\\src", repos), ["ENG"]);
+  assert.deepEqual(teamsForFolder("D:/worktrees/acme-api/eng-121-auth", repos), ["ENG"]);
+  assert.deepEqual(teamsForFolder("D:/scratch/random", repos), []);
+
+  // Project-per-repo auto-slug & explicit project mapping win over Team-per-repo
+  const cfg = {
+    repos: { ENG: "C:/Users/demo/code/acme-api" },
+    projects: { "design system": "C:/Users/demo/code/ui-kit" },
+    repoChoices: ["C:/Users/demo/code/acme-cli", "C:/Users/demo/code/acme-api", "C:/Users/demo/code/ui-kit"],
+  };
+  const issues = [{ id: "1", team: "P", project: "acme-cli" }, { id: "2", team: "P", project: "Design System" }];
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/acme-cli", cfg, issues, {}), {
+    teams: [],
+    projects: ["acme-cli"],
+    label: "acme-cli",
+  });
+  assert.equal(resolveRepoForIssue({ team: "P", project: "acme-cli" }, cfg), "C:/Users/demo/code/acme-cli");
+  assert.equal(resolveRepoForIssue({ team: "P", project: "Design System" }, cfg), "C:/Users/demo/code/ui-kit");
+  assert.equal(resolveRepoForIssue({ team: "ENG", project: "Q1 Roadmap" }, cfg), "C:/Users/demo/code/acme-api");
+});
+
+test("filterIssues, groupIssues, projectsForScope, and urgent toast payload", () => {
+  const sample = [
+    {
+      id: "1",
+      ws: "personal",
+      identifier: "ENG-121",
+      title: "Token refresh check",
+      team: "ENG",
+      project: "Core API",
+      state: "Todo",
+      stateType: "unstarted",
+      dueDate: "2026-12-04",
+      priority: 2,
+      updatedAt: "2026-12-04T01:00:00Z",
+    },
+    {
+      id: "2",
+      ws: "work",
+      identifier: "WEB-88",
+      title: "Session router",
+      team: "WEB",
+      project: null,
+      state: "In Progress",
+      stateType: "started",
+      dueDate: "2026-12-01",
+      priority: 1,
+      updatedAt: "2026-12-04T02:00:00Z",
+    },
+  ];
+
+  assert.equal(filterIssues(sample, { ws: "personal", status: "all" }).length, 1);
+  assert.equal(filterIssues(sample, { repoScope: "space", repoTeams: ["WEB"], status: "all" })[0].id, "2");
+  assert.equal(filterIssues(sample, { project: "__none__", status: "all" })[0].id, "2");
+
+  const byProj = groupIssues(sample, "project");
+  assert.deepEqual(byProj.map((g) => g.label), ["Core API", "No project"]);
+
+  const byState = groupIssues(sample, "state");
+  assert.deepEqual(byState.map((g) => g.label), ["In Progress", "Todo"]);
+
+  const pScope = projectsForScope(sample, {}, { ws: "all" });
+  assert.equal(pScope.ungroupedCount, 1);
+  assert.equal(pScope.projects[0].name, "Core API");
+
+  const urgent = urgentIssues(sample, "2026-12-04");
+  assert.deepEqual(urgent.map((i) => i.id), ["2", "1"]);
+  const toast = buildDailyToastPayload(sample, "2026-12-04");
+  assert.match(toast.title, /1 due today · 1 overdue/);
+  assert.match(toast.body, /WEB-88/);
+});
+
+test("matchLiveHerdrTargets enforces token boundaries so ENG-12 never matches ENG-121", () => {
+  const issues = [
+    { id: "a", identifier: "ENG-12", branchName: "eng-12-short" },
+    { id: "b", identifier: "ENG-121", branchName: "eng-121-auth" },
+  ];
+  const spacesList = [
+    {
+      id: "sp1",
+      name: "acme-api",
+      folder: "D:/worktrees/acme-api/eng-121-auth",
+      branch: "eng-121-auth",
+      active: true,
+      tabs: [{ id: "tb1", name: "ENG-121 Auth", active: true, status: "working" }],
+    },
+  ];
+  const panesList = [
+    {
+      pane: "pa1",
+      tab: "tb1",
+      terminal: "t9",
+      branch: "eng-121-auth",
+      cwd: "D:/worktrees/acme-api/eng-121-auth",
+      status: "working",
+      focused: true,
+    },
+  ];
+
+  const matched = matchLiveHerdrTargets(issues, spacesList, panesList);
+  assert.equal(matched.has("a"), false);
+  assert.equal(matched.get("b")?.tabId, "tb1");
+  assert.equal(matched.get("b")?.status, "working");
+
+  const brief = formatTerminalBrief(
+    { identifier: "ENG-121", title: "Auth", url: "https://linear.app/x", state: "Todo", description: "Check expiry" },
+    [{ author: "Alex", body: "Ready for review" }],
+  );
+  assert.match(brief, /ENG-121/);
+  assert.match(brief, /Ready for review/);
+});
+
+test("fetchWorkspaceBundle rejects cleanly without unhandledRejection when metadata fails early", async () => {
+  let unhandled = false;
+  const onUnhandled = () => {
+    unhandled = true;
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const slowIssuesFastFailMeta = async (_url, opts) => {
+      const { query } = JSON.parse(opts.body);
+      if (query.includes("WorkspaceMeta")) {
+        return { ok: false, status: 401, text: async () => '{"errors":[{"message":"Unauthorized"}]}' };
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: { issues: { pageInfo: { hasNextPage: false }, nodes: [] } } }),
+      };
+    };
+    await assert.rejects(() => fetchWorkspaceBundle("bad_key", "personal", "Personal", slowIssuesFastFailMeta), /Invalid/);
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(unhandled, false);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("hydrateCache tolerates corrupt null entries, and setIssueDueAndReminder clears stale reminderAt when afternoon due date has no reminder", async () => {
+  const corrupt = JSON.stringify({
+    v: 1,
+    savedAt: 123,
+    metas: { personal: null, valid: { ws: "valid", teams: [null, { id: "t1" }], projects: "bad" } },
+    issues: [null, 42, {}, { id: "ok1", identifier: "ENG-9", title: "Safe", children: [null], labels: [null] }],
+  });
+  const hydrated = hydrateCache(corrupt);
+  assert.equal(hydrated.issues.length, 1);
+  assert.equal(hydrated.issues[0].id, "ok1");
+  assert.deepEqual(hydrated.issues[0].children, []);
+  assert.equal(hydrated.metas.personal, undefined);
+  assert.deepEqual(hydrated.metas.valid.projects, []);
+
+  const fakeUpdateOnly = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          data: {
+            issueUpdate: {
+              success: true,
+              issue: {
+                id: "i1",
+                identifier: "ENG-1",
+                title: "Today PM",
+                dueDate: body.variables.input.dueDate,
+                reminderAt: "2027-02-01T01:00:00.000Z",
+                state: { id: "s1", name: "Todo", type: "unstarted" },
+                team: { id: "t1", key: "ENG", name: "Eng" },
+              },
+            },
+          },
+        }),
+    };
+  };
+  const updated = await setIssueDueAndReminder(
+    "fake_token",
+    "i1",
+    { dueDate: "2026-12-04", reminderAt: null },
+    "personal",
+    null,
+    fakeUpdateOnly,
+  );
+  assert.equal(updated.dueDate, "2026-12-04");
+  assert.equal(updated.reminderAt, null);
+  assert.equal(updated.reminderScheduled, false);
+});
+
+test("pruneReminders, reconcileRefreshedIssues, repoProjects in projectsForScope, and multi-org identifier disambiguation", async () => {
+  const nowTs = Date.parse("2026-12-04T09:05:00Z");
+  const { next, changed } = pruneReminders(
+    {
+      expired: "2026-12-04T09:00:00Z",
+      future: "2026-12-05T09:00:00Z",
+      corrupt: "not-a-date",
+    },
+    nowTs,
+  );
+  assert.equal(changed, true);
+  assert.deepEqual(next, { future: "2026-12-05T09:00:00Z" });
+
+  // Tombstone & in-flight mutation reconciliation prevents completed-card resurrection even past wall-clock TTL
+  // when `refreshStartSeq < entry.seq` (a slow refresh started before the mutation finished).
+  const overrides = new Map([
+    ["done-1", { seq: 2, until: nowTs + 20_000, closed: true }],
+    [
+      "edited-1",
+      {
+        seq: 2,
+        until: nowTs + 15_000,
+        closed: false,
+        patch: { id: "edited-1", state: "In Progress", updatedAt: "2026-12-04T09:05:00Z" },
+      },
+    ],
+    [
+      "created-1",
+      {
+        seq: 2,
+        until: nowTs + 15_000,
+        closed: false,
+        created: true,
+        patch: { id: "created-1", identifier: "ENG-200", state: "Todo", updatedAt: "2026-12-04T09:05:00Z" },
+      },
+    ],
+  ]);
+  const staleServerSnapshot = [
+    { id: "done-1", identifier: "ENG-10", state: "Todo", updatedAt: "2026-12-04T09:00:00Z" },
+    { id: "edited-1", identifier: "ENG-11", state: "Todo", updatedAt: "2026-12-04T09:00:00Z" },
+  ];
+  // Even 5 minutes later (`nowTs + 300_000`), a pre-mutation refresh (`refreshStartSeq = 1 < seq 2`) cannot resurrect `done-1`!
+  const reconciledSlow = reconcileRefreshedIssues(staleServerSnapshot, overrides, nowTs + 300_000, 1);
+  assert.deepEqual(reconciledSlow.map((i) => i.id), ["created-1", "edited-1"]);
+  assert.equal(reconciledSlow[1].state, "In Progress");
+
+  // Once a post-mutation refresh (`refreshStartSeq = 2`) arrives after TTL, expired tombstones clean up cleanly.
+  reconcileRefreshedIssues([], overrides, nowTs + 300_000, 2);
+  assert.equal(overrides.size, 0);
+
+  // Removed-workspace created overrides are purged immediately so removed orgs never linger
+  const removedOrgMap = new Map([
+    ["gone-1", { seq: 5, until: nowTs + 60_000, created: true, patch: { id: "gone-1", ws: "removed" } }],
+  ]);
+  assert.deepEqual(reconcileRefreshedIssues([], removedOrgMap, nowTs, 1, new Set(["personal"])), []);
+  assert.equal(removedOrgMap.size, 0);
+
+  // Cross-org project name in orgB never shadows orgA's mapped team in scopeForFolder + filterIssues
+  const crossScope = scopeForFolder("/root/repo", { repos: { ENG: "/root/repo" } }, [], { orgB: { projects: [{ name: "Repo" }] } }, "all");
+  assert.deepEqual(crossScope.teams, ["ENG"]);
+  assert.deepEqual(crossScope.projects, ["Repo"]);
+  assert.equal(
+    filterIssues(
+      [{ id: "a1", ws: "orgA", team: "ENG", project: null, stateType: "unstarted" }],
+      { ws: "orgA", status: "all", repoScope: "space", repoTeams: crossScope.teams, repoProjects: crossScope.projects },
+    ).length,
+    1,
+  );
+
+  // Disambiguated worktree slugs & custom worktreeRoot prevent same-basename repos from cross-matching
+  const sameBaseCfg = {
+    repos: { PAPI: "C:/Users/demo/personal/api", WAPI: "C:/Users/demo/work/api" },
+    repoChoices: ["C:/Users/demo/personal/api", "C:/Users/demo/work/api"],
+    worktreeRoot: "D:/custom-wt",
+  };
+  assert.deepEqual(scopeForFolder("D:/custom-wt/work-api/eng-1", sameBaseCfg, [], {}, "all").teams, ["WAPI"]);
+  assert.deepEqual(scopeForFolder("D:/custom-wt/api/eng-1", sameBaseCfg, [], {}, "all").teams, []);
+
+  // Hash-suffixed repo slugs emitted by `repoWorktreeSlug(..., true)` also match cleanly
+  const { repoWorktreeSlug } = await import("../mods/linear-agent/task.js");
+  const hashedSlug = repoWorktreeSlug("C:/Users/demo/work/api", [], true);
+  assert.deepEqual(scopeForFolder(`D:/custom-wt/${hashedSlug}/eng-1`, sameBaseCfg, [], {}, "all").teams, ["WAPI"]);
+
+  // projectsForScope respects repoProjects in 1-project-per-repo spaces
+  const scopedProjs = projectsForScope(
+    [
+      { id: "1", ws: "personal", team: "P", project: "acme-cli" },
+      { id: "2", ws: "personal", team: "P", project: "acme-web" },
+    ],
+    { personal: { projects: [{ id: "p1", name: "acme-cli" }, { id: "p2", name: "acme-web" }] } },
+    { ws: "personal", repoScope: "space", repoProjects: ["acme-cli"] },
+  );
+  assert.deepEqual(scopedProjs.projects.map((p) => p.name), ["acme-cli"]);
+
+  // Multi-org duplicate identifier (`ENG-12` in Personal vs Work) only matches the mapped repo's pane!
+  const dupIssues = [
+    { id: "pers-12", ws: "personal", identifier: "ENG-12", team: "ENG", project: null, branchName: null },
+    { id: "work-12", ws: "work", identifier: "ENG-12", team: "WENG", project: "Work App", branchName: null },
+  ];
+  const cfg = {
+    projects: { "work app": "C:/Users/demo/code/work-app" },
+    repoChoices: ["C:/Users/demo/code/work-app"],
+  };
+  const workSpaces = [
+    {
+      id: "sp-work",
+      name: "work-app",
+      folder: "C:/Users/demo/code/work-app",
+      active: true,
+      tabs: [{ id: "tb-work", name: "ENG-12 Fix", active: true, status: "working" }],
+    },
+  ];
+  const workPanes = [
+    {
+      pane: "pa-work",
+      tab: "tb-work",
+      terminal: "t1",
+      cwd: "C:/Users/demo/code/work-app",
+      title: "ENG-12",
+      status: "working",
+      focused: true,
+    },
+  ];
+  const matches = matchLiveHerdrTargets(dupIssues, workSpaces, workPanes, cfg);
+  assert.equal(matches.has("work-12"), true);
+  assert.equal(matches.has("pers-12"), false);
+
+  // Even with ZERO repo mapping, an ambiguous bare `ENG-12` pane never attaches to both orgs' issues,
+  // while an exact branchName disambiguates to the owning org only!
+  const unmappedAmbiguous = matchLiveHerdrTargets(
+    [
+      { id: "p12", ws: "personal", identifier: "ENG-12", team: "ENG", project: null, branchName: "eng-12-personal" },
+      { id: "w12", ws: "acme", identifier: "ENG-12", team: "ENG", project: null, branchName: "eng-12-acme" },
+    ],
+    [{ id: "sp1", name: "scratch", folder: "C:/scratch", tabs: [{ id: "tb1", name: "ENG-12", status: "working" }] }],
+    [{ pane: "pa1", tab: "tb1", terminal: "t1", cwd: "C:/scratch", title: "ENG-12", branch: "", status: "working" }],
+    {},
+  );
+  assert.equal(unmappedAmbiguous.size, 0);
+
+  const branchDisambiguated = matchLiveHerdrTargets(
+    [
+      { id: "p12", ws: "personal", identifier: "ENG-12", team: "ENG", project: null, branchName: "eng-12-personal" },
+      { id: "w12", ws: "acme", identifier: "ENG-12", team: "ENG", project: null, branchName: "eng-12-acme" },
+    ],
+    [{ id: "sp1", name: "scratch", folder: "C:/scratch", tabs: [{ id: "tb1", name: "ENG-12", status: "working" }] }],
+    [{ pane: "pa1", tab: "tb1", terminal: "t1", cwd: "C:/scratch", title: "ENG-12", branch: "eng-12-acme", status: "working" }],
+    {},
+  );
+  assert.equal(branchDisambiguated.has("w12"), true);
+  assert.equal(branchDisambiguated.has("p12"), false);
+
+  // Even when two orgs have the exact same branchName and no repo/project mapping, cross-org ties are
+  // rejected deterministically in BOTH input orders instead of picking whichever org came first!
+  const sameBranchPair = [
+    { id: "p12", ws: "personal", identifier: "ENG-12", team: "ENG", project: null, branchName: "eng-12" },
+    { id: "w12", ws: "acme", identifier: "ENG-12", team: "ENG", project: null, branchName: "eng-12" },
+  ];
+  const sameBranchSpaces = [{ id: "sp1", name: "scratch", folder: "C:/scratch", tabs: [{ id: "tb1", name: "ENG-12", status: "working" }] }];
+  const sameBranchPanes = [{ pane: "pa1", tab: "tb1", terminal: "t1", cwd: "C:/scratch", title: "ENG-12", branch: "eng-12", status: "working" }];
+  assert.equal(matchLiveHerdrTargets(sameBranchPair, sameBranchSpaces, sameBranchPanes, {}).size, 0);
+  assert.equal(matchLiveHerdrTargets([...sameBranchPair].reverse(), sameBranchSpaces, sameBranchPanes, {}).size, 0);
+});
+
+test("repository source tree contains zero live API tokens or private keys", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const secretRegex =
+    /lin_api_(?!example_123\b)[A-Za-z0-9]{12,}|lin_oauth_[A-Za-z0-9]{12,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+
+  const walk = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === ".git" || ent.name === "node_modules") continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walk(full));
+      else out.push(full);
+    }
+    return out;
+  };
+
+  for (const filePath of walk(repoRoot)) {
+    const rel = path.relative(repoRoot, filePath);
+    assert.notEqual(path.basename(filePath).toLowerCase(), "linear.json", `linear.json must never live in repo (${rel})`);
+    const content = fs.readFileSync(filePath, "utf8");
+    assert.equal(secretRegex.test(content), false, `Potential token/secret detected in ${rel}`);
+  }
+});
+
+test("updateIssueFields rejects null payload and open.js safeUrl enforces strict credential-free https:// URLs", async () => {
+  await assert.rejects(
+    () =>
+      updateIssueFields("fake_token", "i1", { priority: 1 }, "personal", null, async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: { issueUpdate: null } }),
+      })),
+    /rejected issueUpdate/,
+  );
+
+  // Evaluate pure safeUrl helper from open.js without Herdr host module
+  const openSrc = fs
+    .readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../mods/linear/open.js"), "utf8")
+    .replace(/^import\s+.*from\s+"herdr";\r?\n/m, "const exec = () => {}, window = () => null, checking = () => true;\n");
+  const modUrl = `data:text/javascript;base64,${Buffer.from(openSrc).toString("base64")}`;
+  const { safeUrl } = await import(modUrl);
+  assert.equal(safeUrl("https://linear.app/acme/issue/ENG-1"), "https://linear.app/acme/issue/ENG-1");
+  assert.equal(safeUrl("https:example.com"), null);
+  assert.equal(safeUrl("https://user:pass@example.com/path"), null);
+  assert.equal(safeUrl("http://linear.app/acme"), null);
+  assert.equal(safeUrl("javascript:alert(1)"), null);
+});
+
+test("fetchIssueDetail paginates >50 comments, GraphQL parsers tolerate null nodes, and POSIX paths preserve case & literal backslashes", async () => {
+  // 1. Multi-page comment pagination (>50 comments) + nullable comment entries
+  let calls = 0;
+  const pagedDetailFetch = async (_url, opts) => {
+    calls++;
+    const { variables } = JSON.parse(opts.body);
+    if (!variables.after) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              issue: {
+                id: "iss-1",
+                updatedAt: "2026-12-04T09:00:00.000Z",
+                description: null,
+                dueDate: null,
+                snoozedUntilAt: null,
+                comments: {
+                  pageInfo: { hasNextPage: true, endCursor: "cur-50" },
+                  nodes: [
+                    null,
+                    { id: "c2", body: "Second", createdAt: "2026-12-04T08:02:00.000Z", user: { name: "Bob" } },
+                  ],
+                },
+              },
+            },
+          }),
+      };
+    }
+    assert.equal(variables.after, "cur-50");
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          data: {
+            issue: {
+              comments: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  { id: "c1", body: "First", createdAt: "2026-12-04T08:01:00.000Z", user: null },
+                  { id: "c2", body: "Second", createdAt: "2026-12-04T08:02:00.000Z", user: { name: "Bob" } },
+                ],
+              },
+            },
+          },
+        }),
+    };
+  };
+  const detail = await fetchIssueDetail("fake_token", "iss-1", pagedDetailFetch);
+  assert.equal(calls, 2);
+  assert.equal(detail.hasIssue, true);
+  assert.equal(detail.updatedAt, "2026-12-04T09:00:00.000Z");
+  assert.equal(detail.description, null);
+  assert.equal(detail.dueDate, null);
+  assert.deepEqual(detail.comments.map((c) => c.id), ["c1", "c2"]);
+
+  // 2. Nullable entries in teams, states, projects, issues, children, and labels never throw
+  const metaWithNulls = parseWorkspaceMeta({
+    data: {
+      organization: { name: "Acme", urlKey: "acme" },
+      viewer: { id: "u1", name: "Dev" },
+      teams: { nodes: [null, { id: "t1", key: "ENG", name: "Eng", states: { nodes: [null, { id: "s1", name: "Done", type: "completed" }] } }] },
+      projects: { nodes: [null, { id: "p1", name: "Core", state: "started", teams: { nodes: [null, { id: "t1", key: "ENG" }] } }] },
+    },
+  });
+  assert.equal(metaWithNulls.teams.length, 1);
+  assert.equal(metaWithNulls.teams[0].doneStateId, "s1");
+  assert.equal(metaWithNulls.projects.length, 1);
+
+  const issuesWithNulls = parseIssues(
+    {
+      data: {
+        issues: {
+          nodes: [
+            null,
+            {
+              id: "i1",
+              identifier: "ENG-7",
+              title: "Nullable test",
+              team: { id: "t1", key: "ENG", states: { nodes: [null, { id: "s1", type: "completed" }] } },
+              children: { nodes: [null, { id: "c9", identifier: "ENG-8", title: "Child" }] },
+              labels: { nodes: [null, { id: "l1", name: "bug" }] },
+            },
+          ],
+        },
+      },
+    },
+    "personal",
+    metaWithNulls,
+  );
+  assert.equal(issuesWithNulls.length, 1);
+  assert.equal(issuesWithNulls[0].doneStateId, "s1");
+  assert.equal(issuesWithNulls[0].children.length, 1);
+  assert.equal(issuesWithNulls[0].labels.length, 1);
+
+  // 3. POSIX case sensitivity (`/repos/App` !== `/repos/app`) + literal POSIX backslashes vs Windows case-insensitivity
+  const posixRepos = { UPPER: "/repos/App", LOWER: "/repos/app", BACK: "/tmp/foo\\bar" };
+  assert.deepEqual(teamsForFolder("/repos/App/src", posixRepos), ["UPPER"]);
+  assert.deepEqual(teamsForFolder("/repos/app/src", posixRepos), ["LOWER"]);
+  assert.deepEqual(teamsForFolder("/tmp/foo\\bar/sub", posixRepos), ["BACK"]);
+  assert.equal(normPath("/tmp/foo\\bar/"), "/tmp/foo\\bar");
+  assert.equal(expandHome("~/foo\\bar", "/home/alice"), "/home/alice/foo\\bar");
+  assert.equal(expandHome("~/foo\\bar", "C:\\Users\\alice"), "C:/Users/alice/foo/bar");
+
+  const winRepos = { WIN: "C:\\Code\\App" };
+  assert.deepEqual(teamsForFolder("c:/code/app/src", winRepos), ["WIN"]);
+
+  // 4. `graphqlRequest` enforces GPUI-style `scheduleTimeout` across BOTH response headers AND stalled body streaming (`res.text()`),
+  //    and cancels scheduled timers once the response settles.
+  let cancelledCount = 0;
+  const nodeTimerAdapter = (ms, cb) => {
+    const id = setTimeout(cb, ms);
+    return () => {
+      cancelledCount++;
+      clearTimeout(id);
+    };
+  };
+  await assert.rejects(
+    () =>
+      graphqlRequest(
+        "fake_token",
+        "query { viewer { id } }",
+        {},
+        async () => ({
+          ok: true,
+          status: 200,
+          text: () => new Promise(() => {}),
+        }),
+        30,
+        nodeTimerAdapter,
+      ),
+    /timed out/,
+  );
+  assert.equal(cancelledCount, 1);
+
+  const okJson = await graphqlRequest(
+    "fake_token",
+    "query { viewer { id } }",
+    {},
+    async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: { viewer: { id: "v1" } } }),
+    }),
+    5000,
+    nodeTimerAdapter,
+  );
+  assert.equal(okJson?.data?.viewer?.id, "v1");
+  assert.equal(cancelledCount, 2);
+
+  // 5. `fetchWorkspaceBundle` deduplicates shifted cursor-page issues by `id` (keeping newest `updatedAt`), and `parseConfig` ignores `__proto__`
+  let pageCall = 0;
+  const dupPageFetch = async (_url, opts) => {
+    const { query } = JSON.parse(opts.body);
+    if (query.includes("WorkspaceMeta")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              viewer: { id: "v1", name: "Me" },
+              organization: { name: "Org", urlKey: "org" },
+              teams: { pageInfo: { hasNextPage: false }, nodes: [{ id: "t1", key: "ENG", name: "Eng", states: { nodes: [] } }] },
+              projects: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          }),
+      };
+    }
+    pageCall++;
+    if (pageCall === 1) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              issues: {
+                pageInfo: { hasNextPage: true, endCursor: "c1" },
+                nodes: [{ id: "dup-1", identifier: "ENG-1", title: "Old", updatedAt: "2026-12-04T01:00:00.000Z", team: { id: "t1", key: "ENG" } }],
+              },
+            },
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          data: {
+            issues: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [{ id: "dup-1", identifier: "ENG-1", title: "Newer", updatedAt: "2026-12-04T02:00:00.000Z", team: { id: "t1", key: "ENG" } }],
+            },
+          },
+        }),
+    };
+  };
+  const deduped = await fetchWorkspaceBundle("fake_token", "personal", "Personal", dupPageFetch);
+  assert.equal(deduped.issues.length, 1);
+  assert.equal(deduped.issues[0].title, "Newer");
+
+  const protoCfg = parseConfig('{"workspaces":{"__proto__":{"envVar":"LINEAR_API_KEY"}},"projects":{"__proto__":"/tmp/x"}}', "/home/dev");
+  assert.equal(Object.hasOwn(protoCfg.workspaces, "__proto__"), false);
+  assert.equal(({}).envVar, undefined);
+
+  // 6. `resolveRepoForIssue` uses Object.hasOwn so project/team names like "Constructor" or "__proto__" never match Object.prototype
+  assert.equal(resolveRepoForIssue({ project: "Constructor", team: "toString" }, { projects: {}, repos: {} }), null);
+  assert.equal(resolveRepoForIssue({ project: "__proto__" }, { projects: {} }), null);
+
+  // 7. Root-path repo (`/` or `C:/`) matches subfolders without `//` mismatch, and array `repos` keeps secondary choices
+  assert.deepEqual(teamsForFolder("C:/sub/project", { ROOT: "C:\\" }), ["ROOT"]);
+  assert.deepEqual(teamsForFolder("/sub/project", { PROOT: "/" }), ["PROOT"]);
+  const arrCfg = parseConfig('{"repos":{"ENG":["/a","/b"]}}', "/home/dev");
+  assert.deepEqual(arrCfg.repoChoices, ["/a", "/b"]);
+});
+
+test("QuickJS shell compatibility: mods never call setTimeout, clearTimeout, setInterval, clearInterval, or AbortController", () => {
+  const modsRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "mods");
+  const banned = /\b(?:setTimeout|clearTimeout|setInterval|clearInterval|AbortController)\b/;
+  const jsFiles = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && ent.name.endsWith(".js")) jsFiles.push(full);
+    }
+  };
+  walk(modsRoot);
+  assert.ok(jsFiles.length >= 9, "expected all mod JS files to be scanned");
+  for (const file of jsFiles) {
+    const src = fs.readFileSync(file, "utf8");
+    const hit = src.match(banned);
+    assert.equal(
+      hit,
+      null,
+      `Forbidden QuickJS shell global '${hit?.[0] ?? ""}' found in ${path.relative(modsRoot, file)} (use cx.timer.after / cx.timer.every instead)`,
+    );
+  }
+});

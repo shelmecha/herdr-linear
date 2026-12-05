@@ -1,0 +1,18 @@
+node_modules/
+*.log
+.DS_Store
+desktop.ini
+herdr-shot.png
+mods/*/gpui-kit.d.ts
+types/
+mods/*/jsconfig.json
+
+# Never commit local Linear / API credentials
+.env
+.env.*
+!.env.example
+linear.json
+*.pem
+*.key
+*secret*
+*credentials*

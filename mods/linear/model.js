@@ -1,0 +1,863 @@
+// Pure filtering, grouping, due-date & timed-reminder math, repo auto-scoping,
+// and live Herdr space/tab/pane branch matching. Zero Herdr host imports.
+
+import { isWindowsPath, normPath, pathIdentity } from "./api.js";
+
+export const STATUSES = [
+  { id: "all", label: "All", types: null, icon: "layers" },
+  { id: "due", label: "Due", types: null, dueOnly: true, icon: "calendar" },
+  { id: "todo", label: "Todo", types: ["unstarted"], icon: "state-todo" },
+  { id: "doing", label: "Active", types: ["started"], icon: "state-started" },
+  { id: "backlog", label: "Backlog", types: ["backlog", "triage"], icon: "state-backlog" },
+];
+
+export const GROUP_MODES = [
+  { id: "none", label: "Flat" },
+  { id: "project", label: "Project" },
+  { id: "state", label: "State" },
+];
+
+export const DUE_PRESETS = [
+  { id: "today", label: "Today" },
+  { id: "tomorrow", label: "Tomorrow" },
+  { id: "next_mon", label: "Next Mon" },
+  { id: "plus_7d", label: "+7d" },
+  { id: "clear", label: "Clear" },
+];
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const STATE_GROUP_ORDER = {
+  triage: 0,
+  started: 1,
+  unstarted: 2,
+  backlog: 3,
+  completed: 4,
+  canceled: 5,
+};
+
+export function todayIso(now = new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function isValidIsoDate(str) {
+  if (typeof str !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(str.trim())) return false;
+  const [ys, ms, ds] = str.trim().split("-");
+  const y = Number(ys), m = Number(ms), d = Number(ds);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+export function addDaysIso(baseDate, days) {
+  const dt = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + days, 12, 0, 0, 0);
+  return todayIso(dt);
+}
+
+export function presetDueDate(presetId, now = new Date()) {
+  if (presetId === "clear" || !presetId) return null;
+  if (presetId === "today") return todayIso(now);
+  if (presetId === "tomorrow") return addDaysIso(now, 1);
+  if (presetId === "plus_7d") return addDaysIso(now, 7);
+  if (presetId === "next_mon") {
+    const dow = now.getDay(); // 0=Sun..6=Sat
+    const delta = dow === 1 ? 7 : ((8 - dow) % 7) || 7;
+    return addDaysIso(now, delta);
+  }
+  return null;
+}
+
+export function safeHexColor(color, fallback = "#888888") {
+  return typeof color === "string" && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(color.trim())
+    ? color.trim()
+    : fallback;
+}
+
+export function stateIconName(stateType, stateName = "") {
+  if (stateType === "triage") return "state-triage";
+  if (stateType === "backlog") return "state-backlog";
+  if (stateType === "unstarted") return "state-todo";
+  if (stateType === "started") {
+    return /review|qa|test|verify/i.test(String(stateName ?? "")) ? "state-review" : "state-started";
+  }
+  if (stateType === "completed") return "state-done";
+  if (stateType === "canceled") return "state-canceled";
+  return "state-todo";
+}
+
+export function priorityIconName(priority = 0) {
+  if (priority === 1) return "prio-urgent";
+  if (priority === 2) return "prio-high";
+  if (priority === 3) return "prio-med";
+  if (priority === 4) return "prio-low";
+  return "prio-none";
+}
+
+export function localNineAmReminderIso(isoDate, now = new Date()) {
+  if (!isValidIsoDate(isoDate)) return null;
+  const today = todayIso(now);
+  if (isoDate < today) return null;
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const nineAm = new Date(y, m - 1, d, 9, 0, 0, 0);
+  return nineAm.getTime() > now.getTime() + 60_000 ? nineAm.toISOString() : null;
+}
+
+export function pruneReminders(remindersMap = {}, nowTs = Date.now()) {
+  const next = {};
+  let changed = false;
+  if (!remindersMap || typeof remindersMap !== "object") return { next, changed: false };
+  for (const [id, iso] of Object.entries(remindersMap)) {
+    const ts = typeof iso === "string" ? Date.parse(iso) : NaN;
+    if (id && Number.isFinite(ts) && ts > nowTs) {
+      next[id] = iso;
+    } else {
+      changed = true;
+    }
+  }
+  return { next, changed };
+}
+
+/**
+ * Prevents an in-flight `refresh()` (no matter how slow) or short Linear read-after-write lag
+ * from resurrecting a completed issue or reverting a newer local mutation.
+ *
+ * Overrides carry a monotonic `seq`. An override is never dropped by a refresh whose
+ * `refreshStartSeq < entry.seq` (meaning the refresh started before the mutation finished).
+ */
+export function reconcileRefreshedIssues(
+  fetchedIssues = [],
+  overridesMap = null,
+  nowTs = Date.now(),
+  refreshStartSeq = Number.MAX_SAFE_INTEGER,
+  activeWorkspaces = null,
+) {
+  if (!(overridesMap instanceof Map) || overridesMap.size === 0) return fetchedIssues;
+  for (const [id, entry] of overridesMap.entries()) {
+    if (!entry) {
+      overridesMap.delete(id);
+      continue;
+    }
+    if (activeWorkspaces instanceof Set && entry.patch?.ws && !activeWorkspaces.has(entry.patch.ws)) {
+      overridesMap.delete(id);
+      continue;
+    }
+    const seq = Number(entry.seq) || 0;
+    const caughtUp = refreshStartSeq >= seq;
+    if (caughtUp && !(entry.until > nowTs)) {
+      overridesMap.delete(id);
+    }
+  }
+  if (overridesMap.size === 0) return fetchedIssues;
+
+  const seenIds = new Set();
+  const out = [];
+  for (const item of fetchedIssues) {
+    const ov = overridesMap.get(item.id);
+    if (!ov) {
+      out.push(item);
+      continue;
+    }
+    seenIds.add(item.id);
+    const seq = Number(ov.seq) || 0;
+    const refreshPredatesMutation = refreshStartSeq < seq;
+
+    if (ov.closed) {
+      // Suppress stale open snapshot from any pre-mutation refresh or short replica lag window.
+      continue;
+    }
+    if (ov.patch) {
+      const serverTs = Date.parse(item.updatedAt ?? "");
+      const localTs = Date.parse(ov.patch.updatedAt ?? "");
+      if (!refreshPredatesMutation && Number.isFinite(serverTs) && Number.isFinite(localTs) && serverTs > localTs) {
+        overridesMap.delete(item.id);
+        out.push(item);
+      } else {
+        out.push({
+          ...item,
+          ...ov.patch,
+          description: ov.patch.description ?? item.description,
+          reminderAt: ov.patch.reminderAt !== undefined ? ov.patch.reminderAt : item.reminderAt,
+        });
+      }
+      continue;
+    }
+    out.push(item);
+  }
+
+  // Keep newly created open issues if an older in-flight refresh snapshot did not include them yet.
+  for (const [id, ov] of overridesMap.entries()) {
+    if (!seenIds.has(id) && !ov.closed && ov.created && ov.patch) {
+      out.unshift(ov.patch);
+    }
+  }
+  return out;
+}
+
+export function shortDate(iso) {
+  const parts = String(iso ?? "").split("-");
+  if (parts.length !== 3) return String(iso ?? "");
+  const m = MONTHS[Number(parts[1]) - 1] ?? parts[1];
+  return `${m} ${Number(parts[2])}`;
+}
+
+export function dueInfo(dueDate, today = todayIso()) {
+  if (!dueDate) return null;
+  if (dueDate < today) return { kind: "overdue", label: `Overdue · ${shortDate(dueDate)}` };
+  if (dueDate === today) return { kind: "today", label: "Due today" };
+  return { kind: "upcoming", label: `Due ${shortDate(dueDate)}` };
+}
+
+export function ago(iso, now = Date.now()) {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const minutes = Math.max(0, Math.round((now - ts) / 60000));
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.round(minutes / 60)}h`;
+  return `${Math.round(minutes / 1440)}d`;
+}
+
+export function urgentIssues(issues = [], today = todayIso()) {
+  return issues
+    .filter((i) => Boolean(i.dueDate) && i.dueDate <= today)
+    .sort((a, b) => {
+      if (a.dueDate !== b.dueDate) return a.dueDate.localeCompare(b.dueDate);
+      const pa = a.priority || 99;
+      const pb = b.priority || 99;
+      return pa - pb;
+    });
+}
+
+export function buildDailyToastPayload(issues = [], today = todayIso()) {
+  const urgent = urgentIssues(issues, today);
+  if (!urgent.length) return null;
+  const overdueCount = urgent.filter((i) => i.dueDate < today).length;
+  const todayCount = urgent.length - overdueCount;
+  const lead = urgent[0];
+  const title =
+    overdueCount > 0 && todayCount > 0
+      ? `Linear: ${todayCount} due today · ${overdueCount} overdue`
+      : overdueCount > 0
+        ? `Linear: ${overdueCount} overdue issue${overdueCount === 1 ? "" : "s"}`
+        : `Linear: ${todayCount} due today`;
+  const extra = urgent.length > 1 ? ` (+${urgent.length - 1} more)` : "";
+  const body = `${lead.identifier} — ${String(lead.title ?? "").replace(/\s+/g, " ").trim()}${extra}`;
+  return { title, body, level: "warning", timeout: 7000 };
+}
+
+export function slugifyKey(str) {
+  return String(str ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+const WINDOWS_RESERVED_SEG = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:$|\.)/i;
+
+function folderNameSlug(s) {
+  return String(s ?? "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[-. ]+$/g, "");
+}
+
+function safeRepoSeg(s, fallback = "repo") {
+  const f = folderNameSlug(s) || fallback;
+  return WINDOWS_RESERVED_SEG.test(f) ? `wt-${f}` : f;
+}
+
+function shortRepoPathHash(cleanPath) {
+  let h = 2166136261;
+  const key = pathIdentity(cleanPath);
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36).slice(0, 5);
+}
+
+function folderMatchesRepo(rawCwd, repoFolder, { allRepoFolders = [], worktreeRoot = "" } = {}) {
+  const cleanCwd = normPath(rawCwd);
+  const cleanRepo = normPath(repoFolder);
+  if (!cleanCwd || !cleanRepo) return false;
+
+  const cwdId = pathIdentity(cleanCwd);
+  const repoId = pathIdentity(cleanRepo);
+  const repoPrefix = repoId.endsWith("/") ? repoId : `${repoId}/`;
+  if (cwdId === repoId || cwdId.startsWith(repoPrefix)) return true;
+
+  const repoParts = cleanRepo.split("/").filter(Boolean);
+  const repoBase = safeRepoSeg(repoParts[repoParts.length - 1] ?? "", "repo");
+  const repoBaseLower = repoBase.toLowerCase();
+  if (!repoBase) return false;
+  const rawParent = folderNameSlug(repoParts[repoParts.length - 2] ?? "");
+  const repoParent = rawParent ? safeRepoSeg(rawParent, "") : "";
+  const repoParentLower = repoParent.toLowerCase();
+  const repoHash = shortRepoPathHash(cleanRepo);
+  const disambiguatedSlug = repoParent ? safeRepoSeg(`${repoParent}-${repoBase}`, repoBase) : "";
+  const hashedParentSlug = disambiguatedSlug ? `${disambiguatedSlug}-${repoHash}` : "";
+  const hashedBaseSlug = `${repoBase}-${repoHash}`;
+
+  let hasSameBaseSibling = false;
+  let hasSameParentAndBaseSibling = false;
+  for (const other of allRepoFolders) {
+    const oc = normPath(other);
+    const oid = pathIdentity(oc);
+    if (!oid || oid === repoId) continue;
+    const op = oc.split("/").filter(Boolean);
+    const obLower = safeRepoSeg(op[op.length - 1] ?? "", "repo").toLowerCase();
+    const orawPar = folderNameSlug(op[op.length - 2] ?? "");
+    const oparLower = orawPar ? safeRepoSeg(orawPar, "").toLowerCase() : "";
+    if (obLower === repoBaseLower) {
+      hasSameBaseSibling = true;
+      if (oparLower === repoParentLower) hasSameParentAndBaseSibling = true;
+    }
+  }
+
+  const candidateSlugs = [];
+  if (!hasSameBaseSibling) {
+    candidateSlugs.push(repoBase);
+  }
+  if (disambiguatedSlug && !hasSameParentAndBaseSibling) {
+    candidateSlugs.push(disambiguatedSlug);
+  }
+  if (hashedParentSlug) candidateSlugs.push(hashedParentSlug);
+  candidateSlugs.push(hashedBaseSlug);
+
+  const cleanWtRoot = normPath(worktreeRoot);
+  const wtCaseInsensitive = isWindowsPath(cleanCwd) || isWindowsPath(cleanWtRoot);
+  const cwdCmp = wtCaseInsensitive ? cleanCwd.toLowerCase() : cleanCwd;
+  const wtCmp = wtCaseInsensitive ? cleanWtRoot.toLowerCase() : cleanWtRoot;
+
+  for (const rawSlug of candidateSlugs) {
+    const slug = wtCaseInsensitive ? rawSlug.toLowerCase() : rawSlug;
+    if (wtCmp && (cwdCmp === `${wtCmp}/${slug}` || cwdCmp.startsWith(`${wtCmp}/${slug}/`))) {
+      return true;
+    }
+    const flags = isWindowsPath(cleanCwd) ? "i" : "";
+    if (new RegExp(`/worktrees/${escapeRegex(rawSlug)}(?:/|$)`, flags).test(cleanCwd)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractRepoBasename(cwd, worktreeRoot = "") {
+  const clean = normPath(cwd);
+  if (!clean) return "";
+  const cleanWtRoot = normPath(worktreeRoot);
+  if (cleanWtRoot) {
+    const ci = isWindowsPath(clean) || isWindowsPath(cleanWtRoot);
+    const cCmp = ci ? clean.toLowerCase() : clean;
+    const wCmp = ci ? cleanWtRoot.toLowerCase() : cleanWtRoot;
+    if (cCmp.startsWith(`${wCmp}/`)) {
+      const rest = clean.slice(cleanWtRoot.length + 1);
+      return rest.split("/")[0] ?? "";
+    }
+  }
+  const wtFlags = isWindowsPath(clean) ? "i" : "";
+  const wt = new RegExp("/worktrees/([^/]+)(?:/|$)", wtFlags).exec(clean);
+  if (wt) return wt[1];
+  return clean.split("/").pop() ?? "";
+}
+
+export function teamsForFolder(cwd, repos = {}, opts = {}) {
+  const cleanCwd = normPath(cwd);
+  if (!cleanCwd) return [];
+  const allRepoFolders = opts.allRepoFolders ?? Object.values(repos ?? {});
+  const matched = [];
+  for (const [teamKey, repoFolder] of Object.entries(repos ?? {})) {
+    if (
+      folderMatchesRepo(cleanCwd, repoFolder, { allRepoFolders, worktreeRoot: opts.worktreeRoot ?? "" }) &&
+      !matched.includes(teamKey.toUpperCase())
+    ) {
+      matched.push(teamKey.toUpperCase());
+    }
+  }
+  return matched;
+}
+
+/**
+ * Resolves the active Herdr space folder against BOTH Linear Projects (1-project-per-repo)
+ * AND Linear Teams (1-team-per-repo), honoring `activeWs`, custom `worktreeRoot`, and disambiguated slugs.
+ */
+export function scopeForFolder(cwd, config = {}, issues = [], metas = {}, activeWs = "all") {
+  const cleanCwd = normPath(cwd);
+  if (!cleanCwd) return { teams: [], projects: [], label: null };
+
+  const allRepoFolders = [
+    ...Object.values(config?.repos ?? {}),
+    ...Object.values(config?.projects ?? {}),
+    ...(config?.repoChoices ?? []),
+  ].filter(Boolean);
+  const wtOpts = { allRepoFolders, worktreeRoot: config?.worktreeRoot ?? "" };
+
+  const matchedProjects = [];
+  const knownProjectNames = new Set();
+  for (const i of issues) {
+    if (activeWs !== "all" && i.ws && i.ws !== activeWs) continue;
+    if (i.project) knownProjectNames.add(i.project);
+  }
+  for (const [wsKey, m] of Object.entries(metas ?? {})) {
+    if (activeWs !== "all" && wsKey !== activeWs) continue;
+    for (const p of m?.projects ?? []) {
+      if (p.name) knownProjectNames.add(p.name);
+    }
+  }
+
+  // 1. Explicit config.projects mapping (e.g. { "Design System": "~/code/ui-kit" })
+  for (const [projKeyLower, folder] of Object.entries(config?.projects ?? {})) {
+    if (folderMatchesRepo(cleanCwd, folder, wtOpts)) {
+      const canonical =
+        [...knownProjectNames].find((n) => n.toLowerCase() === projKeyLower) ?? projKeyLower;
+      if (!matchedProjects.includes(canonical)) matchedProjects.push(canonical);
+    }
+  }
+
+  // 2. Automatic slug match between repo folder basename and Linear Project name (e.g. acme-web <-> Acme Web)
+  const baseSlug = slugifyKey(extractRepoBasename(cleanCwd, config?.worktreeRoot ?? ""));
+  if (baseSlug) {
+    for (const projName of knownProjectNames) {
+      if (slugifyKey(projName) === baseSlug && !matchedProjects.includes(projName)) {
+        matchedProjects.push(projName);
+      }
+    }
+  }
+
+  // 3. Team <-> repo mapping (e.g. ENG -> ~/code/acme-api)
+  // Keep BOTH matchedProjects and matchedTeams when both match so another org's project name never shadows a mapped team!
+  const matchedTeams = teamsForFolder(cwd, config?.repos, wtOpts);
+  const labels = [...matchedProjects];
+  for (const t of matchedTeams) {
+    if (!labels.some((l) => l.toUpperCase() === t)) labels.push(t);
+  }
+  return {
+    teams: matchedTeams,
+    projects: matchedProjects,
+    label: labels.length ? labels.join(", ") : null,
+  };
+}
+
+/**
+ * Picks the best local git repository for an issue when launching an Agent worktree:
+ * Project mapping / slug match wins first (for multi-repo personal teams), then Team mapping!
+ */
+function ownStringProp(obj, key) {
+  if (!obj || typeof obj !== "object" || !Object.hasOwn(obj, key)) return null;
+  const val = obj[key];
+  return typeof val === "string" && val.trim() ? val : null;
+}
+
+export function resolveRepoForIssue(issue, config = {}) {
+  const proj = String(issue?.project ?? "").trim();
+  if (proj) {
+    const explicit = ownStringProp(config?.projects, proj.toLowerCase());
+    if (explicit) return normPath(explicit);
+    const pSlug = slugifyKey(proj);
+    if (pSlug) {
+      const byChoice = (config?.repoChoices ?? []).find(
+        (folder) => slugifyKey(normPath(folder).split("/").pop()) === pSlug,
+      );
+      if (byChoice) return normPath(byChoice);
+    }
+  }
+  const teamRepo = ownStringProp(config?.repos, String(issue?.team ?? "").toUpperCase());
+  return teamRepo ? normPath(teamRepo) : null;
+}
+
+export function projectsForScope(
+  issues = [],
+  metas = {},
+  { ws = "all", repoScope = "all", repoTeams = [], repoProjects = [] } = {},
+) {
+  const projScopeSet =
+    repoScope === "space" && repoProjects.length
+      ? new Set(repoProjects.map((p) => p.toLowerCase()))
+      : null;
+  const teamFilter =
+    repoScope === "space" && repoTeams.length
+      ? new Set(repoTeams.map((t) => t.toUpperCase()))
+      : null;
+  const counts = new Map();
+  let ungroupedCount = 0;
+
+  for (const issue of issues) {
+    if (ws !== "all" && issue.ws !== ws) continue;
+    if (projScopeSet || teamFilter) {
+      const inProj = Boolean(projScopeSet && projScopeSet.has(String(issue.project ?? "").toLowerCase()));
+      const inTeam = Boolean(teamFilter && teamFilter.has(String(issue.team ?? "").toUpperCase()));
+      if (!inProj && !inTeam) continue;
+    }
+    if (!issue.project) {
+      ungroupedCount++;
+      continue;
+    }
+    const key = issue.project;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  for (const [wsKey, meta] of Object.entries(metas ?? {})) {
+    if (ws !== "all" && wsKey !== ws) continue;
+    for (const p of meta?.projects ?? []) {
+      if (projScopeSet || teamFilter) {
+        const inProj = Boolean(projScopeSet && projScopeSet.has(String(p.name ?? "").toLowerCase()));
+        const inTeam = Boolean(
+          teamFilter && (!p.teamKeys?.length || p.teamKeys.some((tk) => teamFilter.has(tk.toUpperCase()))),
+        );
+        if (!inProj && !(teamFilter && !projScopeSet && inTeam) && !(teamFilter && projScopeSet && p.teamKeys?.some((tk) => teamFilter.has(tk.toUpperCase())))) {
+          continue;
+        }
+      }
+      if (p.name && !counts.has(p.name)) counts.set(p.name, 0);
+    }
+  }
+
+  const list = [...counts.entries()]
+    .map(([name, count]) => ({ id: name, name, count }))
+    .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.name.localeCompare(b.name)));
+
+  return { projects: list, ungroupedCount };
+}
+
+export function filterIssues(
+  issues = [],
+  { status = "all", text = "", ws = "all", project = "all", repoScope = "all", repoTeams = [], repoProjects = [] } = {},
+) {
+  const spec = STATUSES.find((s) => s.id === status);
+  const types = spec?.types ?? null;
+  const dueOnly = Boolean(spec?.dueOnly);
+  const needle = String(text ?? "").trim().toLowerCase();
+  const projScopeSet =
+    repoScope === "space" && repoProjects.length
+      ? new Set(repoProjects.map((p) => p.toLowerCase()))
+      : null;
+  const teamFilter =
+    repoScope === "space" && repoTeams.length
+      ? new Set(repoTeams.map((t) => t.toUpperCase()))
+      : null;
+
+  const filtered = issues.filter((i) => {
+    if (ws && ws !== "all" && i.ws !== ws) return false;
+    if (projScopeSet || teamFilter) {
+      const inProj = Boolean(projScopeSet && projScopeSet.has(String(i.project ?? "").toLowerCase()));
+      const inTeam = Boolean(teamFilter && teamFilter.has(String(i.team ?? "").toUpperCase()));
+      if (!inProj && !inTeam) return false;
+    }
+    if (project && project !== "all") {
+      if (project === "__none__" && i.project) return false;
+      if (project !== "__none__" && i.project !== project) return false;
+    }
+    if (dueOnly && !i.dueDate) return false;
+    if (types && !types.includes(i.stateType)) return false;
+    if (needle) {
+      const labelBlob = (i.labels ?? []).map((l) => l.name).join(" ");
+      const hay = `${i.identifier} ${i.title} ${i.project ?? ""} ${i.team} ${i.state} ${i.branchName ?? ""} ${labelBlob}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+
+  return filtered.sort((a, b) => {
+    if (dueOnly || status === "todo") {
+      if (a.dueDate && !b.dueDate) return -1;
+      if (!a.dueDate && b.dueDate) return 1;
+      if (a.dueDate && b.dueDate && a.dueDate !== b.dueDate) return a.dueDate.localeCompare(b.dueDate);
+    }
+    const pa = a.priority > 0 ? a.priority : 99;
+    const pb = b.priority > 0 ? b.priority : 99;
+    if (dueOnly && pa !== pb) return pa - pb;
+    return String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""));
+  });
+}
+
+export function groupIssues(issues = [], groupBy = "none") {
+  if (!groupBy || groupBy === "none") {
+    return [{ key: "all", label: null, color: null, issues }];
+  }
+  if (groupBy === "project") {
+    const map = new Map();
+    for (const issue of issues) {
+      const label = issue.project || "No project";
+      const key = `proj:${label}`;
+      if (!map.has(key)) map.set(key, { key, label, color: null, isNone: !issue.project, issues: [] });
+      map.get(key).issues.push(issue);
+    }
+    return [...map.values()].sort((a, b) => {
+      if (a.isNone !== b.isNone) return a.isNone ? 1 : -1;
+      return a.label.localeCompare(b.label);
+    });
+  }
+  if (groupBy === "state") {
+    const map = new Map();
+    for (const issue of issues) {
+      const label = issue.state || "Unknown";
+      const key = `state:${label}`;
+      if (!map.has(key)) {
+        map.set(key, {
+          key,
+          label,
+          color: issue.stateColor ?? null,
+          stateType: issue.stateType ?? "",
+          rank: STATE_GROUP_ORDER[issue.stateType] ?? 99,
+          issues: [],
+        });
+      }
+      map.get(key).issues.push(issue);
+    }
+    return [...map.values()].sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.label.localeCompare(b.label)));
+  }
+  return [{ key: "all", label: null, color: null, issues }];
+}
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function rankStatus(status) {
+  if (status === "working") return 4;
+  if (status === "blocked") return 3;
+  if (status === "done") return 2;
+  return 1;
+}
+
+function extractHyphenSlices(haystack) {
+  const slices = new Set();
+  for (const grp of String(haystack ?? "").toLowerCase().split(/[^a-z0-9-]+/)) {
+    if (!grp || !grp.includes("-")) continue;
+    const segs = grp.split("-");
+    for (let i = 0; i + 1 < segs.length; i++) {
+      const a = segs[i];
+      const b = segs[i + 1];
+      if (!a || !b) continue;
+      slices.add(`${a}-${b}`);
+      if (i + 2 < segs.length && segs[i + 2]) {
+        slices.add(`${a}-${b}-${segs[i + 2]}`);
+      }
+    }
+  }
+  return slices;
+}
+
+export function matchLiveHerdrTargets(issues = [], spacesList = [], panesList = [], config = {}) {
+  const matches = new Map();
+  if (!issues.length || (!spacesList.length && !panesList.length)) return matches;
+
+  const tabMeta = new Map();
+  for (const s of spacesList) {
+    for (const tab of s.tabs ?? []) {
+      tabMeta.set(tab.id, { space: s, tab });
+    }
+  }
+
+  const candidates = [];
+  const globalSlices = new Set();
+  const globalBranches = new Set();
+  const pushCandidate = (cand) => {
+    cand.branchLower = cand.branch.toLowerCase();
+    cand.slices = extractHyphenSlices(cand.haystack);
+    cand.haySlug = slugifyKey(cand.haystack);
+    if (cand.branchLower) globalBranches.add(cand.branchLower);
+    for (const sl of cand.slices) globalSlices.add(sl);
+    candidates.push(cand);
+  };
+
+  for (const p of panesList) {
+    const info = tabMeta.get(p.tab);
+    const space = info?.space ?? null;
+    const tab = info?.tab ?? null;
+    const status = p.status || tab?.status || space?.status || "idle";
+    const candCwd = normPath(p.cwd || space?.folder || "");
+    pushCandidate({
+      spaceId: space?.id ?? null,
+      spaceName: space?.name ?? "",
+      tabId: tab?.id ?? p.tab ?? null,
+      tabName: tab?.name ?? p.name ?? "",
+      paneId: p.pane ?? null,
+      terminalId: p.terminal ?? null,
+      cwd: candCwd,
+      branch: String(p.branch || space?.branch || "").trim(),
+      haystack: `${p.branch ?? ""} ${space?.branch ?? ""} ${tab?.name ?? ""} ${p.title ?? ""} ${p.name ?? ""} ${normPath(p.cwd)}`,
+      status,
+      activeBoost: (space?.active ? 2 : 0) + (tab?.active ? 1 : 0) + (p.focused ? 1 : 0),
+    });
+  }
+
+  for (const s of spacesList) {
+    const candCwd = normPath(s.folder || "");
+    for (const tab of s.tabs ?? []) {
+      pushCandidate({
+        spaceId: s.id,
+        spaceName: s.name ?? "",
+        tabId: tab.id,
+        tabName: tab.name ?? "",
+        paneId: null,
+        terminalId: null,
+        cwd: candCwd,
+        branch: String(s.branch ?? "").trim(),
+        haystack: `${s.branch ?? ""} ${tab.name ?? ""} ${s.name ?? ""} ${normPath(s.folder)}`,
+        status: tab.status || s.status || "idle",
+        activeBoost: (s.active ? 2 : 0) + (tab.active ? 1 : 0),
+      });
+    }
+  }
+
+  if (!candidates.length) return matches;
+
+  // Fast pre-index: only inspect issues that can possibly match an open branch or token slice.
+  const matchedIssues = [];
+  const wsSetByIdent = new Map();
+  for (const issue of issues) {
+    const id = String(issue.identifier ?? "").trim();
+    if (!id) continue;
+    const identKey = id.toLowerCase();
+    if (!wsSetByIdent.has(identKey)) wsSetByIdent.set(identKey, new Set());
+    wsSetByIdent.get(identKey).add(String(issue.ws ?? "personal"));
+
+    const exactBranch = String(issue.branchName ?? "").trim().toLowerCase();
+    const isStandardSlice = /^[a-z0-9]+-[a-z0-9]+(?:-[a-z0-9]+)?$/.test(identKey);
+    if (
+      (exactBranch && globalBranches.has(exactBranch)) ||
+      (isStandardSlice ? globalSlices.has(identKey) : true)
+    ) {
+      matchedIssues.push({ issue, id, identKey, exactBranch, isStandardSlice });
+    }
+  }
+  if (!matchedIssues.length) return matches;
+
+  const allKnownRepos = [
+    ...Object.values(config?.repos ?? {}),
+    ...Object.values(config?.projects ?? {}),
+    ...(config?.repoChoices ?? []),
+  ]
+    .map((r) => normPath(r))
+    .filter(Boolean);
+
+  const wtOpts = { allRepoFolders: allKnownRepos, worktreeRoot: config?.worktreeRoot ?? "" };
+  const candidateIdents = new Set(matchedIssues.map((m) => m.identKey));
+  const repoByIssueId = new Map();
+  const mappedReposByIdent = new Map();
+  for (const issue of issues) {
+    const identKey = String(issue.identifier ?? "").trim().toLowerCase();
+    if (!candidateIdents.has(identKey)) continue;
+    const expected = normPath(resolveRepoForIssue(issue, config) ?? "") || null;
+    repoByIssueId.set(issue.id, expected);
+    if (expected) {
+      if (!mappedReposByIdent.has(identKey)) mappedReposByIdent.set(identKey, new Set());
+      mappedReposByIdent.get(identKey).add(expected);
+    }
+  }
+
+  const scoredPairs = [];
+  for (const { issue, id, identKey, exactBranch, isStandardSlice } of matchedIssues) {
+    const hasCrossOrgCollision = (wsSetByIdent.get(identKey)?.size ?? 0) > 1;
+    const idRegex = isStandardSlice ? null : new RegExp(`(?:^|[^a-z0-9])${escapeRegex(id)}(?:$|[^a-z0-9])`, "i");
+    const expectedRepo = repoByIssueId.get(issue.id) ?? null;
+    const siblingRepos = mappedReposByIdent.get(identKey) ?? null;
+    const projSlug = slugifyKey(issue.project ?? "");
+    const wsSlug = slugifyKey(issue.ws ?? "");
+
+    for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+      const c = candidates[cIdx];
+      const candBranchLower = c.branchLower;
+      const branchHit = Boolean(exactBranch) && candBranchLower === exactBranch;
+      const tokenHit = isStandardSlice ? c.slices.has(identKey) : idRegex.test(c.haystack);
+      if (!branchHit && !tokenHit) continue;
+
+      // If this issue has an explicit branchName and the pane is on a DIFFERENT non-empty branch,
+      // reject during cross-org identifier collisions so Org A's branch doesn't light up Org B's issue.
+      if (hasCrossOrgCollision && !branchHit && exactBranch && candBranchLower && candBranchLower !== "main" && candBranchLower !== "master") {
+        continue;
+      }
+
+      let repoBonus = 0;
+      if (c.cwd) {
+        if (expectedRepo) {
+          if (folderMatchesRepo(c.cwd, expectedRepo, wtOpts)) {
+            repoBonus = 16;
+          } else if (allKnownRepos.some((r) => folderMatchesRepo(c.cwd, r, wtOpts))) {
+            if (!branchHit) continue;
+            repoBonus = -12;
+          }
+        } else if (siblingRepos?.size) {
+          const claimedBySibling = [...siblingRepos].some((r) => folderMatchesRepo(c.cwd, r, wtOpts));
+          if (claimedBySibling && !branchHit) continue;
+        }
+      }
+
+      const haySlug = c.haySlug;
+      const projBonus = projSlug && projSlug.length >= 3 && haySlug.includes(projSlug) ? 8 : 0;
+      const wsBonus =
+        hasCrossOrgCollision && wsSlug && wsSlug !== "personal" && new RegExp(`(?:^|-)${escapeRegex(wsSlug)}(?:$|-)`).test(haySlug)
+          ? 5
+          : 0;
+
+      // When two workspaces share the exact same identifier (e.g. Personal ENG-12 & Work ENG-12),
+      // require at least one disambiguating signal (branch, mapped repo, project, or workspace token).
+      if (hasCrossOrgCollision && !branchHit && repoBonus <= 0 && projBonus === 0 && wsBonus === 0) {
+        continue;
+      }
+
+      const score =
+        (branchHit ? 20 : 10) +
+        repoBonus +
+        projBonus +
+        wsBonus +
+        rankStatus(c.status) * 3 +
+        c.activeBoost +
+        (c.paneId ? 1 : 0);
+      scoredPairs.push({ issueId: issue.id, ws: String(issue.ws ?? "personal"), cIdx, c, score });
+    }
+  }
+
+  // Greedy 1-to-1 assignment by highest score; reject cross-workspace ties so result never depends on array order.
+  scoredPairs.sort((a, b) => (b.score !== a.score ? b.score - a.score : String(a.issueId).localeCompare(String(b.issueId))));
+  const topScoreByTarget = new Map();
+  const tiedCrossOrgTargets = new Set();
+  for (const pair of scoredPairs) {
+    const targetKey = pair.c.paneId ? `pane:${pair.c.paneId}` : `tab:${pair.c.spaceId}:${pair.c.tabId}`;
+    const prev = topScoreByTarget.get(targetKey);
+    if (!prev) {
+      topScoreByTarget.set(targetKey, pair);
+    } else if (pair.score === prev.score && pair.ws !== prev.ws) {
+      tiedCrossOrgTargets.add(targetKey);
+    }
+  }
+
+  const claimedTargets = new Set();
+  for (const pair of scoredPairs) {
+    if (matches.has(pair.issueId)) continue;
+    const targetKey = pair.c.paneId ? `pane:${pair.c.paneId}` : `tab:${pair.c.spaceId}:${pair.c.tabId}`;
+    if (claimedTargets.has(targetKey) || tiedCrossOrgTargets.has(targetKey)) continue;
+    claimedTargets.add(targetKey);
+    matches.set(pair.issueId, {
+      spaceId: pair.c.spaceId,
+      spaceName: pair.c.spaceName,
+      tabId: pair.c.tabId,
+      tabName: pair.c.tabName,
+      paneId: pair.c.paneId,
+      terminalId: pair.c.terminalId,
+      branch: pair.c.branch,
+      status: pair.c.status,
+    });
+  }
+
+  return matches;
+}
+
+export function formatTerminalBrief(issue, comments = []) {
+  const clean = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+  const parts = [
+    `Linear issue ${clean(issue.identifier)}: ${clean(issue.title)} (${clean(issue.url)})`,
+    `State: ${clean(issue.state)}${issue.dueDate ? ` | Due: ${issue.dueDate}` : ""}${issue.project ? ` | Project: ${clean(issue.project)}` : ""}`,
+  ];
+  const desc = clean(issue.description);
+  if (desc) parts.push(`Description: ${desc.length > 700 ? `${desc.slice(0, 700)}…` : desc}`);
+  const recent = comments.slice(-3);
+  if (recent.length) {
+    const cText = recent.map((c) => `[${clean(c.author)}] ${clean(c.body).slice(0, 220)}`).join(" ; ");
+    parts.push(`Recent comments: ${cText}`);
+  }
+  return parts.join(" — ");
+}
