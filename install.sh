@@ -11,6 +11,7 @@ REAP_LOCK="$MODS_DEST/.herdr-linear-reap.lock"
 HAVE_LOCK=0
 COMMITTED=0
 MOVED_MODS=""
+RUN_ID="$$"
 
 mkdir -p "$MODS_DEST"
 RESOLVED_DEST="$(CDPATH= cd -- "$MODS_DEST" && pwd)"
@@ -28,8 +29,8 @@ esac
 rollback() {
   set +e
   for mod in $MODS; do
-    stage="$MODS_DEST/.staging-$mod.$$"
-    backup="$MODS_DEST/.backup-$mod.$$"
+    stage="$MODS_DEST/.staging-$mod.$RUN_ID"
+    backup="$MODS_DEST/.backup-$mod.$RUN_ID"
     dst="$MODS_DEST/$mod"
     rm -rf "$stage"
     case " $MOVED_MODS " in
@@ -133,10 +134,25 @@ for mod in $MODS; do
   IFS="$OLD_IFS"
 done
 
+# A leftover backup can carry this run's PID (PID reuse). Take a run ID that no leftover folder uses,
+# so that this run never overwrites a backup it did not make.
+while :; do
+  CLASH=0
+  for mod in $MODS; do
+    if [ -e "$MODS_DEST/.backup-$mod.$RUN_ID" ] || [ -e "$MODS_DEST/.staging-$mod.$RUN_ID" ]; then
+      CLASH=1
+    fi
+  done
+  if [ "$CLASH" -eq 0 ]; then
+    break
+  fi
+  RUN_ID=$((RUN_ID + 100000))
+done
+
 # Phase 1: Stage and validate ALL 3 mods before modifying any live destination folder.
 for mod in $MODS; do
-  stage="$MODS_DEST/.staging-$mod.$$"
-  backup="$MODS_DEST/.backup-$mod.$$"
+  stage="$MODS_DEST/.staging-$mod.$RUN_ID"
+  backup="$MODS_DEST/.backup-$mod.$RUN_ID"
   cp -R "$MODS_SRC/$mod" "$stage"
   if [ -n "$HERDR_BIN" ] && ! "$HERDR_BIN" check "$stage"; then
     exit 1
@@ -146,10 +162,9 @@ done
 
 # Phase 2: Transactional swap + post-install verification across all 3 mods.
 for mod in $MODS; do
-  stage="$MODS_DEST/.staging-$mod.$$"
-  backup="$MODS_DEST/.backup-$mod.$$"
+  stage="$MODS_DEST/.staging-$mod.$RUN_ID"
+  backup="$MODS_DEST/.backup-$mod.$RUN_ID"
   dst="$MODS_DEST/$mod"
-  rm -rf "$backup"
   if [ -e "$dst" ]; then
     mv "$dst" "$backup"
   fi
@@ -166,19 +181,34 @@ for mod in $MODS; do
 done
 
 COMMITTED=1
-# Prune this run's backups and any older ones only now, after all mods are installed and verified.
-for mod in $MODS; do
-  for old_backup in "$MODS_DEST/.backup-$mod."[0-9]*; do
-    case "$old_backup" in
-      "$MODS_DEST/.backup-$mod."[0-9]*)
-        if [ -e "$old_backup" ]; then
-          rm -rf "$old_backup" || true
-        fi
-        ;;
-    esac
-  done
-done
-
 if [ -n "$HERDR_BIN" ]; then
+  # Prune this run's backups and any older ones only now, after all mods are installed and verified.
+  for mod in $MODS; do
+    for old_backup in "$MODS_DEST/.backup-$mod."[0-9]*; do
+      case "$old_backup" in
+        "$MODS_DEST/.backup-$mod."[0-9]*)
+          if [ -e "$old_backup" ]; then
+            rm -rf "$old_backup" || true
+          fi
+          ;;
+      esac
+    done
+  done
   printf "Verified all 3 mods with 'herdr-app check' (0 errors).\n"
+else
+  # Without `herdr-app` the new copies are not checked, so the previous copies stay on disk.
+  # Herdr does not load folders whose names start with a dot.
+  KEPT=0
+  for mod in $MODS; do
+    for old_backup in "$MODS_DEST/.backup-$mod."[0-9]*; do
+      if [ -e "$old_backup" ]; then
+        KEPT=1
+      fi
+    done
+  done
+  printf 'herdr-app was not found on PATH, so the installed mods were not checked.\n'
+  if [ "$KEPT" -eq 1 ]; then
+    printf 'The previous copies are kept in %s as .backup-<mod>.<number> folders.\n' "$MODS_DEST"
+    printf 'When the mods work in Herdr, delete those folders, or run this installer again with herdr-app on PATH.\n'
+  fi
 fi

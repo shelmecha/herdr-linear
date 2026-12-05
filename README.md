@@ -79,6 +79,8 @@ cd herdr-linear
 ./install.ps1
 ```
 
+If Windows says that running scripts is disabled, use `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
+
 macOS / Linux:
 
 ```sh
@@ -86,6 +88,8 @@ git clone https://github.com/shelmecha/herdr-linear.git
 cd herdr-linear
 sh ./install.sh
 ```
+
+The installer checks each mod with `herdr-app check` when `herdr-app` is on your `PATH`. When it is not, the installer copies the mods without that check and keeps the previous copies in the mods folder as `.backup-<mod>.<number>` folders. Herdr ignores those folders; delete them when the mods work.
 
 **4. Open it in Herdr.** Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run one of these commands:
 
@@ -127,7 +131,7 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 | Feature | What it does |
 |---|---|
 | **Issue inspector and threaded comments** | Read rendered Markdown descriptions, parent and sub-issues, and paginated comments in the app. Update **State**, **Priority**, **Project**, and **Due Date** inline. `↗` opens Linear Web when you want it. |
-| **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules a `09:00` local `issueReminder`, updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
+| **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules an `issueReminder` for `09:00` local time on that date (only when that time is still ahead), updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
 | **`+ New Issue` composer (`n`)** | Create issues with Markdown descriptions, team / state / priority / project pickers, due reminders, and `Assign to me`. |
 | **Live branch and running-agent detection** | An issue that matches an open Herdr branch or tab shows a live `● Working` spinner or a `● Tab` pill. A click focuses that running space or tab and does not start a duplicate worktree. |
 | **Wide Kanban board (`b`)** | A `1060×720` 4-column board that shares live state with the panel (with a standalone GraphQL fallback) and has one-click `Move`, `Inspect`, and `Agent` actions. |
@@ -203,7 +207,7 @@ Configuration is optional. Create `~/.config/herdr-app/linear.json` (`%USERPROFI
 
 ## Development
 
-The tests need Node.js 24 or later.
+Use Node.js 24 or later.
 
 ```sh
 npm test
