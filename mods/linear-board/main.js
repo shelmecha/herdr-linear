@@ -1249,9 +1249,7 @@ export default class LinearBoard extends View {
                   if (liveMatch.paneId) run("pane.focus", { pane: liveMatch.paneId });
                   closeOverlay(props()?.overlay);
                 })
-                .when(st === "working", (sp) =>
-                  sp.child(svg("mods/workspace-chrome/spinner.svg").size(9).text_color(liveInk).spin(900)),
-                )
+                .when(st === "working", (sp) => sp.child(icon("spinner", 9, liveInk).spin(900)))
                 .when(st !== "working", (sp) => sp.child(icon("terminal", 9.5, liveInk)))
                 .child(liveLabel),
             );

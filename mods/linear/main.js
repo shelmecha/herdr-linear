@@ -1575,7 +1575,7 @@ export default class Linear extends View {
         cx.stop_propagation();
         this.jumpToMatch(match);
       })
-      .when(isWorking, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(inkHex).spin(900)))
+      .when(isWorking, (el) => el.child(icon("spinner", 10, inkHex).spin(900)))
       .when(!isWorking, (el) => el.child(icon("terminal", 10, inkHex)))
       .child(label);
   }

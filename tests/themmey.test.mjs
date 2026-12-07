@@ -209,4 +209,30 @@ test("themmeyPalette updates cache-busting key whenever Themmey palette changes"
     assert.ok(contrast(boundary.bg, role) >= ROLE_CONTRAST, `#d128a8 contrast for ${role}`);
   }
   assert.ok(contrast(themmeyPalette(null).bg, themmeyPalette(null).fg) >= ROLE_CONTRAST);
+
+  // QBasic / PowerShell / Command Prompt colored surfaces preserve >= 4.5:1 contrast across all semantic roles and surfaces
+  const qbasic = themmeyPalette({
+    surface: "#0000aa",
+    chrome: "#000084",
+    raised: "#003f9e",
+    hover: "#003899",
+    selected: "#006a8e",
+    input: "#000077",
+    foreground: "#ffffff",
+    muted: "#d0d8f0",
+    dim: "#8da6ec",
+    accent: "#ffff55",
+    ansi1: "#ff6b6b",
+    ansi2: "#4ce86a",
+    ansi3: "#ffbe44",
+    ansi4: "#6ea8ff",
+    ansi5: "#ee77ff",
+    ansi6: "#3ce6e6",
+    ansi9: "#ff8888",
+  });
+  for (const surf of [qbasic.bg, qbasic.chrome, qbasic.raised, qbasic.hover, qbasic.selected, qbasic.input]) {
+    for (const role of [qbasic.fg, qbasic.muted, qbasic.dim, qbasic.accent, qbasic.danger, qbasic.warning, qbasic.success, qbasic.info]) {
+      assert.ok(contrast(surf, role) >= ROLE_CONTRAST, `qbasic ${role} on ${surf}`);
+    }
+  }
 });
