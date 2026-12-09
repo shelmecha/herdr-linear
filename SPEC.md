@@ -65,7 +65,7 @@ herdr-linear/
 - **Auto-scope to active Herdr space (`Repo` toggle chip):**
   - Inspect active Herdr space/pane folder (`spaces()` + `panes()` + `focused()`, normalizing Windows `\` to `/` while preserving literal POSIX backslashes and POSIX case sensitivity).
   - Match folder against `config.repos` (including `<worktrees>/<repo>/<branch>` checkouts).
-  - Offer a **`Repo` scope toggle** (`All` vs `This Space` when a repo mapping matches) alongside the Workspace switcher (`Personal` / `Work` / `All orgs`)!
+  - Offer a **`Repo` scope toggle** (`All` vs `This Space` when a repo mapping matches) alongside the Workspace switcher (one workspace at a time, e.g. `Personal` / `Work`; no mixed "All orgs" view)!
 - **Instant startup cache:** Cache fetched issues + metadata (teams, workflow states, projects) in `localStorage` (`herdr.linear.cache.v1`, without storing API keys!) so reopening Herdr or switching panels paints in `0ms` while refreshing silently in the background when `window()?.visible !== false`.
 
 ### Epic B: Live Git Branch & Running Agent Tab Matching + `hc send`

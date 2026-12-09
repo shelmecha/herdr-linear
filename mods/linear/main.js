@@ -75,6 +75,7 @@ import {
   scopeForFolder,
   resolveRepoForIssue,
   projectsForScope,
+  resolveActiveWorkspace,
   filterIssues,
   groupIssues,
   matchLiveHerdrTargets,
@@ -133,6 +134,7 @@ function getBus() {
     repoScope: "all",
     loading: false,
     error: null,
+    errorsByWs: {},
     ready: false,
     owner: null,
     instances: new Map(),
@@ -140,6 +142,7 @@ function getBus() {
     actions: null,
   });
   if (!(b.instances instanceof Map)) b.instances = new Map();
+  if (!b.errorsByWs || typeof b.errorsByWs !== "object") b.errorsByWs = {};
   return b;
 }
 
@@ -267,6 +270,7 @@ export default class Linear extends View {
     this.repoScope = "all"; // "all" | "space"
     this.project = "all";
     this.projectMenuOpen = false;
+    this.wsMenuOpen = false;
     this.collapsedGroups = {};
     this.text = "";
     this.selectedIdx = 0;
@@ -307,6 +311,7 @@ export default class Linear extends View {
     this.completingIds = new Set();
     this.postingCommentIds = new Set();
     this.error = null;
+    this.errorsByWs = {};
     this.focusedInputs = new Set();
 
     // Retained GPUI handles (MUST be created before checking() guard and never in render())
@@ -315,6 +320,7 @@ export default class Linear extends View {
     this.detailScroll = ScrollHandle.new();
     this.createScroll = ScrollHandle.new();
     this.projectScroll = ScrollHandle.new();
+    this.wsScroll = ScrollHandle.new();
 
     this.searchInput = InputState.new({ placeholder: "Search id, title, label…" });
     this.customDueInput = InputState.new({ placeholder: "YYYY-MM-DD" });
@@ -450,6 +456,7 @@ export default class Linear extends View {
     this.detailScroll?.release();
     this.createScroll?.release();
     this.projectScroll?.release();
+    this.wsScroll?.release();
     this.focusHandle?.release();
   }
 
@@ -480,7 +487,7 @@ export default class Linear extends View {
     if (rawPrefs) {
       try {
         const p = JSON.parse(rawPrefs);
-        if (p.ws) this.ws = p.ws;
+        if (p.ws && p.ws !== "all") this.ws = p.ws;
         if (p.status) this.status = p.status;
         if (p.groupBy) this.groupBy = p.groupBy;
         if (p.repoScope) this.repoScope = p.repoScope;
@@ -539,7 +546,23 @@ export default class Linear extends View {
       if (this.alive) cx.notify();
     };
     this.busListener = () => {
-      if (this.alive) cx.notify();
+      if (!this.alive) return;
+      const busWs = resolveActiveWorkspace(bus.ws, this.knownWorkspaceKeys());
+      if (busWs && busWs !== this.ws) {
+        this.ws = busWs;
+        this.error = null;
+        this.project = "all";
+        this.selectedIdx = 0;
+        this.rowLimit = 200;
+        this.wsMenuOpen = false;
+        this.projectMenuOpen = false;
+        this.listScroll?.scroll_to_item?.(0);
+        this.exitMismatchedDetail(busWs);
+        if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
+          this.applyCreateWorkspaceDefaults(busWs);
+        }
+      }
+      cx.notify();
     };
     bus.listeners.add(this.busListener);
     const myActions = {
@@ -547,6 +570,7 @@ export default class Linear extends View {
       startAgent: (issue) => this.startAgent(issue),
       jumpToMatch: (match) => this.jumpToMatch(match),
       inspectIssue: (issue) => {
+        if (!issue) return;
         const root = layout();
         const panel = findNode(root, "panel");
         const body = findNode(root, "panel-body");
@@ -554,19 +578,58 @@ export default class Linear extends View {
           if (body.active !== "linear") run("layout.select", { stack: "panel-body", child: "linear" });
           if (panel?.hidden) run("layout.show", { id: "panel" });
         }
+        const issueWs = resolveActiveWorkspace(issue.ws, this.knownWorkspaceKeys());
+        if (issueWs && issue.ws && issue.ws !== "all" && issueWs === issue.ws && issueWs !== this.ws) {
+          this.ws = issueWs;
+          this.error = null;
+          this.project = "all";
+          this.selectedIdx = 0;
+          this.rowLimit = 200;
+          this.listScroll?.scroll_to_item?.(0);
+          this.savePrefs();
+          this.publishBus({ claim: true });
+        }
         this.openDetail(issue, cx);
       },
       mutateState: (issue, stateId) => this.mutateIssue(issue, { stateId }, "State updated", cx),
       setWorkspace: (ws) => {
-        this.ws = ws;
+        const nextWs = resolveActiveWorkspace(ws, this.knownWorkspaceKeys());
+        if (!nextWs) return;
+        this.ws = nextWs;
+        this.error = null;
+        this.wsMenuOpen = false;
+        this.projectMenuOpen = false;
         this.project = "all";
         this.selectedIdx = 0;
         this.rowLimit = 200;
+        this.listScroll?.scroll_to_item?.(0);
+        this.exitMismatchedDetail(nextWs);
+        if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
+          this.applyCreateWorkspaceDefaults(nextWs);
+        }
         this.savePrefs();
         this.publishBus({ claim: true });
         cx.notify();
       },
     };
+
+    const liveOwner = bus.owner && bus.owner !== this && bus.owner.alive ? bus.owner : null;
+    if (liveOwner) {
+      this.issues = Array.isArray(liveOwner.issues) ? [...liveOwner.issues] : this.issues;
+      this.metas = liveOwner.metas ? { ...liveOwner.metas } : this.metas;
+      this.labels = liveOwner.labels ? { ...liveOwner.labels } : this.labels;
+      this.config = liveOwner.config ? { ...liveOwner.config } : this.config;
+      this.workspaceKeys = new Map(liveOwner.workspaceKeys ?? []);
+      this.errorsByWs = { ...(liveOwner.errorsByWs ?? {}) };
+      this.remindersByIssue = { ...(liveOwner.remindersByIssue ?? this.remindersByIssue) };
+      this.lastFetchedAt = liveOwner.lastFetchedAt || this.lastFetchedAt;
+      this.lastAttemptAt = liveOwner.lastAttemptAt || this.lastAttemptAt;
+      this.loading = Boolean(liveOwner.loading);
+      this.error = liveOwner.error ?? null;
+      const seededWs = resolveActiveWorkspace(liveOwner.ws ?? bus.ws, this.knownWorkspaceKeys());
+      if (seededWs) this.ws = seededWs;
+    }
+
     bus.instances.set(this, myActions);
     bus.owner = this;
     bus.actions = myActions;
@@ -577,6 +640,7 @@ export default class Linear extends View {
     if (checking()) return;
     const bus = getBus();
     const activeWsSet = new Set(this.activeWorkspaceIds());
+    const wsKeys = this.knownWorkspaceKeys();
     for (const peer of bus.instances.keys()) {
       if (peer === this || !peer?.alive) continue;
       peer.config = this.config;
@@ -587,6 +651,32 @@ export default class Linear extends View {
       peer.lastFetchedAt = this.lastFetchedAt;
       peer.lastAttemptAt = this.lastAttemptAt;
       peer.error = this.error;
+      peer.errorsByWs = { ...this.errorsByWs };
+      const resolvedPeerWs = resolveActiveWorkspace(peer.ws, wsKeys);
+      if (wsKeys.length === 0) {
+        if (peer.ws !== this.ws) {
+          peer.ws = this.ws;
+          peer.project = "all";
+          peer.selectedIdx = 0;
+          peer.rowLimit = 200;
+          peer.wsMenuOpen = false;
+          peer.projectMenuOpen = false;
+          peer.listScroll?.scroll_to_item?.(0);
+        }
+        peer.exitMismatchedDetail?.(null);
+      } else if (resolvedPeerWs && resolvedPeerWs !== peer.ws) {
+        peer.ws = resolvedPeerWs;
+        peer.project = "all";
+        peer.selectedIdx = 0;
+        peer.rowLimit = 200;
+        peer.wsMenuOpen = false;
+        peer.projectMenuOpen = false;
+        peer.listScroll?.scroll_to_item?.(0);
+        peer.exitMismatchedDetail?.(resolvedPeerWs);
+        if (peer.mode === "create" && peer.creatingSeq !== peer.createSessionSeq) {
+          peer.applyCreateWorkspaceDefaults?.(resolvedPeerWs);
+        }
+      }
       const peerBump = ++peer.mutationSeq;
       for (const item of peer.issues) peer.issueTouchSeq.set(item.id, peerBump);
       peer.detailRev++;
@@ -638,6 +728,16 @@ export default class Linear extends View {
     return [...this.workspaceKeys.keys()];
   }
 
+  knownWorkspaceKeys() {
+    return [
+      ...new Set([
+        ...this.activeWorkspaceIds(),
+        ...Object.keys(this.metas ?? {}),
+        ...this.issues.map((i) => i.ws).filter(Boolean),
+      ]),
+    ].filter((k) => k !== "all");
+  }
+
   publishBus({ claim = false } = {}) {
     if (checking()) return;
     const bus = getBus();
@@ -650,11 +750,12 @@ export default class Linear extends View {
     bus.metas = this.metas;
     bus.config = this.liveConfig();
     bus.workspaceIds = this.activeWorkspaceIds();
-    bus.ws = this.ws;
+    bus.ws = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ?? this.ws;
     bus.project = this.project;
     bus.repoScope = this.repoScope;
     bus.loading = this.loading;
     bus.error = this.error;
+    bus.errorsByWs = { ...(this.errorsByWs ?? {}) };
     bus.ready = Boolean(this.alive && (this.lastFetchedAt > 0 || this.issues.length > 0));
     for (const fn of bus.listeners) {
       if (fn !== this.busListener) fn();
@@ -682,6 +783,8 @@ export default class Linear extends View {
 
   refresh(cx) {
     if (checking()) return;
+    this.wsMenuOpen = false;
+    this.projectMenuOpen = false;
     const generation = ++this.generation;
     const refreshStartSeq = this.mutationSeq;
     this.lastAttemptAt = Date.now();
@@ -697,13 +800,30 @@ export default class Linear extends View {
           projects: config.projects ?? {},
           repoChoices: config.repoChoices ?? [],
         };
-        if (config.error) throw new Error(config.error);
+        if (config.error) {
+          this.errorsByWs = {};
+          throw new Error(config.error);
+        }
         const entries = Object.entries(keys);
         if (!entries.length) {
+          const hadCached =
+            Object.keys(this.metas ?? {}).length > 0 || this.issues.length > 0 || this.localOverrides.size > 0;
           this.workspaceKeys.clear();
           this.config = nextConfig;
           this.labels = labels;
-          this.syncPeersFromRefresh();
+          this.metas = {};
+          this.issues = [];
+          this.localOverrides.clear();
+          this.errorsByWs = {};
+          this.ws = "personal";
+          this.project = "all";
+          this.selectedIdx = 0;
+          this.rowLimit = 200;
+          this.wsMenuOpen = false;
+          this.projectMenuOpen = false;
+          this.listScroll?.scroll_to_item?.(0);
+          this.exitMismatchedDetail(null);
+          if (hadCached) this.saveCache();
           throw new Error(NO_KEY);
         }
 
@@ -723,10 +843,32 @@ export default class Linear extends View {
         this.labels = labels;
         this.workspaceKeys.clear();
         for (const [k, v] of entries) this.workspaceKeys.set(k, v);
-        if (this.ws !== "all" && !this.workspaceKeys.has(this.ws)) this.ws = entries[0][0];
+        const validKeyList = entries.map(([k]) => k);
+        const validKeySet = new Set(validKeyList);
+        const prevWs = this.ws;
+        const resolvedWs = resolveActiveWorkspace(this.ws, validKeyList);
+        if (resolvedWs && resolvedWs !== prevWs) {
+          this.ws = resolvedWs;
+          this.project = "all";
+          this.selectedIdx = 0;
+          this.rowLimit = 200;
+          this.wsMenuOpen = false;
+          this.projectMenuOpen = false;
+          this.listScroll?.scroll_to_item?.(0);
+          this.exitMismatchedDetail(resolvedWs);
+          if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
+            this.applyCreateWorkspaceDefaults(resolvedWs);
+          }
+          this.savePrefs();
+        } else if (resolvedWs) {
+          this.ws = resolvedWs;
+        }
+        if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq && !validKeySet.has(this.createWs)) {
+          this.applyCreateWorkspaceDefaults(this.ws);
+        }
 
         const fulfilled = [];
-        const errors = [];
+        const nextErrorsByWs = {};
         for (let idx = 0; idx < settled.length; idx++) {
           const item = settled[idx];
           const wsId = entries[idx][0];
@@ -734,11 +876,35 @@ export default class Linear extends View {
             fulfilled.push(item.value.res);
           } else {
             const msg = String(item.reason?.message ?? item.reason ?? "Failed");
-            errors.push(`${labels[wsId] ?? wsId}: ${msg}`);
+            nextErrorsByWs[wsId] = msg;
           }
         }
+        this.errorsByWs = nextErrorsByWs;
+
         if (!fulfilled.length) {
-          throw new Error(errors[0] || "Failed to load Linear workspaces");
+          let pruned = false;
+          const prunedMetas = {};
+          for (const [k, m] of Object.entries(this.metas ?? {})) {
+            if (validKeySet.has(k)) prunedMetas[k] = m;
+            else pruned = true;
+          }
+          const prunedIssues = this.issues.filter((i) => {
+            const keep = Boolean(i.ws && validKeySet.has(i.ws));
+            if (!keep) pruned = true;
+            return keep;
+          });
+          this.metas = prunedMetas;
+          this.issues = reconcileRefreshedIssues(
+            prunedIssues,
+            this.localOverrides,
+            Date.now(),
+            refreshStartSeq,
+            validKeySet,
+          );
+          this.error = null;
+          if (pruned) this.saveCache();
+          this.syncPeersFromRefresh();
+          return;
         }
 
         this.pruneExpiredReminders();
@@ -771,7 +937,7 @@ export default class Linear extends View {
           this.localOverrides,
           Date.now(),
           refreshStartSeq,
-          new Set(entries.map(([k]) => k)),
+          validKeySet,
         );
         const bumpSeq = ++this.mutationSeq;
         for (const item of reconciled) {
@@ -780,12 +946,15 @@ export default class Linear extends View {
         this.metas = nextMetas;
         this.issues = reconciled;
         this.lastFetchedAt = Date.now();
-        this.error = errors.length ? errors.join(" · ") : null;
+        this.error = null;
         this.saveCache();
         this.syncDueBadgeAndToast(reconciled);
         this.syncPeersFromRefresh();
       } catch (e) {
-        if (generation === this.generation) this.error = String(e.message ?? e);
+        if (generation === this.generation && this.alive) {
+          this.error = String(e.message ?? e);
+          this.syncPeersFromRefresh();
+        }
       } finally {
         if (generation === this.generation) {
           this.lastAttemptAt = Date.now();
@@ -804,9 +973,12 @@ export default class Linear extends View {
   }
 
   openDetail(issue, cx) {
+    this.wsMenuOpen = false;
+    this.projectMenuOpen = false;
     const reqSeq = ++this.detailReqSeq;
     const startTouch = this.issueTouchSeq.get(issue.id) ?? 0;
     this.focusedInputs.clear();
+    this.error = null;
     this.mode = "detail";
     this.detailIssueId = issue.id;
     this.lastDetailIssue = issue;
@@ -820,7 +992,8 @@ export default class Linear extends View {
     this.suppressDraftSync = false;
 
     if (checking()) return;
-    const apiKey = this.activeKeyFor(issue.ws);
+    const targetWs = issue.ws;
+    const apiKey = this.activeKeyFor(targetWs);
     if (!apiKey) {
       cx.notify();
       return;
@@ -856,7 +1029,13 @@ export default class Linear extends View {
         this.detailRev++;
         this.publishBus({ claim: true });
       } catch (e) {
-        if (this.detailReqSeq === reqSeq && this.detailIssueId === targetId) {
+        if (
+          this.alive &&
+          this.detailReqSeq === reqSeq &&
+          this.detailIssueId === targetId &&
+          this.mode === "detail" &&
+          (!targetWs || this.ws === targetWs)
+        ) {
           this.error = String(e.message ?? e);
         }
       } finally {
@@ -869,15 +1048,31 @@ export default class Linear extends View {
     cx.notify();
   }
 
-  openCreateForm(cx) {
-    this.createSessionSeq++;
-    const wsOrder = this.activeWorkspaceIds();
-    const defaultWs = this.ws !== "all" && this.activeKeyFor(this.ws) ? this.ws : (wsOrder[0] ?? "personal");
-    this.createWs = defaultWs;
+  exitMismatchedDetail(nextWs) {
+    const detail = this.currentDetailIssue();
+    const mismatched = !detail || (nextWs && nextWs !== "all" && detail.ws && detail.ws !== nextWs);
+    if (!mismatched) return;
+    if (this.mode === "detail") {
+      this.mode = "list";
+      this.focusedInputs.clear();
+    }
+    if (this.detailIssueId || this.lastDetailIssue || this.detailLoading) {
+      this.detailReqSeq++;
+      this.detailIssueId = null;
+      this.lastDetailIssue = null;
+      this.detailPicker = null;
+      this.detailComments = [];
+      this.detailLoading = false;
+    }
+  }
+
+  applyCreateWorkspaceDefaults(wsKey) {
+    this.createWs = wsKey;
+    this.createPicker = null;
     const { cwd } = activeLocation();
-    const spaceScope = scopeForFolder(cwd, this.liveConfig(), this.issues, this.metas, defaultWs);
-    const teams = this.metas[defaultWs]?.teams ?? [];
-    const projects = this.metas[defaultWs]?.projects ?? [];
+    const spaceScope = scopeForFolder(cwd, this.liveConfig(), this.issues, this.metas, wsKey);
+    const teams = this.metas[wsKey]?.teams ?? [];
+    const projects = this.metas[wsKey]?.projects ?? [];
     const matchedProj = spaceScope.projects.length
       ? projects.find((pr) => spaceScope.projects.some((sp) => sp.toLowerCase() === pr.name.toLowerCase()))
       : null;
@@ -888,12 +1083,20 @@ export default class Linear extends View {
       null;
     this.createTeamId = matchedTeam?.id ?? null;
     this.createStateId = matchedTeam?.defaultTodoStateId ?? null;
-    this.createPriority = 0;
     this.createProjectId = matchedProj?.id ?? null;
+  }
+
+  openCreateForm(cx) {
+    this.wsMenuOpen = false;
+    this.projectMenuOpen = false;
+    this.createSessionSeq++;
+    const wsOrder = this.knownWorkspaceKeys();
+    const defaultWs = resolveActiveWorkspace(this.ws, wsOrder) ?? "personal";
+    this.applyCreateWorkspaceDefaults(defaultWs);
+    this.createPriority = 0;
     this.createDueDate = null;
     this.createDuePreset = null;
     this.createAssignMe = true;
-    this.createPicker = null;
     this.newTitleInput.set_value("");
     this.newDescInput.set_value("");
     this.newDueInput.set_value("");
@@ -970,7 +1173,9 @@ export default class Linear extends View {
 
   mutateIssue(issue, input, toastTitle, cx) {
     if (checking() || this.busyIssueIds.has(issue.id)) return;
-    const apiKey = this.activeKeyFor(issue.ws);
+    const targetWs = issue.ws;
+    const targetMeta = this.metas?.[targetWs] ?? null;
+    const apiKey = this.activeKeyFor(targetWs);
     if (!apiKey) return;
     const targetId = issue.id;
     const startSeq = this.mutationSeq;
@@ -982,8 +1187,8 @@ export default class Linear extends View {
           apiKey,
           targetId,
           input,
-          issue.ws,
-          this.metas[issue.ws],
+          targetWs,
+          targetMeta,
           fetch,
           makeScheduleTimeout(cx),
         );
@@ -997,7 +1202,14 @@ export default class Linear extends View {
           });
         }
       } catch (e) {
-        this.error = String(e.message ?? e);
+        if (!this.alive) return;
+        const msg = String(e.message ?? e);
+        if (!targetWs || this.ws === targetWs) {
+          this.error = msg;
+        } else {
+          this.errorsByWs = { ...this.errorsByWs, [targetWs]: msg };
+          this.publishBus();
+        }
       } finally {
         this.busyIssueIds.delete(targetId);
         if (this.alive) cx.notify();
@@ -1029,7 +1241,9 @@ export default class Linear extends View {
 
   applyDueIsoInDetail(issue, dueDate, cx) {
     if (checking() || this.busyIssueIds.has(issue.id)) return;
-    const apiKey = this.activeKeyFor(issue.ws);
+    const targetWs = issue.ws;
+    const targetMeta = this.metas?.[targetWs] ?? null;
+    const apiKey = this.activeKeyFor(targetWs);
     if (!apiKey) return;
     const targetId = issue.id;
     const startSeq = this.mutationSeq;
@@ -1048,8 +1262,8 @@ export default class Linear extends View {
           apiKey,
           targetId,
           { dueDate, reminderAt },
-          issue.ws,
-          this.metas[issue.ws],
+          targetWs,
+          targetMeta,
           fetch,
           makeScheduleTimeout(cx),
         );
@@ -1062,7 +1276,12 @@ export default class Linear extends View {
           this.saveReminders();
           this.patchIssueInMemory(updated, { startSeq, reminderUpdated: true });
           if (updated.reminderWarning) {
-            this.error = updated.reminderWarning;
+            if (!targetWs || this.ws === targetWs) {
+              this.error = updated.reminderWarning;
+            } else {
+              this.errorsByWs = { ...this.errorsByWs, [targetWs]: updated.reminderWarning };
+              this.publishBus();
+            }
             notify({
               title: `Due ${shortDate(dueDate)} saved (reminder warning)`,
               body: updated.reminderWarning,
@@ -1070,7 +1289,7 @@ export default class Linear extends View {
               timeout: 5000,
             });
           } else {
-            this.error = null;
+            if (!targetWs || this.ws === targetWs) this.error = null;
             const title = !dueDate
               ? "Due date cleared"
               : updated.reminderScheduled
@@ -1089,7 +1308,14 @@ export default class Linear extends View {
           }
         }
       } catch (e) {
-        this.error = String(e.message ?? e);
+        if (!this.alive) return;
+        const msg = String(e.message ?? e);
+        if (!targetWs || this.ws === targetWs) {
+          this.error = msg;
+        } else {
+          this.errorsByWs = { ...this.errorsByWs, [targetWs]: msg };
+          this.publishBus();
+        }
       } finally {
         this.busyIssueIds.delete(targetId);
         if (this.alive) cx.notify();
@@ -1104,7 +1330,8 @@ export default class Linear extends View {
     const rawDraft = this.commentInput.value();
     const body = rawDraft.trim();
     if (!body) return;
-    const apiKey = this.activeKeyFor(issue.ws);
+    const targetWs = issue.ws;
+    const apiKey = this.activeKeyFor(targetWs);
     if (!apiKey) return;
     const targetId = issue.id;
     const targetIdent = issue.identifier;
@@ -1127,7 +1354,14 @@ export default class Linear extends View {
         }
         notify({ title: "Comment posted", body: targetIdent, level: "success", timeout: 3000 });
       } catch (e) {
-        if (this.detailIssueId === targetId) this.error = String(e.message ?? e);
+        if (!this.alive) return;
+        const msg = String(e.message ?? e);
+        if (this.detailIssueId === targetId && this.mode === "detail" && (!targetWs || this.ws === targetWs)) {
+          this.error = msg;
+        } else if (targetWs && this.ws !== targetWs) {
+          this.errorsByWs = { ...this.errorsByWs, [targetWs]: msg };
+          this.publishBus();
+        }
       } finally {
         this.postingCommentIds.delete(targetId);
         if (this.alive) cx.notify();
@@ -1136,8 +1370,8 @@ export default class Linear extends View {
     cx.notify();
   }
 
-  resolveCreateSelection() {
-    const meta = this.metas?.[this.createWs];
+  resolveCreateSelection(targetWs = this.createWs) {
+    const meta = this.metas?.[targetWs];
     const teams = meta?.teams ?? [];
     const selectedTeam = teams.find((tm) => tm.id === this.createTeamId) ?? teams[0] ?? null;
     const states = selectedTeam?.states ?? [];
@@ -1158,15 +1392,21 @@ export default class Linear extends View {
   submitNewIssue(cx) {
     const createSeq = this.createSessionSeq;
     if (checking() || this.creatingSeq === createSeq) return;
+    const targetWs = resolveActiveWorkspace(this.createWs, this.knownWorkspaceKeys()) ?? this.createWs;
+    const apiKey = this.activeKeyFor(targetWs);
+    if (!apiKey) {
+      this.error = "Workspace credentials are still loading";
+      cx.notify();
+      return;
+    }
     const title = this.newTitleInput.value().trim();
     if (!title) {
       this.error = "Issue title is required";
       cx.notify();
       return;
     }
-    const apiKey = this.activeKeyFor(this.createWs);
-    const { meta, selectedTeam: effectiveTeam, selectedState, selectedProject } = this.resolveCreateSelection();
-    if (!apiKey || !effectiveTeam?.id) {
+    const { meta, selectedTeam: effectiveTeam, selectedState, selectedProject } = this.resolveCreateSelection(targetWs);
+    if (!effectiveTeam?.id) {
       this.error = "Select a Linear team first";
       cx.notify();
       return;
@@ -1192,6 +1432,7 @@ export default class Linear extends View {
       ...(this.createAssignMe && meta?.viewerId ? { assigneeId: meta.viewerId } : {}),
     };
     const reminderAt = dueDate ? localNineAmReminderIso(dueDate) : null;
+    const targetMeta = meta ?? null;
     this.creatingSeq = createSeq;
     this.error = null;
     cx.spawn(async (cx) => {
@@ -1200,8 +1441,8 @@ export default class Linear extends View {
           apiKey,
           input,
           reminderAt,
-          this.createWs,
-          meta,
+          targetWs,
+          targetMeta,
           fetch,
           makeScheduleTimeout(cx),
         );
@@ -1218,10 +1459,25 @@ export default class Linear extends View {
         });
         if (this.mode === "create" && this.createSessionSeq === createSeq) {
           this.openDetail(created, cx);
+          const createdWs = resolveActiveWorkspace(created.ws, this.knownWorkspaceKeys());
+          if (createdWs && createdWs !== this.ws) {
+            this.ws = createdWs;
+            this.project = "all";
+            this.selectedIdx = 0;
+            this.rowLimit = 200;
+            this.listScroll?.scroll_to_item?.(0);
+            this.savePrefs();
+            this.publishBus({ claim: true });
+          }
         }
       } catch (e) {
-        if (this.mode === "create" && this.createSessionSeq === createSeq) {
-          this.error = String(e.message ?? e);
+        if (!this.alive) return;
+        const msg = String(e.message ?? e);
+        if (this.mode === "create" && this.createSessionSeq === createSeq && this.createWs === targetWs) {
+          this.error = msg;
+        } else if (targetWs && this.ws !== targetWs) {
+          this.errorsByWs = { ...this.errorsByWs, [targetWs]: msg };
+          this.publishBus();
         }
       } finally {
         if (this.creatingSeq === createSeq) {
@@ -1235,7 +1491,9 @@ export default class Linear extends View {
 
   completeIssue(issue, cx) {
     if (checking() || !issue.doneStateId || this.busyIssueIds.has(issue.id)) return;
-    const apiKey = this.activeKeyFor(issue.ws);
+    const targetWs = issue.ws;
+    const targetMeta = this.metas?.[targetWs] ?? null;
+    const apiKey = this.activeKeyFor(targetWs);
     if (!apiKey) return;
     const targetId = issue.id;
     const startSeq = this.mutationSeq;
@@ -1247,8 +1505,8 @@ export default class Linear extends View {
           apiKey,
           targetId,
           { stateId: issue.doneStateId },
-          issue.ws,
-          this.metas[issue.ws],
+          targetWs,
+          targetMeta,
           fetch,
           makeScheduleTimeout(cx),
         );
@@ -1258,7 +1516,14 @@ export default class Linear extends View {
         );
         notify({ title: "Marked Done", body: `${issue.identifier} — ${issue.title}`, level: "success", timeout: 3500 });
       } catch (e) {
-        this.error = String(e.message ?? e);
+        if (!this.alive) return;
+        const msg = String(e.message ?? e);
+        if (!targetWs || this.ws === targetWs) {
+          this.error = msg;
+        } else {
+          this.errorsByWs = { ...this.errorsByWs, [targetWs]: msg };
+          this.publishBus();
+        }
       } finally {
         this.busyIssueIds.delete(targetId);
         this.completingIds.delete(targetId);
@@ -1289,6 +1554,8 @@ export default class Linear extends View {
 
   openBoard() {
     if (checking()) return;
+    this.wsMenuOpen = false;
+    this.projectMenuOpen = false;
     this.publishBus();
     openOverlay({
       mod: "linear-board",
@@ -1350,23 +1617,39 @@ export default class Linear extends View {
     }
   }
 
-  cycleWorkspace(cx) {
-    const wsSet = new Set([...this.activeWorkspaceIds(), ...this.issues.map((i) => i.ws).filter(Boolean)]);
-    const wsKeys = [...wsSet];
-    if (wsKeys.length < 2) return;
-    const order = [...wsKeys, "all"];
-    this.ws = order[(order.indexOf(this.ws) + 1) % order.length];
+  selectWorkspace(wsKey, cx) {
+    if (!wsKey || wsKey === "all") return;
+    const nextWs = resolveActiveWorkspace(wsKey, this.knownWorkspaceKeys());
+    if (!nextWs || nextWs === "all") return;
+    this.ws = nextWs;
+    this.error = null;
     this.project = "all";
+    this.wsMenuOpen = false;
+    this.projectMenuOpen = false;
     this.selectedIdx = 0;
     this.rowLimit = 200;
+    this.listScroll?.scroll_to_item?.(0);
+    this.exitMismatchedDetail(nextWs);
+    if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
+      this.applyCreateWorkspaceDefaults(nextWs);
+    }
     this.savePrefs();
     this.publishBus({ claim: true });
     cx.notify();
   }
 
+  cycleWorkspace(cx) {
+    const wsKeys = this.knownWorkspaceKeys();
+    if (wsKeys.length < 2) return;
+    const cur = resolveActiveWorkspace(this.ws, wsKeys);
+    this.selectWorkspace(wsKeys[(wsKeys.indexOf(cur) + 1) % wsKeys.length], cx);
+  }
+
   cycleGroupBy(cx) {
     const ids = GROUP_MODES.map((g) => g.id);
     this.groupBy = ids[(ids.indexOf(this.groupBy) + 1) % ids.length];
+    this.wsMenuOpen = false;
+    this.projectMenuOpen = false;
     this.savePrefs();
     cx.notify();
   }
@@ -1382,7 +1665,10 @@ export default class Linear extends View {
     }
     const k = e.keystroke;
     if (k === "escape") {
-      if (this.projectMenuOpen) {
+      if (this.wsMenuOpen) {
+        this.wsMenuOpen = false;
+        cx.notify();
+      } else if (this.projectMenuOpen) {
         this.projectMenuOpen = false;
         cx.notify();
       } else if (this.detailPicker) {
@@ -1392,7 +1678,17 @@ export default class Linear extends View {
         this.createPicker = null;
         cx.notify();
       } else if (this.mode !== "list") {
-        if (this.mode === "create") this.createSessionSeq++;
+        if (this.mode === "create") {
+          this.createSessionSeq++;
+        } else if (this.mode === "detail") {
+          this.detailReqSeq++;
+          this.detailLoading = false;
+          this.detailPicker = null;
+          this.detailIssueId = null;
+          this.lastDetailIssue = null;
+          this.detailComments = [];
+        }
+        this.error = null;
         this.mode = "list";
         cx.notify();
       } else if (props()?.overlay) {
@@ -1722,6 +2018,13 @@ export default class Linear extends View {
               "Back to issues (Esc)",
               (cx) => {
                 this.focusedInputs.clear();
+                this.detailReqSeq++;
+                this.detailLoading = false;
+                this.detailPicker = null;
+                this.detailIssueId = null;
+                this.lastDetailIssue = null;
+                this.detailComments = [];
+                this.error = null;
                 this.mode = "list";
                 cx.notify();
               },
@@ -2255,8 +2558,13 @@ export default class Linear extends View {
   }
 
   renderCreateForm(p, bare) {
-    const wsKeys = this.activeWorkspaceIds();
-    const { meta, teams, selectedTeam, states, selectedState, projects, selectedProject } = this.resolveCreateSelection();
+    const wsKeys = this.knownWorkspaceKeys();
+    const activeCreateWs = resolveActiveWorkspace(this.createWs, wsKeys) ?? this.createWs;
+    const hasCreateKey = Boolean(this.activeKeyFor(activeCreateWs));
+    const isCreating = this.creatingSeq === this.createSessionSeq;
+    const canSubmit = Boolean(hasCreateKey && !isCreating);
+    const { meta, teams, selectedTeam, states, selectedState, projects, selectedProject } =
+      this.resolveCreateSelection(activeCreateWs);
     const prioObj = PRIORITIES.find((pr) => pr.value === this.createPriority) ?? PRIORITIES[0];
     const prioColor = p.priorityColor(this.createPriority, p.raised);
 
@@ -2281,6 +2589,7 @@ export default class Linear extends View {
               (cx) => {
                 this.createSessionSeq++;
                 this.focusedInputs.clear();
+                this.error = null;
                 this.mode = "list";
                 cx.notify();
               },
@@ -2333,17 +2642,16 @@ export default class Linear extends View {
                           .rounded(6)
                           .cursor_pointer()
                           .text_size(11)
-                          .bg(this.createWs === wk ? p.selected : p.raised)
+                          .bg(activeCreateWs === wk ? p.selected : p.raised)
+                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                           .on_click((_e, cx) => {
-                            this.createWs = wk;
-                            const firstTeam = this.metas?.[wk]?.teams?.[0] ?? null;
-                            this.createTeamId = firstTeam?.id ?? null;
-                            this.createStateId = firstTeam?.defaultTodoStateId ?? null;
-                            this.createProjectId = null;
+                            if (this.creatingSeq === this.createSessionSeq) return;
+                            this.error = null;
+                            this.applyCreateWorkspaceDefaults(wk);
                             cx.notify();
                           })
                           .child(icon("layers", 11, p.muted))
-                          .child(this.metas?.[wk]?.label ?? wk),
+                          .child(this.metas?.[wk]?.label ?? this.labels?.[wk] ?? wk),
                       ),
                     ),
                 ),
@@ -2715,14 +3023,17 @@ export default class Linear extends View {
                       .flex_none()
                       .items_center()
                       .rounded(7)
-                      .cursor_pointer()
-                      .bg(p.ctaBg)
-                      .text_color(p.ctaFg)
+                      .when(canSubmit, (el) => el.cursor_pointer())
+                      .bg(canSubmit ? p.ctaBg : p.raised)
+                      .text_color(canSubmit ? p.ctaFg : p.dim)
                       .text_size(11.5)
                       .font_medium()
-                      .on_click((_e, cx) => this.submitNewIssue(cx))
-                      .child(icon("plus", 12, p.ctaFg))
-                      .child(this.creatingSeq === this.createSessionSeq ? "Creating…" : "Create issue"),
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click((_e, cx) => {
+                        if (canSubmit) this.submitNewIssue(cx);
+                      })
+                      .child(icon("plus", 12, canSubmit ? p.ctaFg : p.dim))
+                      .child(isCreating ? "Creating…" : !hasCreateKey ? "Loading workspace…" : "Create issue"),
                   ),
               ),
           )
@@ -2730,10 +3041,11 @@ export default class Linear extends View {
       );
   }
 
-  emptyText() {
-    if (this.error) return this.error;
+  emptyText(wsIssueCount = this.issues.length, wsError = null) {
+    const err = this.error || wsError;
+    if (err) return err;
     if (this.loading) return "Loading Linear…";
-    return this.issues.length ? "No issues match this filter" : "No open issues";
+    return wsIssueCount ? "No issues match this filter" : "No open issues";
   }
 
   render(_cx) {
@@ -2741,12 +3053,20 @@ export default class Linear extends View {
     const bare = Boolean(props()?.bare);
     const liveCfg = this.liveConfig();
 
-    const availableWsSet = new Set([
-      ...this.activeWorkspaceIds(),
-      ...this.issues.map((i) => i.ws).filter(Boolean),
-    ]);
-    const wsKeys = [...availableWsSet];
-    const effectiveWs = this.ws === "all" || availableWsSet.has(this.ws) ? this.ws : "all";
+    const wsKeys = this.knownWorkspaceKeys();
+    const effectiveWs = resolveActiveWorkspace(this.ws, wsKeys) ?? "all";
+    const wsLabelFor = (wk) =>
+      this.metas?.[wk]?.label ?? this.labels?.[wk] ?? (wk === "personal" ? "Personal" : wk);
+    const wsIssueCounts = new Map();
+    for (const i of this.issues) {
+      if (i.ws) wsIssueCounts.set(i.ws, (wsIssueCounts.get(i.ws) ?? 0) + 1);
+    }
+    const hasWs = effectiveWs !== "all";
+    const wsIssueCount = hasWs ? (wsIssueCounts.get(effectiveWs) ?? 0) : this.issues.length;
+    const wsTruncated = hasWs ? Boolean(this.metas?.[effectiveWs]?.issuesTruncated) : false;
+    const wsError = hasWs ? (this.errorsByWs?.[effectiveWs] ?? null) : null;
+    const listBannerError =
+      this.error && wsError && this.error !== wsError ? `${this.error} · ${wsError}` : (this.error || wsError);
 
     const { cwd, allSpaces, allPanes } = activeLocation();
     const spaceScope = scopeForFolder(cwd, liveCfg, this.issues, this.metas, effectiveWs);
@@ -2772,12 +3092,15 @@ export default class Linear extends View {
       repoProjects: spaceScope.projects,
     });
 
+    const wsLoaded = hasWs
+      ? Boolean(this.metas?.[effectiveWs] || wsIssueCount > 0 || this.lastFetchedAt > 0)
+      : (this.issues.length > 0 || this.lastFetchedAt > 0);
+    const projectMissing =
+      this.project === "__none__"
+        ? ungroupedCount === 0
+        : !projects.some((pr) => pr.name === this.project);
     const effectiveProject =
-      this.project !== "all" &&
-      this.project !== "__none__" &&
-      !this.loading &&
-      this.issues.length > 0 &&
-      !projects.some((pr) => pr.name === this.project)
+      this.project !== "all" && !this.loading && wsLoaded && projectMissing
         ? "all"
         : this.project;
 
@@ -2812,12 +3135,7 @@ export default class Linear extends View {
     const clampedSelectedIdx =
       visibleFlat.length > 0 ? Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1) : 0;
 
-    const wsLabel =
-      effectiveWs === "all"
-        ? "All orgs"
-        : (this.metas?.[effectiveWs]?.label ??
-          this.labels?.[effectiveWs] ??
-          (effectiveWs === "personal" ? "Personal" : effectiveWs));
+    const wsLabel = hasWs ? wsLabelFor(effectiveWs) : "";
     const groupLabel = GROUP_MODES.find((g) => g.id === this.groupBy)?.label ?? "Flat";
     const projLabel =
       effectiveProject === "all"
@@ -2825,7 +3143,6 @@ export default class Linear extends View {
         : effectiveProject === "__none__"
           ? "No project"
           : effectiveProject;
-    const anyTruncated = Object.values(this.metas ?? {}).some((m) => m?.issuesTruncated);
 
     const root = v_flex()
       .id("linear")
@@ -2927,6 +3244,39 @@ export default class Linear extends View {
           .border_color(p.border)
           .child(icon("linear", 14, p.accent))
           .child((bare ? div().font_medium() : div().font_semibold()).child("Linear"))
+          .when(hasWs, (el) => {
+            const menuOn = this.wsMenuOpen && wsKeys.length > 1;
+            const wsBg = menuOn ? p.selected : p.tintBg(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
+            const wsInk = menuOn ? p.ink(p.fg, p.selected) : p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
+            const pill = h_flex()
+              .id(wsKeys.length > 1 ? "ws-toggle" : "ws-badge")
+              .h(21)
+              .px(6.5)
+              .gap(4)
+              .min_w(0)
+              .items_center()
+              .rounded(5)
+              .bg(wsBg)
+              .text_size(10)
+              .text_color(wsInk)
+              .child(icon("layers", 10.5, wsInk))
+              .child(div().min_w(0).max_w(125).truncate().child(wsLabel));
+            return el.child(
+              wsKeys.length > 1
+                ? pill
+                    .cursor_pointer()
+                    .hover((s) => s.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
+                    .tooltip("Switch Linear workspace")
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                    .on_click((_e, cx) => {
+                      this.wsMenuOpen = !this.wsMenuOpen;
+                      this.projectMenuOpen = false;
+                      cx.notify();
+                    })
+                    .child(icon("chevron-down", 10, wsInk))
+                : pill.tooltip(`Linear workspace: ${wsLabel}`),
+            );
+          })
           .child(
             div()
               .px(5.5)
@@ -2937,28 +3287,14 @@ export default class Linear extends View {
               .bg(p.raised)
               .text_size(10)
               .text_color(p.ink(p.muted, p.raised))
-              .tooltip(anyTruncated ? "Showing first 1,000 open issues per workspace" : "Open issues")
-              .child(`${scopedBase.length}${anyTruncated ? "+" : ""}`),
-          )
-          .when(wsKeys.length > 1, (el) =>
-            el.child(
-              h_flex()
-                .id("ws-toggle")
-                .h(21)
-                .px(6.5)
-                .gap(4)
-                .items_center()
-                .rounded(5)
-                .bg(p.tintBg(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome))
-                .cursor_pointer()
-                .text_size(10)
-                .text_color(p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome))
-                .hover((s) => s.bg(p.hover))
-                .tooltip("Switch Linear workspace (Personal / Work / All orgs)")
-                .on_click((_e, cx) => this.cycleWorkspace(cx))
-                .child(icon("layers", 10.5, p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome)))
-                .child(wsLabel),
-            ),
+              .tooltip(
+                wsTruncated
+                  ? `Showing first 1,000 open issues in ${wsLabel}`
+                  : wsLabel
+                    ? `Open issues in ${wsLabel}`
+                    : "Open issues",
+              )
+              .child(`${wsIssueCount}${wsTruncated ? "+" : ""}`),
           )
           .child(div().flex_1())
           .child(this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p))
@@ -3015,9 +3351,12 @@ export default class Linear extends View {
                     .bg(active ? p.selected : p.raised)
                     .text_color(active ? p.fg : p.muted)
                     .hover((st) => st.bg(p.hover))
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                     .on_click((_e, cx) => {
                       this.status = s.id;
                       this.selectedIdx = 0;
+                      this.wsMenuOpen = false;
+                      this.projectMenuOpen = false;
                       this.savePrefs();
                       cx.notify();
                     })
@@ -3054,9 +3393,12 @@ export default class Linear extends View {
                     .tooltip(
                       `Auto-filter to the Linear Project/Team linked to your active Herdr space (${spaceScope.label})`,
                     )
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                     .on_click((_e, cx) => {
                       this.repoScope = this.repoScope === "space" ? "all" : "space";
                       this.selectedIdx = 0;
+                      this.wsMenuOpen = false;
+                      this.projectMenuOpen = false;
                       this.savePrefs();
                       this.publishBus();
                       cx.notify();
@@ -3080,9 +3422,11 @@ export default class Linear extends View {
                   .text_size(10)
                   .text_color(effectiveProject !== "all" ? p.fg : p.muted)
                   .hover((s) => s.bg(p.hover))
-                  .tooltip("Filter by Linear Project (independent of your active Herdr folder)")
+                  .tooltip(wsLabel ? `Filter by Linear Project in ${wsLabel}` : "Filter by Linear Project")
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((_e, cx) => {
                     this.projectMenuOpen = !this.projectMenuOpen;
+                    this.wsMenuOpen = false;
                     cx.notify();
                   })
                   .child(icon("folder", 11, effectiveProject !== "all" ? p.accent : p.dim))
@@ -3103,15 +3447,67 @@ export default class Linear extends View {
                   .text_size(10)
                   .text_color(this.groupBy !== "none" ? p.fg : p.muted)
                   .tooltip("Cycle grouping: Flat / Project / State (g)")
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((_e, cx) => this.cycleGroupBy(cx))
                   .child(icon("group", 11, this.groupBy !== "none" ? p.accent : p.dim))
                   .child(groupLabel),
               ),
           )
+          .when(this.wsMenuOpen && wsKeys.length > 1, (el) =>
+            el.child(
+              div()
+                .h(Math.min(144, wsKeys.length * 24 + 8))
+                .w_full()
+                .relative()
+                .rounded(7)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.raised)
+                .child(
+                  v_flex()
+                    .id("linear-ws-menu")
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
+                    .track_scroll(this.wsScroll)
+                    .p(4)
+                    .gap(1)
+                    .children(
+                      wsKeys.map((wk) => {
+                        const active = wk === effectiveWs;
+                        const rowBg = active ? p.selected : p.raised;
+                        return h_flex()
+                          .id(`ws-opt-${wk}`)
+                          .h(23)
+                          .px(7)
+                          .gap(5)
+                          .items_center()
+                          .rounded(5)
+                          .cursor_pointer()
+                          .text_size(10.5)
+                          .bg(rowBg)
+                          .text_color(p.ink(active ? p.fg : p.muted, rowBg))
+                          .hover((s) => s.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
+                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                          .on_click((_e, cx) => this.selectWorkspace(wk, cx))
+                          .child(icon("layers", 10.5, p.ink(active ? p.accent : p.dim, rowBg)))
+                          .child(div().flex_1().min_w(0).truncate().child(wsLabelFor(wk)))
+                          .child(
+                            div()
+                              .text_size(10)
+                              .text_color(p.ink(p.dim, rowBg))
+                              .child(`${wsIssueCounts.get(wk) ?? 0}${this.metas?.[wk]?.issuesTruncated ? "+" : ""}`),
+                          );
+                      }),
+                    ),
+                )
+                .child(Scrollbar.vertical("linear-ws-menu").absolute().inset_0()),
+            ),
+          )
           .when(this.projectMenuOpen, (el) =>
             el.child(
               div()
-                .h(Math.min(168, (projects.length + 2) * 24 + 8))
+                .h(Math.min(168, (projects.length + 1 + (ungroupedCount > 0 ? 1 : 0)) * 24 + 8))
                 .w_full()
                 .relative()
                 .rounded(7)
@@ -3139,6 +3535,7 @@ export default class Linear extends View {
                         .text_size(10.5)
                         .bg(effectiveProject === "all" ? p.selected : p.raised)
                         .hover((s) => s.bg(p.hover))
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                         .on_click((_e, cx) => {
                           this.project = "all";
                           this.projectMenuOpen = false;
@@ -3162,6 +3559,7 @@ export default class Linear extends View {
                           .text_size(10.5)
                           .bg(effectiveProject === "__none__" ? p.selected : p.raised)
                           .hover((s) => s.bg(p.hover))
+                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                           .on_click((_e, cx) => {
                             this.project = "__none__";
                             this.projectMenuOpen = false;
@@ -3176,7 +3574,7 @@ export default class Linear extends View {
                     .children(
                       projects.map((proj, i) =>
                         h_flex()
-                          .id(`pf-item-${i}`)
+                          .id(`pf-item-${effectiveWs}-${i}`)
                           .h(23)
                           .px(7)
                           .gap(5)
@@ -3186,6 +3584,7 @@ export default class Linear extends View {
                           .text_size(10.5)
                           .bg(effectiveProject === proj.name ? p.selected : p.raised)
                           .hover((s) => s.bg(p.hover))
+                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                           .on_click((_e, cx) => {
                             this.project = proj.name;
                             this.projectMenuOpen = false;
@@ -3212,7 +3611,14 @@ export default class Linear extends View {
               .border_1()
               .border_color(p.border)
               .bg(p.input)
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_mouse_down("left", (_e, cx) => {
+                cx.stop_propagation();
+                if (this.wsMenuOpen || this.projectMenuOpen) {
+                  this.wsMenuOpen = false;
+                  this.projectMenuOpen = false;
+                  cx.notify();
+                }
+              })
               .child(icon("search", 12.5, this.text.trim() ? p.accent : p.dim))
               .child(div().flex_1().h_full().child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(p.fg)))
               .when(Boolean(this.text), (el) =>
@@ -3227,15 +3633,36 @@ export default class Linear extends View {
                     .rounded(4)
                     .cursor_pointer()
                     .hover((s) => s.bg(p.hover))
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                     .on_click((_e, cx) => {
                       this.searchInput.set_value("");
                       this.text = "";
+                      this.wsMenuOpen = false;
+                      this.projectMenuOpen = false;
                       cx.notify();
                     })
                     .child(icon("x", 11, p.muted)),
                 ),
               ),
           ),
+      )
+      .when(Boolean(listBannerError), (el) =>
+        el.child(
+          h_flex()
+            .id("linear-ws-error-banner")
+            .flex_none()
+            .px(10)
+            .py(6)
+            .gap(6)
+            .items_center()
+            .border_b(1)
+            .border_color(p.border)
+            .bg(p.tintBg(p.danger, p.isDark ? 0.14 : 0.1))
+            .text_size(10.5)
+            .text_color(p.tintInk(p.danger, p.isDark ? 0.14 : 0.1))
+            .child(icon("x", 11, p.tintInk(p.danger, p.isDark ? 0.14 : 0.1)))
+            .child(div().flex_1().min_w(0).truncate().child(listBannerError)),
+        ),
       )
       .child(
         div()
@@ -3259,16 +3686,17 @@ export default class Linear extends View {
                     .p(12)
                     .gap(8)
                     .items_start()
-                    .child(
-                      div()
-                        .text_size(11.5)
-                        .text_color(this.error ? p.danger : p.dim)
-                        .child(this.emptyText()),
+                    .when(!listBannerError, (tEl) =>
+                      tEl.child(
+                        div()
+                          .text_size(11.5)
+                          .text_color(p.dim)
+                          .child(this.emptyText(wsIssueCount, wsError)),
+                      ),
                     )
                     .when(
-                      this.issues.length > 0 &&
+                      wsIssueCount > 0 &&
                         (this.status !== "all" ||
-                          effectiveWs !== "all" ||
                           effectiveProject !== "all" ||
                           Boolean(this.text.trim()) ||
                           effectiveRepoScope === "space"),
@@ -3288,13 +3716,15 @@ export default class Linear extends View {
                             .text_size(10.5)
                             .text_color(p.fg)
                             .hover((s) => s.bg(p.hover))
+                            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                             .on_click((_e, cx) => {
-                              this.ws = "all";
                               this.status = "all";
                               this.project = "all";
                               this.repoScope = "all";
                               this.text = "";
                               this.rowLimit = 200;
+                              this.wsMenuOpen = false;
+                              this.projectMenuOpen = false;
                               this.searchInput.set_value("");
                               this.selectedIdx = 0;
                               this.savePrefs();
@@ -3302,7 +3732,7 @@ export default class Linear extends View {
                               cx.notify();
                             })
                             .child(icon("layers", 11, p.accent))
-                            .child("Show all open issues"),
+                            .child(wsLabel ? `Show all in ${wsLabel}` : "Show all open issues"),
                         ),
                     ),
                 ),

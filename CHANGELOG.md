@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0 — 2026-12-10
+
+- Single-workspace header & project scoping (`mods/linear`, `mods/linear/model.js`, `SPEC.md`, `RECIPE.md`): show the active workspace pill alongside its issue count in the header and scope the project filter and `scopeForFolder` repo/project mappings strictly to the active workspace instead of a mixed "All orgs" view (`verified`: `46/46` tests, `herdr-app check`).
+- Workspace-switching & two-way sync fixes (`mods/linear`, `mods/linear-board`): route `LinearBoard` workspace clicks through `bus.actions.setWorkspace`, follow `bus.ws` live, seed peer `Linear` mounts from `bus.owner`, isolate per-workspace errors (`errorsByWs`/`standaloneErrorsByWs`), guard async mutations/create/detail requests against cross-workspace races, and reset `effectiveProject`, menus, and scroll state on switch (`verified`: `tests/workspace-switch.test.mjs`, `tests/model.test.mjs`).
+
 ## 0.1.1 — 2026-12-07
 
 - Self-contained icons: bundled `spinner.svg` in `linear`, `linear-agent`, and `linear-board` instead of reading `mods/workspace-chrome/spinner.svg`, and rewrote `group.svg`, `terminal.svg`, and `git-branch.svg` without `<line>` or `<polyline>` primitives so small icons render cleanly without a Nerd Font (`verified`: `tests/icons.test.mjs`, `herdr-app check`).

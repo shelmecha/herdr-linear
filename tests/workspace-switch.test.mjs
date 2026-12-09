@@ -1,0 +1,1712 @@
+import test, { after, afterEach, before, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import module from "node:module";
+
+const BUS_SYM = Symbol.for("herdr.linear.bus.v2");
+const HARNESS_SYM = Symbol.for("herdr.linear.test.harness.v1");
+const CACHE_KEY = "herdr.linear.cache.v1";
+const PREFS_KEY = "herdr.linear.prefs.v1";
+
+const DEFAULT_THEME = {
+  background: "#282a36",
+  surface: "#282a36",
+  canvas: "#242530",
+  chrome: "#313342",
+  popover: "#2f313f",
+  raised: "#333545",
+  hover: "#373a4b",
+  selected: "#44475a",
+  border: "#3e4153",
+  input: "#2f313f",
+  foreground: "#f8f8f2",
+  muted: "#8692b9",
+  dim: "#66686e",
+  accent: "#ff79c6",
+  accent_foreground: "#000000",
+  solid: "#f8f8f2",
+  solid_foreground: "#282a36",
+  ansi1: "#ff5555",
+  ansi2: "#50fa7b",
+  ansi3: "#f1fa8c",
+  ansi4: "#8be9fd",
+  ansi5: "#bd93f9",
+  ansi6: "#8be9fd",
+  ansi9: "#ff5555",
+};
+
+function makeEl(tag, extra = {}) {
+  const state = {
+    tag,
+    _id: null,
+    _children: [],
+    _onClick: null,
+    _onMouseDown: null,
+    _onKeyDown: null,
+    _tooltip: null,
+    _textColor: null,
+    _bg: null,
+    ...extra,
+  };
+  const proxy = new Proxy(state, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      if (prop === "id") {
+        return (v) => {
+          target._id = v;
+          return proxy;
+        };
+      }
+      if (prop === "child") {
+        return (c) => {
+          if (Array.isArray(c)) {
+            for (const item of c) {
+              if (item !== null && item !== undefined && item !== false) target._children.push(item);
+            }
+          } else if (c !== null && c !== undefined && c !== false) {
+            target._children.push(c);
+          }
+          return proxy;
+        };
+      }
+      if (prop === "children") {
+        return (arr) => {
+          if (Array.isArray(arr)) {
+            for (const item of arr) {
+              if (item !== null && item !== undefined && item !== false) target._children.push(item);
+            }
+          }
+          return proxy;
+        };
+      }
+      if (prop === "when") {
+        return (cond, fn) => {
+          if (cond && typeof fn === "function") {
+            const res = fn(proxy);
+            return res ?? proxy;
+          }
+          return proxy;
+        };
+      }
+      if (prop === "on_click") {
+        return (fn) => {
+          target._onClick = fn;
+          return proxy;
+        };
+      }
+      if (prop === "on_mouse_down") {
+        return (_btn, fn) => {
+          target._onMouseDown = fn;
+          return proxy;
+        };
+      }
+      if (prop === "on_key_down") {
+        return (fn) => {
+          target._onKeyDown = fn;
+          return proxy;
+        };
+      }
+      if (prop === "hover") {
+        return (fn) => {
+          if (typeof fn === "function") fn(makeEl("hover"));
+          return proxy;
+        };
+      }
+      if (prop === "tooltip") {
+        return (t) => {
+          target._tooltip = t;
+          return proxy;
+        };
+      }
+      if (prop === "text_color") {
+        return (c) => {
+          target._textColor = c;
+          return proxy;
+        };
+      }
+      if (prop === "bg") {
+        return (c) => {
+          target._bg = c;
+          return proxy;
+        };
+      }
+      return () => proxy;
+    },
+  });
+  return proxy;
+}
+
+class MockView {}
+
+class MockInputState {
+  constructor(opts = {}) {
+    this.opts = opts;
+    this._value = "";
+    this._handlers = new Map();
+    this.blurred = false;
+    this.released = false;
+  }
+  on(ev, fn) {
+    if (!this._handlers.has(ev)) this._handlers.set(ev, []);
+    this._handlers.get(ev).push(fn);
+  }
+  emit(ev, payload, cx) {
+    for (const fn of this._handlers.get(ev) ?? []) fn(payload, cx);
+  }
+  value() {
+    return this._value;
+  }
+  set_value(v) {
+    this._value = String(v ?? "");
+  }
+  set_auto_grow() {}
+  blur() {
+    this.blurred = true;
+  }
+  release() {
+    this.released = true;
+  }
+  static new(opts) {
+    return new MockInputState(opts);
+  }
+}
+
+class MockScrollHandle {
+  constructor() {
+    this.scrollToItemCalls = [];
+    this.released = false;
+  }
+  scroll_to_item(idx) {
+    this.scrollToItemCalls.push(idx);
+  }
+  release() {
+    this.released = true;
+  }
+  static new() {
+    return new MockScrollHandle();
+  }
+}
+
+const VIRTUAL_GPUI_KIT = `
+  const H = () => globalThis[Symbol.for("herdr.linear.test.harness.v1")];
+  export class View {}
+  export const div = () => H().makeEl("div");
+  export const svg = (src) => H().makeEl("svg", { _svg: src });
+`;
+
+const VIRTUAL_GPUI_BASE = `
+  const H = () => globalThis[Symbol.for("herdr.linear.test.harness.v1")];
+  export const v_flex = () => H().makeEl("v_flex");
+  export const h_flex = () => H().makeEl("h_flex");
+  export const InputState = { new: (opts) => H().createInputState(opts) };
+  export const TextareaState = { new: (opts) => H().createInputState(opts) };
+  export const ScrollHandle = { new: () => H().createScrollHandle() };
+  export const Input = { new: (st) => H().makeEl("Input", { _inputState: st }) };
+  export const Textarea = { new: (st) => H().makeEl("Textarea", { _inputState: st }) };
+  export const Scrollbar = { vertical: (id) => H().makeEl("Scrollbar", { _id: id }) };
+  export const TextView = { markdown: (id, md) => H().makeEl("TextView", { _id: id, _md: md }) };
+`;
+
+const VIRTUAL_HERDR = `
+  const H = () => globalThis[Symbol.for("herdr.linear.test.harness.v1")];
+  export const spaces = () => H().spaces;
+  export const panes = () => H().panes;
+  export const terminals = () => H().terminals;
+  export const focused = () => H().focused;
+  export const exec = (...a) => H().exec(...a);
+  export const hc = (...a) => H().hc(...a);
+  export const theme = () => H().theme;
+  export const home = () => H().home;
+  export const appHome = () => H().appHome;
+  export const readTextFile = (p) => H().readTextFile(p);
+  export const nextCommand = () => H().nextCommand();
+  export const openOverlay = (opts) => H().openOverlays.push(opts);
+  export const closeOverlay = (id) => H().closedOverlays.push(id);
+  export const props = () => H().props;
+  export const checking = () => H().checking;
+  export const window = () => H().window;
+  export const shared = (k) => H().sharedMap.get(k);
+  export const setShared = (k, v) => H().sharedMap.set(k, v);
+  export const notify = (n) => H().notifications.push(n);
+  export const run = (cmd, args) => H().runs.push({ cmd, args });
+  export const layout = () => H().layoutTree;
+  export const settings = () => H().settings;
+`;
+
+function createFreshHarness() {
+  const storageMap = new Map();
+  const commandWaiters = [];
+  const harness = {
+    makeEl,
+    createInputState: (opts) => new MockInputState(opts),
+    createScrollHandle: () => new MockScrollHandle(),
+    spaces: [],
+    panes: [],
+    terminals: [],
+    focused: null,
+    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    theme: DEFAULT_THEME,
+    home: "C:/Users/demo",
+    appHome: "C:/Users/demo/.config/herdr-app",
+    files: new Map(),
+    readTextFile: async (p) => {
+      if (!harness.files.has(p)) throw new Error(`ENOENT: ${p}`);
+      return harness.files.get(p);
+    },
+    nextCommand: () =>
+      new Promise((resolve) => {
+        commandWaiters.push(resolve);
+      }),
+    releaseCommands: () => {
+      while (commandWaiters.length) commandWaiters.shift()(null);
+    },
+    openOverlays: [],
+    closedOverlays: [],
+    props: {},
+    checking: false,
+    window: { platform: "windows", visible: true },
+    sharedMap: new Map(),
+    notifications: [],
+    runs: [],
+    layoutTree: { id: "root", children: [] },
+    settings: { worktrees: { directory: "D:/worktrees" } },
+    clipboard: null,
+    openedUrls: [],
+    pendingSpawns: new Set(),
+    spawnErrors: [],
+    storageMap,
+    localStorageMock: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+      clear: () => storageMap.clear(),
+    },
+    fetchHandler: async () => {
+      throw new Error("Unexpected fetch in test");
+    },
+  };
+  return harness;
+}
+
+function makeCx(harness) {
+  const cx = {
+    notifyCount: 0,
+    phase: () => "update",
+    notify: () => {
+      cx.notifyCount++;
+    },
+    focus_handle: () => ({ focus() {}, release() {} }),
+    stop_propagation: () => {},
+    write_to_clipboard: (t) => {
+      harness.clipboard = t;
+    },
+    open_url: (u) => {
+      harness.openedUrls.push(u);
+    },
+    timer: {
+      after: () => ({ cancel() {} }),
+      every: () => ({ cancel() {} }),
+    },
+    spawn: (fn) => {
+      const src = typeof fn === "function" ? fn.toString() : "";
+      const isCmdLoop = src.includes("nextCommand");
+      const p = Promise.resolve()
+        .then(() => fn(cx))
+        .catch((e) => {
+          harness.spawnErrors.push(e);
+        });
+      if (!isCmdLoop) {
+        harness.pendingSpawns.add(p);
+        p.finally(() => harness.pendingSpawns.delete(p));
+      }
+      return p;
+    },
+  };
+  return cx;
+}
+
+async function flushTasks(harness) {
+  for (let i = 0; i < 20; i++) {
+    if (harness.pendingSpawns.size > 0) {
+      await Promise.allSettled([...harness.pendingSpawns]);
+    }
+    await new Promise((r) => setImmediate(r));
+    if (harness.pendingSpawns.size === 0) break;
+  }
+}
+
+function defaultConfigJson(workspacesOverride = null) {
+  return JSON.stringify({
+    repos: {
+      APP: "C:/Users/demo/code/personal-app",
+      ACME: "C:/Users/demo/code/acme-app",
+    },
+    projects: {
+      Core: "C:/Users/demo/code/core",
+      "Acme Roadmap": "C:/Users/demo/code/acme-roadmap",
+    },
+    repoChoices: [
+      "C:/Users/demo/code/personal-app",
+      "C:/Users/demo/code/acme-app",
+      "C:/Users/demo/code/core",
+      "C:/Users/demo/code/acme-roadmap",
+    ],
+    workspaces: workspacesOverride ?? {
+      personal: { label: "Personal", apiKey: "test_personal_key" },
+      work: { label: "Work", apiKey: "test_work_key" },
+    },
+  });
+}
+
+function makeWorkspaceFixtures() {
+  const personalMeta = {
+    viewer: { id: "u-pers", name: "Alex" },
+    organization: { id: "o-pers", name: "Personal Org", urlKey: "personal" },
+    teams: [
+      {
+        id: "t-app",
+        key: "APP",
+        name: "App",
+        states: {
+          nodes: [
+            { id: "st-p-todo", name: "Todo", type: "unstarted", color: "#999999", position: 0 },
+            { id: "st-p-prog", name: "In Progress", type: "started", color: "#f2c94c", position: 1 },
+            { id: "st-p-done", name: "Done", type: "completed", color: "#5e6ad2", position: 2 },
+          ],
+        },
+      },
+    ],
+    projects: [
+      { id: "pr-core", name: "Core", state: "started", teams: { nodes: [{ id: "t-app", key: "APP" }] } },
+      { id: "pr-empty-pers", name: "Empty Personal", state: "started", teams: { nodes: [{ id: "t-app", key: "APP" }] } },
+    ],
+    issues: [
+      {
+        id: "p-1",
+        identifier: "APP-101",
+        title: "Personal todo due",
+        url: "https://linear.app/personal/issue/APP-101",
+        priority: 2,
+        dueDate: "2027-02-01",
+        updatedAt: "2026-12-08T10:00:00Z",
+        state: { id: "st-p-todo", name: "Todo", type: "unstarted", color: "#999999" },
+        team: {
+          id: "t-app",
+          key: "APP",
+          name: "App",
+          states: {
+            nodes: [
+              { id: "st-p-todo", name: "Todo", type: "unstarted", color: "#999999", position: 0 },
+              { id: "st-p-prog", name: "In Progress", type: "started", color: "#f2c94c", position: 1 },
+              { id: "st-p-done", name: "Done", type: "completed", color: "#5e6ad2", position: 2 },
+            ],
+          },
+        },
+        project: { id: "pr-core", name: "Core" },
+      },
+      {
+        id: "p-2",
+        identifier: "APP-102",
+        title: "Personal todo no project",
+        url: "https://linear.app/personal/issue/APP-102",
+        priority: 3,
+        dueDate: null,
+        updatedAt: "2026-12-08T09:00:00Z",
+        state: { id: "st-p-todo", name: "Todo", type: "unstarted", color: "#999999" },
+        team: { id: "t-app", key: "APP", name: "App" },
+        project: null,
+      },
+      {
+        id: "p-3",
+        identifier: "APP-103",
+        title: "Personal active",
+        url: "https://linear.app/personal/issue/APP-103",
+        priority: 1,
+        dueDate: null,
+        updatedAt: "2026-12-08T08:00:00Z",
+        state: { id: "st-p-prog", name: "In Progress", type: "started", color: "#f2c94c" },
+        team: { id: "t-app", key: "APP", name: "App" },
+        project: { id: "pr-core", name: "Core" },
+      },
+    ],
+  };
+
+  const workMeta = {
+    viewer: { id: "u-work", name: "Alex" },
+    organization: { id: "o-work", name: "Acme Org", urlKey: "work" },
+    teams: [
+      {
+        id: "t-acme",
+        key: "ACME",
+        name: "ACME",
+        states: {
+          nodes: [
+            { id: "st-work-todo", name: "Todo", type: "unstarted", color: "#999999", position: 0 },
+            { id: "st-work-prog", name: "In Progress", type: "started", color: "#f2c94c", position: 1 },
+            { id: "st-work-done", name: "Done", type: "completed", color: "#5e6ad2", position: 2 },
+          ],
+        },
+      },
+      {
+        id: "t-ops",
+        key: "OPS",
+        name: "Ops",
+        states: { nodes: [{ id: "st-ops-todo", name: "Todo", type: "unstarted", color: "#999999", position: 0 }] },
+      },
+    ],
+    projects: [
+      { id: "pr-lead", name: "Acme Roadmap", state: "started", teams: { nodes: [{ id: "t-acme", key: "ACME" }] } },
+      { id: "pr-archived", name: "Completed Work", state: "completed", teams: { nodes: [{ id: "t-acme", key: "ACME" }] } },
+    ],
+    issues: [
+      {
+        id: "c-1",
+        identifier: "ACME-201",
+        title: "Work roadmap sync",
+        url: "https://linear.app/work/issue/ACME-201",
+        priority: 2,
+        dueDate: "2027-02-05",
+        updatedAt: "2026-12-08T11:00:00Z",
+        state: { id: "st-work-todo", name: "Todo", type: "unstarted", color: "#999999" },
+        team: {
+          id: "t-acme",
+          key: "ACME",
+          name: "ACME",
+          states: {
+            nodes: [
+              { id: "st-work-todo", name: "Todo", type: "unstarted", color: "#999999", position: 0 },
+              { id: "st-work-prog", name: "In Progress", type: "started", color: "#f2c94c", position: 1 },
+              { id: "st-work-done", name: "Done", type: "completed", color: "#5e6ad2", position: 2 },
+            ],
+          },
+        },
+        project: { id: "pr-lead", name: "Acme Roadmap" },
+      },
+      {
+        id: "c-2",
+        identifier: "ACME-202",
+        title: "Work review pipeline",
+        url: "https://linear.app/work/issue/ACME-202",
+        priority: 1,
+        dueDate: "2027-02-06",
+        updatedAt: "2026-12-08T10:30:00Z",
+        state: { id: "st-work-prog", name: "In Review", type: "started", color: "#f2c94c" },
+        team: { id: "t-acme", key: "ACME", name: "ACME" },
+        project: { id: "pr-lead", name: "Acme Roadmap" },
+      },
+    ],
+  };
+
+  return { personal: personalMeta, work: workMeta };
+}
+
+function makeGraphqlResponder(fixturesByKey, overrides = {}) {
+  return async (_url, opts) => {
+    const token = opts?.headers?.Authorization ?? "";
+    const body = JSON.parse(opts?.body ?? "{}");
+    const query = body.query ?? "";
+
+    if (typeof overrides.onRequest === "function") {
+      const custom = await overrides.onRequest(token, body);
+      if (custom) return custom;
+    }
+
+    const fx = fixturesByKey[token];
+    if (!fx) {
+      return { ok: false, status: 401, text: async () => '{"errors":[{"message":"Unauthorized"}]}' };
+    }
+    if (fx.errorStatus) {
+      return {
+        ok: false,
+        status: fx.errorStatus,
+        text: async () => JSON.stringify({ errors: [{ message: fx.errorMessage ?? "Failed" }] }),
+      };
+    }
+
+    if (query.includes("WorkspaceMeta") || (query.includes("teams(") && !query.includes("issues("))) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              viewer: fx.viewer,
+              organization: fx.organization,
+              teams: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fx.teams },
+              projects: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fx.projects },
+            },
+          }),
+      };
+    }
+
+    if (query.includes("issues(")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              viewer: fx.viewer,
+              organization: fx.organization,
+              teams: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fx.teams },
+              projects: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fx.projects },
+              issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fx.issues },
+            },
+          }),
+      };
+    }
+
+    if (query.includes("IssueDetail")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              issue: {
+                id: body.variables?.id,
+                updatedAt: "2026-12-08T12:00:00Z",
+                description: "Detail body",
+                dueDate: null,
+                snoozedUntilAt: null,
+                comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              },
+            },
+          }),
+      };
+    }
+
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data: {} }) };
+  };
+}
+
+function findById(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node._id === id) return node;
+  for (const ch of node._children ?? []) {
+    const hit = findById(ch, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  for (const ch of node._children ?? []) findAll(ch, pred, out);
+  return out;
+}
+
+function collectText(node, out = []) {
+  if (node === null || node === undefined || node === false) return out;
+  if (typeof node === "string" || typeof node === "number") {
+    out.push(String(node));
+    return out;
+  }
+  for (const ch of node._children ?? []) collectText(ch, out);
+  return out;
+}
+
+function clickNode(tree, id, cx) {
+  const el = findById(tree, id);
+  assert.ok(el, `Expected element with id "${id}" to be rendered`);
+  assert.equal(typeof el._onClick, "function", `Expected element "${id}" to have on_click handler`);
+  el._onClick({ stop_propagation() {} }, cx);
+}
+
+let hookHandle = null;
+let origFetch;
+let hadOrigLocalStorage;
+let origLocalStorage;
+let hadOrigBus;
+let origBus;
+let Linear;
+let LinearBoard;
+let activeHarness;
+const trackedInstances = [];
+
+function mountView(Ctor, propsObj = {}) {
+  activeHarness.props = propsObj;
+  const cx = makeCx(activeHarness);
+  const inst = new Ctor();
+  inst.init(propsObj, cx);
+  trackedInstances.push(inst);
+  return { inst, cx };
+}
+
+before(async () => {
+  origFetch = globalThis.fetch;
+  hadOrigLocalStorage = Object.hasOwn(globalThis, "localStorage");
+  origLocalStorage = globalThis.localStorage;
+  hadOrigBus = Object.hasOwn(globalThis, BUS_SYM);
+  origBus = globalThis[BUS_SYM];
+
+  hookHandle = module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "herdr" || specifier === "gpui-kit" || specifier === "gpui-base") {
+        return { url: `mock://${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "mock://gpui-kit") {
+        return { format: "module", source: VIRTUAL_GPUI_KIT, shortCircuit: true };
+      }
+      if (url === "mock://gpui-base") {
+        return { format: "module", source: VIRTUAL_GPUI_BASE, shortCircuit: true };
+      }
+      if (url === "mock://herdr") {
+        return { format: "module", source: VIRTUAL_HERDR, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  activeHarness = createFreshHarness();
+  globalThis[HARNESS_SYM] = activeHarness;
+  globalThis.localStorage = activeHarness.localStorageMock;
+  globalThis.fetch = (...args) => activeHarness.fetchHandler(...args);
+
+  Linear = (await import("../mods/linear/main.js")).default;
+  LinearBoard = (await import("../mods/linear-board/main.js")).default;
+});
+
+beforeEach(() => {
+  activeHarness = createFreshHarness();
+  globalThis[HARNESS_SYM] = activeHarness;
+  globalThis.localStorage = activeHarness.localStorageMock;
+  globalThis.fetch = (...args) => activeHarness.fetchHandler(...args);
+  delete globalThis[BUS_SYM];
+});
+
+afterEach(() => {
+  while (trackedInstances.length) {
+    const inst = trackedInstances.pop();
+    try {
+      inst.close?.();
+    } catch {}
+  }
+  activeHarness?.releaseCommands?.();
+  delete globalThis[BUS_SYM];
+});
+
+after(() => {
+  hookHandle?.deregister?.();
+  globalThis.fetch = origFetch;
+  if (hadOrigLocalStorage) globalThis.localStorage = origLocalStorage;
+  else delete globalThis.localStorage;
+  if (hadOrigBus) globalThis[BUS_SYM] = origBus;
+  else delete globalThis[BUS_SYM];
+  delete globalThis[HARNESS_SYM];
+});
+
+test("Linear repeatedly switches personal <-> work with accurate counts, zero cross-workspace leakage, scroll reset, and menu cleanup", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  activeHarness.spaces = [{ id: "sp-1", name: "personal-app", folder: "C:/Users/demo/code/personal-app", active: true, tabs: [] }];
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  // Switch status to "all" so all 3 personal / 2 work issues appear in list
+  inst.status = "all";
+  let tree = inst.render(cx);
+  let text = collectText(tree).join(" | ");
+  assert.equal(inst.ws, "personal");
+  assert.match(text, /Due \(1\)/);
+  assert.ok(findById(tree, "issue-p-1"));
+  assert.ok(findById(tree, "issue-p-3"));
+  assert.equal(findById(tree, "issue-c-1"), null);
+
+  // Header badge shows 3 for personal
+  assert.ok(collectText(tree).includes("3"));
+
+  // Open project menu on personal -> must list Core & Empty Personal, never Acme Roadmap
+  clickNode(tree, "project-filter-btn", cx);
+  tree = inst.render(cx);
+  const persProjMenu = collectText(findById(tree, "linear-proj-menu")).join(" | ");
+  assert.match(persProjMenu, /Core/);
+  assert.match(persProjMenu, /Empty Personal/);
+  assert.doesNotMatch(persProjMenu, /Acme Roadmap/);
+
+  // Open workspace menu (clicking ws-toggle closes projectMenuOpen), then switch to work via ws-opt-work
+  clickNode(tree, "ws-toggle", cx);
+  assert.equal(inst.wsMenuOpen, true);
+  assert.equal(inst.projectMenuOpen, false);
+  tree = inst.render(cx);
+  assert.ok(findById(tree, "ws-opt-work"), "wsMenu should use workspace-qualified id ws-opt-work");
+  clickNode(tree, "ws-opt-work", cx);
+
+  assert.equal(inst.ws, "work");
+  assert.equal(inst.wsMenuOpen, false);
+  assert.equal(inst.projectMenuOpen, false);
+  assert.equal(inst.project, "all");
+  assert.equal(inst.selectedIdx, 0);
+  assert.equal(inst.rowLimit, 200);
+  assert.ok(inst.listScroll.scrollToItemCalls.includes(0));
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).ws, "work");
+
+  // Render work: count = 2, Due (2), only ACME issues, zero personal leakage
+  tree = inst.render(cx);
+  text = collectText(tree).join(" | ");
+  assert.match(text, /Due \(2\)/);
+  assert.ok(collectText(tree).includes("2"));
+  assert.ok(findById(tree, "issue-c-1"));
+  assert.ok(findById(tree, "issue-c-2"));
+  assert.equal(findById(tree, "issue-p-1"), null);
+
+  // Project menu on work must list Acme Roadmap (workspace-qualified pf-item-work-*), never Core
+  clickNode(tree, "project-filter-btn", cx);
+  tree = inst.render(cx);
+  const workProjMenu = collectText(findById(tree, "linear-proj-menu")).join(" | ");
+  assert.match(workProjMenu, /Acme Roadmap/);
+  assert.doesNotMatch(workProjMenu, /Core/);
+  assert.doesNotMatch(workProjMenu, /Empty Personal/);
+
+  // Enabling "This space" while cwd is personal's APP repo must NOT show "This space · APP" on work
+  assert.equal(findById(tree, "scope-toggle"), null);
+
+  // Clicking status chip closes open project/ws menu
+  clickNode(tree, "status-todo", cx);
+  assert.equal(inst.projectMenuOpen, false);
+  assert.equal(inst.wsMenuOpen, false);
+
+  // Repeated switch back to personal -> work -> personal
+  inst.status = "all";
+  tree = inst.render(cx);
+  clickNode(tree, "ws-toggle", cx);
+  tree = inst.render(cx);
+  clickNode(tree, "ws-opt-personal", cx);
+  assert.equal(inst.ws, "personal");
+
+  tree = inst.render(cx);
+  assert.ok(findById(tree, "scope-toggle"), "personal workspace sees This space for APP repo");
+  assert.ok(findById(tree, "issue-p-1"));
+  assert.equal(findById(tree, "issue-c-1"), null);
+
+  clickNode(tree, "ws-toggle", cx);
+  tree = inst.render(cx);
+  clickNode(tree, "ws-opt-work", cx);
+  assert.equal(inst.ws, "work");
+  tree = inst.render(cx);
+  assert.ok(findById(tree, "issue-c-1"));
+  assert.equal(findById(tree, "issue-p-1"), null);
+});
+
+test("LinearBoard (live-backed) syncs two-way with Linear bus across repeated switches and clears expanded card / column scrolls", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+
+  const { inst: linear, cx: lcx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  const { inst: board, cx: bcx } = mountView(LinearBoard, { overlay: "board-1" });
+  assert.equal(board.ws, "personal");
+
+  let bTree = board.render(bcx);
+  assert.ok(findById(bTree, "bcard-p-1"));
+  assert.equal(findById(bTree, "bcard-c-1"), null);
+  assert.match(collectText(findById(bTree, "bproj-all")).join(""), /All \(3\)/);
+  assert.ok(findById(bTree, "bproj-personal-0"), "Board project chips must use workspace-qualified IDs");
+
+  // Expand a card on personal, then switch board to work
+  board.expandedIssueId = "p-1";
+  clickNode(bTree, "bws-work", bcx);
+
+  // Two-way sync: Linear.ws, bus.ws, and PREFS_KEY all update to "work"
+  assert.equal(board.ws, "work");
+  assert.equal(linear.ws, "work");
+  assert.equal(globalThis[BUS_SYM].ws, "work");
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).ws, "work");
+  assert.equal(board.expandedIssueId, null);
+  for (const colScroll of Object.values(board.colScrolls)) {
+    assert.ok(colScroll.scrollToItemCalls.includes(0));
+  }
+
+  bTree = board.render(bcx);
+  assert.ok(findById(bTree, "bcard-c-1"));
+  assert.equal(findById(bTree, "bcard-p-1"), null);
+  assert.match(collectText(findById(bTree, "bproj-all")).join(""), /All \(2\)/);
+  assert.ok(findById(bTree, "bproj-work-0"));
+  assert.doesNotMatch(collectText(bTree).join(" | "), /Core/);
+
+  // Switch from Linear panel back to personal -> LinearBoard follows via bus listener
+  board.expandedIssueId = "c-1";
+  linear.selectWorkspace("personal", lcx);
+  assert.equal(board.ws, "personal");
+  assert.equal(board.expandedIssueId, null);
+
+  bTree = board.render(bcx);
+  assert.ok(findById(bTree, "bcard-p-1"));
+  assert.equal(findById(bTree, "bcard-c-1"), null);
+
+  // Repeat switch back to work from board
+  clickNode(bTree, "bws-work", bcx);
+  assert.equal(linear.ws, "work");
+  assert.equal(board.ws, "work");
+});
+
+test("LinearBoard (standalone) reads/persists PREFS_KEY, fetches teams/projects/secondary repoChoices/org fallback, isolates This space, and prunes removed workspaces", async () => {
+  const fx = makeWorkspaceFixtures();
+  // No explicit label on work so organization.name ("Acme Org") should be used; array repos includes secondary repoChoice
+  const cfgObj = {
+    repos: {
+      APP: ["C:/Users/demo/code/personal-app", "C:/Users/demo/code/con-secondary"],
+      ACME: "C:/Users/demo/code/acme-app",
+    },
+    projects: {
+      Core: "C:/Users/demo/code/core",
+      "Acme Roadmap": "C:/Users/demo/code/acme-roadmap",
+    },
+    workspaces: {
+      personal: { label: "Personal", apiKey: "test_personal_key" },
+      work: { apiKey: "test_work_key" },
+    },
+  };
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", JSON.stringify(cfgObj));
+  activeHarness.localStorageMock.setItem(
+    PREFS_KEY,
+    JSON.stringify({ ws: "work", status: "due", groupBy: "project", repoScope: "all" }),
+  );
+  activeHarness.spaces = [{ id: "sp-con", name: "personal-app", folder: "C:/Users/demo/code/personal-app", active: true, tabs: [] }];
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+
+  const { inst: board, cx } = mountView(LinearBoard, { overlay: "board-standalone" });
+  assert.equal(board.ws, "work", "Standalone LinearBoard must hydrate ws from PREFS_KEY");
+  await flushTasks(activeHarness);
+
+  // Secondary repos array path included in standaloneConfig.repoChoices
+  assert.ok(board.standaloneConfig.repoChoices.includes("C:/Users/demo/code/con-secondary"));
+  // Organization name fallback used when spec.label is omitted
+  assert.equal(board.standaloneMetas.work.label, "Acme Org");
+  // Teams with 0 open issues (OPS) and active projects (Acme Roadmap) populated; completed projects filtered out
+  assert.ok(board.standaloneMetas.work.teams.some((t) => t.key === "OPS"));
+  assert.deepEqual(
+    board.standaloneMetas.work.projects.map((p) => p.name),
+    ["Acme Roadmap"],
+  );
+
+  let bTree = board.render(cx);
+  // Personal APP repo must NOT trigger "This space" while viewing work
+  assert.equal(findById(bTree, "bscope"), null);
+  assert.ok(findById(bTree, "bcard-c-1"));
+  assert.equal(findById(bTree, "bcard-p-1"), null);
+
+  // Click personal chip -> updates PREFS_KEY.ws non-destructively (keeps status/groupBy)
+  clickNode(bTree, "bws-personal", cx);
+  assert.equal(board.ws, "personal");
+  const savedPrefs = JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY));
+  assert.equal(savedPrefs.ws, "personal");
+  assert.equal(savedPrefs.status, "due");
+  assert.equal(savedPrefs.groupBy, "project");
+
+  bTree = board.render(cx);
+  assert.ok(findById(bTree, "bscope"), "This space matches APP on personal");
+  assert.ok(findById(bTree, "bcard-p-1"));
+  assert.equal(findById(bTree, "bcard-c-1"), null);
+
+  // Switch back to work, then remove work from linear.json and re-fetch -> falls back to personal and prunes work
+  clickNode(bTree, "bws-work", cx);
+  assert.equal(board.ws, "work");
+  activeHarness.files.set(
+    "C:/Users/demo/.config/herdr-app/linear.json",
+    defaultConfigJson({ personal: { label: "Personal", apiKey: "test_personal_key" } }),
+  );
+  board.project = "Acme Roadmap";
+  board.expandedIssueId = "c-1";
+  board.fetchStandalone(cx);
+  await flushTasks(activeHarness);
+
+  assert.equal(board.ws, "personal");
+  assert.equal(board.project, "all");
+  assert.equal(board.colLimit, 100);
+  assert.equal(board.expandedIssueId, null);
+  assert.equal(board.standaloneMetas.work, undefined);
+  assert.equal(board.standaloneIssues.some((i) => i.ws === "work"), false);
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).ws, "personal");
+});
+
+test("Second Linear instance mount seeds from live bus.owner without clobbering bus, syncs via busListener & syncPeersFromRefresh, and overlay close keeps bus.ws", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+
+  // 1. Mount docked Linear instance and switch to work
+  const { inst: docked, cx: dcx } = mountView(Linear, { bare: true });
+  await flushTasks(activeHarness);
+  docked.selectWorkspace("work", dcx);
+  assert.equal(globalThis[BUS_SYM].ws, "work");
+
+  // Delay overlay's refresh so we observe immediate mount state before async fetch settles
+  let releaseOverlayFetch;
+  const origResp = activeHarness.fetchHandler;
+  activeHarness.fetchHandler = async (url, opts) => {
+    await new Promise((r) => {
+      releaseOverlayFetch = r;
+    });
+    return origResp(url, opts);
+  };
+
+  // 2. Mount overlay Linear instance while docked is alive
+  const { inst: overlay, cx: ocx } = mountView(Linear, { overlay: "linear-ov" });
+  const bus = globalThis[BUS_SYM];
+  assert.deepEqual(bus.workspaceIds, ["personal", "work"], "Overlay mount must not clobber bus.workspaceIds");
+  assert.equal(bus.config.repos.APP, "C:/Users/demo/code/personal-app", "Overlay mount must not clobber bus.config");
+  assert.equal(bus.issues.length, 5, "Overlay mount must not clobber bus.issues");
+  assert.equal(bus.ws, "work", "Overlay mount must preserve bus.ws");
+  assert.equal(overlay.ws, "work", "Overlay seeds ws from live bus.owner");
+
+  // Allow overlay fetch to finish
+  activeHarness.fetchHandler = origResp;
+  releaseOverlayFetch?.();
+  await flushTasks(activeHarness);
+
+  // 3. Docked switches to personal -> overlay adopts via busListener & resets ephemeral state
+  overlay.project = "Acme Roadmap";
+  overlay.selectedIdx = 4;
+  overlay.wsMenuOpen = true;
+  docked.selectWorkspace("personal", dcx);
+  assert.equal(overlay.ws, "personal");
+  assert.equal(overlay.project, "all");
+  assert.equal(overlay.selectedIdx, 0);
+  assert.equal(overlay.wsMenuOpen, false);
+
+  // 4. Switch overlay to work, then close overlay -> bus.ws stays "work"
+  overlay.selectWorkspace("work", ocx);
+  assert.equal(docked.ws, "work");
+  assert.equal(globalThis[BUS_SYM].ws, "work");
+  overlay.close();
+  assert.equal(globalThis[BUS_SYM].ws, "work", "Closing overlay must not revert bus.ws");
+
+  // 5. syncPeersFromRefresh: mount peer on work with work detail open, remove work from linear.json, refresh docked
+  const { inst: peer2 } = mountView(Linear, { overlay: "linear-ov-2" });
+  await flushTasks(activeHarness);
+  const ceIssue = docked.issues.find((i) => i.ws === "work");
+  peer2.selectWorkspace("work", makeCx(activeHarness));
+  peer2.openDetail(ceIssue, makeCx(activeHarness));
+  await flushTasks(activeHarness);
+  assert.equal(peer2.mode, "detail");
+
+  activeHarness.files.set(
+    "C:/Users/demo/.config/herdr-app/linear.json",
+    defaultConfigJson({ personal: { label: "Personal", apiKey: "test_personal_key" } }),
+  );
+  docked.refresh(dcx);
+  await flushTasks(activeHarness);
+
+  assert.equal(peer2.ws, "personal");
+  assert.equal(peer2.project, "all");
+  assert.equal(peer2.selectedIdx, 0);
+  assert.equal(peer2.mode, "list");
+  assert.equal(peer2.detailIssueId, null);
+});
+
+test("bus.actions.setWorkspace exits mismatched detail cleanly (ignoring stale in-flight fetchIssueDetail), and inspectIssue / submitNewIssue sync Linear.ws", async () => {
+  const fx = makeWorkspaceFixtures();
+  let resolveStaleDetail;
+  let blockP1Detail = true;
+  let signalDetailStarted;
+  const detailStarted = new Promise((r) => {
+    signalDetailStarted = r;
+  });
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    if (blockP1Detail && body.query?.includes("IssueDetail") && body.variables?.id === "p-1") {
+      blockP1Detail = false;
+      return new Promise((resolve) => {
+        resolveStaleDetail = () =>
+          resolve({ ok: false, status: 500, text: async () => '{"errors":[{"message":"Stale detail boom"}]}' });
+        signalDetailStarted();
+      });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  const pIssue = inst.issues.find((i) => i.id === "p-1");
+  const ceIssue = inst.issues.find((i) => i.id === "c-1");
+
+  // Open personal issue in detail while detail fetch is in-flight
+  inst.openDetail(pIssue, cx);
+  await detailStarted;
+  assert.equal(inst.mode, "detail");
+  assert.equal(inst.detailIssueId, "p-1");
+  assert.equal(inst.detailLoading, true);
+
+  // Switch workspace to work via bus action -> exits mismatched detail cleanly
+  globalThis[BUS_SYM].actions.setWorkspace("work");
+  assert.equal(inst.ws, "work");
+  assert.equal(inst.mode, "list");
+  assert.equal(inst.detailIssueId, null);
+  assert.equal(inst.lastDetailIssue, null);
+  assert.equal(inst.detailLoading, false);
+  assert.equal(inst.error, null);
+
+  // Stale detail fetch now rejects; must NOT resurrect detail or set this.error
+  resolveStaleDetail();
+  await flushTasks(activeHarness);
+  assert.equal(inst.mode, "list");
+  assert.equal(inst.detailIssueId, null);
+  assert.equal(inst.error, null);
+
+  // inspectIssue on a personal issue while Linear is on work -> switches Linear.ws to personal
+  globalThis[BUS_SYM].actions.inspectIssue(pIssue);
+  await flushTasks(activeHarness);
+  assert.equal(inst.mode, "detail");
+  assert.equal(inst.ws, "personal");
+  assert.equal(globalThis[BUS_SYM].ws, "personal");
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).ws, "personal");
+
+  // Clicking detail-back returns to personal list
+  let tree = inst.render(cx);
+  clickNode(tree, "detail-back", cx);
+  assert.equal(inst.mode, "list");
+  assert.equal(inst.ws, "personal");
+
+  // submitNewIssue creating a work issue while Linear.ws is personal -> post-create detail syncs Linear.ws to work
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    if (body.query?.includes("CreateIssue")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              issueCreate: {
+                success: true,
+                issue: {
+                  id: "c-new-1",
+                  identifier: "ACME-999",
+                  title: body.variables.input.title,
+                  url: "https://linear.app/work/issue/ACME-999",
+                  state: { id: "st-work-todo", name: "Todo", type: "unstarted", color: "#999999" },
+                  team: { id: "t-acme", key: "ACME", name: "ACME" },
+                  project: null,
+                },
+              },
+            },
+          }),
+      };
+    }
+    return baseResponder(url, opts);
+  };
+
+  inst.openCreateForm(cx);
+  tree = inst.render(cx);
+  clickNode(tree, "cws-work", cx);
+  inst.newTitleInput.set_value("Created in ACME");
+  inst.submitNewIssue(cx);
+  await flushTasks(activeHarness);
+
+  assert.equal(inst.mode, "detail");
+  assert.equal(inst.detailIssueId, "c-new-1");
+  assert.equal(inst.ws, "work");
+  assert.equal(globalThis[BUS_SYM].ws, "work");
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).ws, "work");
+
+  // Inspecting ceIssue while on personal also switches cleanly
+  inst.selectWorkspace("personal", cx);
+  globalThis[BUS_SYM].actions.inspectIssue(ceIssue);
+  await flushTasks(activeHarness);
+  assert.equal(inst.ws, "work");
+});
+
+test("Per-workspace error isolation: partial and all-workspace failures stay scoped to affected workspace in Linear and LinearBoard", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+
+  // 1. Seed cache via healthy initial fetch
+  const { inst: linear, cx: lcx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const { inst: board, cx: bcx } = mountView(LinearBoard);
+
+  // 2. Partial failure: personal healthy, work returns 401
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: { errorStatus: 401, errorMessage: "Invalid ACME key" },
+  });
+  linear.refresh(lcx);
+  await flushTasks(activeHarness);
+
+  // On healthy personal: no global error, emptyText on 0 search hits shows filter message (NOT ACME error)
+  linear.selectWorkspace("personal", lcx);
+  linear.text = "zzz_no_match_zzz";
+  let lTree = linear.render(lcx);
+  let lText = collectText(lTree).join(" | ");
+  assert.equal(linear.error, null);
+  assert.match(lText, /No issues match this filter/);
+  assert.doesNotMatch(lText, /Invalid/);
+
+  let bTree = board.render(bcx);
+  assert.doesNotMatch(collectText(bTree).join(" | "), /Invalid/);
+
+  // Switch to failed work: cached issues exist (wsIssueCount > 0), yet work error banner MUST surface!
+  linear.text = "";
+  linear.selectWorkspace("work", lcx);
+  lTree = linear.render(lcx);
+  lText = collectText(lTree).join(" | ");
+  assert.match(lText, /Invalid/);
+  assert.ok(findById(lTree, "issue-c-1"), "Cached fallback issues remain visible alongside workspace error banner");
+
+  bTree = board.render(bcx);
+  assert.match(collectText(bTree).join(" | "), /Invalid/);
+
+  // 3. All-workspaces failure: personal=401, work=500 -> errors stay per-workspace, NOT thrown into global error
+  board.close();
+  linear.close();
+  delete globalThis[BUS_SYM];
+
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: { errorStatus: 401, errorMessage: "Bad personal key" },
+    test_work_key: { errorStatus: 500, errorMessage: "ACME server down" },
+  });
+
+  const { inst: linearAllFail, cx: l2cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  assert.equal(linearAllFail.error, null, "All-workspace failure must not set global this.error");
+  linearAllFail.selectWorkspace("personal", l2cx);
+  let tPers = collectText(linearAllFail.render(l2cx)).join(" | ");
+  assert.match(tPers, /Invalid.*Linear API key/);
+  assert.doesNotMatch(tPers, /ACME server down|500/);
+
+  linearAllFail.selectWorkspace("work", l2cx);
+  let tCe = collectText(linearAllFail.render(l2cx)).join(" | ");
+  assert.match(tCe, /ACME server down/);
+  assert.doesNotMatch(tCe, /Invalid.*Linear API key/);
+
+  linearAllFail.close();
+  delete globalThis[BUS_SYM];
+
+  // Standalone LinearBoard all-workspace failure isolation
+  const { inst: boardAllFail, cx: b2cx } = mountView(LinearBoard);
+  await flushTasks(activeHarness);
+  assert.equal(boardAllFail.standaloneError, null);
+  clickNode(boardAllFail.render(b2cx), "bws-personal", b2cx);
+  let btPers = collectText(boardAllFail.render(b2cx)).join(" | ");
+  assert.match(btPers, /Invalid Linear API key/);
+  assert.doesNotMatch(btPers, /ACME server down|500/);
+
+  clickNode(boardAllFail.render(b2cx), "bws-work", b2cx);
+  let btCe = collectText(boardAllFail.render(b2cx)).join(" | ");
+  assert.match(btCe, /ACME server down|500/);
+  assert.doesNotMatch(btCe, /Invalid Linear API key/);
+});
+
+test("submitNewIssue captures targetWs synchronously before async createLinearIssue and cws-* switch resets picker/error & re-applies scopeForFolder", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.spaces = [
+    { id: "sp-lead", name: "acme-roadmap", folder: "C:/Users/demo/code/acme-roadmap", active: true, tabs: [] },
+  ];
+
+  let resolveCreate;
+  let signalCreateStarted;
+  const createStarted = new Promise((r) => {
+    signalCreateStarted = r;
+  });
+  let capturedCreateAuth = null;
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    if (body.query?.includes("CreateIssue")) {
+      capturedCreateAuth = opts.headers.Authorization;
+      return new Promise((resolve) => {
+        resolveCreate = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                data: {
+                  issueCreate: {
+                    success: true,
+                    issue: {
+                      id: "p-race-1",
+                      identifier: "APP-777",
+                      title: body.variables.input.title,
+                      url: "https://linear.app/personal/issue/APP-777",
+                      state: { id: "st-p-todo", name: "Todo", type: "unstarted", color: "#999999" },
+                      team: { id: "t-app", key: "APP", name: "App" },
+                      project: null,
+                    },
+                  },
+                },
+              }),
+          });
+        signalCreateStarted();
+      });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  // Open create form on personal, set stale picker & error, then click cws-work
+  inst.openCreateForm(cx);
+  inst.createPicker = "priority";
+  inst.error = "Stale create error";
+  let tree = inst.render(cx);
+  clickNode(tree, "cws-work", cx);
+
+  assert.equal(inst.createWs, "work");
+  assert.equal(inst.createPicker, null);
+  assert.equal(inst.error, null);
+  assert.equal(inst.createProjectId, "pr-lead", "cws-* click re-applies scopeForFolder for Acme Roadmap");
+
+  // Switch back to personal and submit while changing createWs to work mid-flight
+  tree = inst.render(cx);
+  clickNode(tree, "cws-personal", cx);
+  assert.equal(inst.createWs, "personal");
+  assert.equal(inst.createProjectId, null, "Acme Roadmap must not leak into personal create form");
+
+  inst.newTitleInput.set_value("Race safe issue");
+  inst.submitNewIssue(cx);
+  await createStarted;
+
+  // Mutate createWs mid-flight before GraphQL CreateIssue resolves
+  inst.createWs = "work";
+  resolveCreate();
+  await flushTasks(activeHarness);
+
+  assert.equal(capturedCreateAuth, "test_personal_key");
+  const created = inst.issues.find((i) => i.id === "p-race-1");
+  assert.ok(created);
+  assert.equal(created.ws, "personal", "Created issue must keep captured targetWs ('personal'), not mid-flight 'work'");
+  assert.equal(inst.ws, "personal");
+});
+
+test("effectiveProject resets when switching to empty/different workspace or '__none__' with 0 ungrouped issues", async () => {
+  const fx = makeWorkspaceFixtures();
+  // Make work have 0 issues in second check, and in first check all work issues have a project (ungroupedCount === 0)
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+
+  const { inst: linear, cx: lcx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const { inst: board, cx: bcx } = mountView(LinearBoard);
+
+  // 1. Set project = "__none__" on personal (which has ungrouped APP-102) -> valid on personal
+  linear.project = "__none__";
+  let lTree = linear.render(lcx);
+  assert.match(collectText(findById(lTree, "project-filter-btn")).join(""), /No project/);
+
+  // Switch to work (all work issues belong to Acme Roadmap -> ungroupedCount === 0)
+  // Even if project is manually set to "__none__" after switching, effectiveProject must reset to "all"
+  linear.selectWorkspace("work", lcx);
+  linear.project = "__none__";
+  lTree = linear.render(lcx);
+  assert.match(
+    collectText(findById(lTree, "project-filter-btn")).join(""),
+    /All projects/,
+    "effectiveProject must reset '__none__' when active workspace has 0 ungrouped issues",
+  );
+
+  // 2. Linear switching to a workspace with 0 issues (while loaded) still resets stale effectiveProject
+  linear.issues = linear.issues.filter((i) => i.ws !== "work");
+  linear.metas.work = { ...linear.metas.work, projects: [] };
+  linear.publishBus({ claim: true });
+  linear.project = "Core";
+  lTree = linear.render(lcx);
+  assert.match(
+    collectText(findById(lTree, "project-filter-btn")).join(""),
+    /All projects/,
+    "effectiveProject must reset even when active workspace has 0 issues",
+  );
+
+  // 3. On LinearBoard: stale project on work (with ungrouped work issue -> projectCounts empty) resets to "all"
+  linear.issues = [
+    ...linear.issues,
+    {
+      id: "c-ungrouped",
+      ws: "work",
+      identifier: "ACME-300",
+      title: "Ungrouped ACME task",
+      url: "https://linear.app/work/issue/ACME-300",
+      priority: 2,
+      dueDate: null,
+      updatedAt: "2026-12-08T11:00:00Z",
+      stateId: "st-work-todo",
+      state: "Todo",
+      stateType: "unstarted",
+      teamId: "t-acme",
+      team: "ACME",
+      project: null,
+    },
+  ];
+  linear.publishBus({ claim: true });
+
+  clickNode(board.render(bcx), "bws-personal", bcx);
+  board.project = "Core";
+  board.render(bcx);
+
+  clickNode(board.render(bcx), "bws-work", bcx);
+  assert.equal(board.project, "all");
+  board.project = "Core";
+  const bTree = board.render(bcx);
+  assert.ok(findById(bTree, "bcard-c-ungrouped"), "Stale project from previous workspace must not hide work issues");
+  assert.equal(findById(bTree, "breset-todo"), null, "Stale project must not leave Reset filters active");
+});
+
+test("NO_KEY refresh clears cached metas, issues, localOverrides, and CACHE_KEY on both owner and peer Linear instances", async () => {
+  const fx = makeWorkspaceFixtures();
+  // Seed localStorage cache with personal + work data before mount
+  activeHarness.localStorageMock.setItem(
+    CACHE_KEY,
+    JSON.stringify({
+      v: 1,
+      savedAt: Date.now(),
+      metas: {
+        personal: { ws: "personal", label: "Personal", teams: [{ id: "t-app", key: "APP", name: "App", states: [] }], projects: [] },
+        work: { ws: "work", label: "Work", teams: [{ id: "t-acme", key: "ACME", name: "ACME", states: [] }], projects: [] },
+      },
+      issues: [
+        { id: "cached-p1", ws: "personal", identifier: "APP-1", title: "Cached P", state: "Todo", stateType: "unstarted", team: "APP" },
+        { id: "cached-c1", ws: "work", identifier: "ACME-1", title: "Cached C", state: "Todo", stateType: "unstarted", team: "ACME" },
+      ],
+    }),
+  );
+  // Empty credentials (no linear.json keys, no env key)
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", JSON.stringify({ workspaces: {} }));
+  // Pause initial refresh so we can mount peer and confirm cache hydrated first
+  let releaseRead;
+  const origRead = activeHarness.readTextFile;
+  activeHarness.readTextFile = async (p) => {
+    await new Promise((r) => {
+      releaseRead = r;
+    });
+    return origRead(p);
+  };
+
+  const { inst: owner, cx: ocx } = mountView(Linear, { bare: true });
+  assert.equal(owner.issues.length, 2);
+  assert.ok(owner.metas.work);
+  owner.localOverrides.set("cached-p1", { seq: 1, until: Date.now() + 10_000, closed: false });
+
+  const { inst: peer } = mountView(Linear, { overlay: "ov-nokey" });
+  assert.equal(peer.issues.length, 2);
+
+  activeHarness.readTextFile = origRead;
+  releaseRead?.();
+  await flushTasks(activeHarness);
+
+  // Trigger clean NO_KEY refresh from owner
+  owner.refresh(ocx);
+  await flushTasks(activeHarness);
+
+  assert.deepEqual(owner.metas, {});
+  assert.deepEqual(owner.issues, []);
+  assert.equal(owner.localOverrides.size, 0);
+  assert.deepEqual(owner.activeWorkspaceIds(), []);
+  assert.match(owner.error ?? "", /No Linear API key/);
+
+  assert.deepEqual(peer.metas, {});
+  assert.deepEqual(peer.issues, []);
+  assert.deepEqual(peer.activeWorkspaceIds(), []);
+  assert.match(peer.error ?? "", /No Linear API key/);
+
+  const persistedCache = JSON.parse(activeHarness.localStorageMock.getItem(CACHE_KEY));
+  assert.deepEqual(persistedCache.metas, {});
+  assert.deepEqual(persistedCache.issues, []);
+  // Keep fx referenced cleanly
+  assert.ok(fx.personal);
+});
+
+test("In-flight mutateIssue / completeIssue failure on personal does not pollute healthy work after switching", async () => {
+  const fx = makeWorkspaceFixtures();
+  let rejectPersonalMut;
+  let signalMutStarted;
+  const mutStarted = new Promise((r) => {
+    signalMutStarted = r;
+  });
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    if (body.query?.includes("UpdateIssue") && opts.headers.Authorization === "test_personal_key") {
+      return new Promise((resolve) => {
+        rejectPersonalMut = () =>
+          resolve({ ok: false, status: 500, text: async () => '{"errors":[{"message":"Personal mut boom"}]}' });
+        signalMutStarted();
+      });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  const pIssue = inst.issues.find((i) => i.id === "p-1");
+  inst.mutateIssue(pIssue, { priority: 1 }, "Priority updated", cx);
+  await mutStarted;
+
+  // Switch to healthy work before personal mutation settles
+  inst.selectWorkspace("work", cx);
+  assert.equal(inst.ws, "work");
+
+  rejectPersonalMut();
+  await flushTasks(activeHarness);
+
+  assert.equal(inst.error, null, "Healthy work must not receive personal's in-flight mutation error in this.error");
+  assert.match(inst.errorsByWs.personal ?? "", /Personal mut boom/);
+  assert.equal(inst.errorsByWs.work, undefined);
+  const ceTree = inst.render(cx);
+  assert.doesNotMatch(collectText(ceTree).join(" | "), /Personal mut boom/);
+
+  // Switching back to personal surfaces the routed personal error
+  inst.selectWorkspace("personal", cx);
+  const pTree = inst.render(cx);
+  assert.match(collectText(pTree).join(" | "), /Personal mut boom/);
+});
+
+test("Standalone LinearBoard advanceIssue error on personal stays isolated from work on chip switch", async () => {
+  const fx = makeWorkspaceFixtures();
+  let rejectBoardMut;
+  let signalBoardMutStarted;
+  const boardMutStarted = new Promise((r) => {
+    signalBoardMutStarted = r;
+  });
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    if (body.query?.includes("BoardUpdateIssue") && opts.headers.Authorization === "test_personal_key") {
+      return new Promise((resolve) => {
+        rejectBoardMut = () =>
+          resolve({ ok: false, status: 500, text: async () => '{"errors":[{"message":"Board personal mut 500"}]}' });
+        signalBoardMutStarted();
+      });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst: board, cx } = mountView(LinearBoard);
+  await flushTasks(activeHarness);
+  assert.equal(board.ws, "personal");
+
+  const pCard = board.standaloneIssues.find((i) => i.id === "p-1");
+  const nextState = board.nextStateFor(pCard, board.standaloneMetas);
+  board.advanceIssue(pCard, nextState, cx);
+  await boardMutStarted;
+
+  // Switch board to work while personal advanceIssue is still in-flight
+  clickNode(board.render(cx), "bws-work", cx);
+  assert.equal(board.ws, "work");
+
+  rejectBoardMut();
+  await flushTasks(activeHarness);
+
+  assert.equal(board.standaloneError, null);
+  assert.match(board.standaloneErrorsByWs.personal ?? "", /Linear HTTP 500/);
+  assert.equal(board.standaloneErrorsByWs.work, undefined);
+  const ceTree = board.render(cx);
+  assert.doesNotMatch(collectText(ceTree).join(" | "), /Linear HTTP 500/);
+
+  // Also verify switching away clears an already-surfaced personal standaloneError
+  clickNode(ceTree, "bws-personal", cx);
+  assert.match(collectText(board.render(cx)).join(" | "), /Linear HTTP 500/);
+  clickNode(board.render(cx), "bws-work", cx);
+  assert.equal(board.standaloneError, null);
+  assert.doesNotMatch(collectText(board.render(cx)).join(" | "), /Linear HTTP 500/);
+});
+
+test("LinearBoard live-backed -> standalone transition preserves failed work while fetchStandalone is in-flight", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: { errorStatus: 401, errorMessage: "Invalid ACME key" },
+  });
+
+  const { inst: linear } = mountView(Linear);
+  await flushTasks(activeHarness);
+  assert.equal(linear.issues.some((i) => i.ws === "work"), false);
+  assert.equal(linear.metas.work, undefined);
+  assert.match(linear.errorsByWs.work ?? "", /Invalid/);
+
+  const { inst: board, cx: bcx } = mountView(LinearBoard);
+  clickNode(board.render(bcx), "bws-work", bcx);
+  assert.equal(board.ws, "work");
+
+  // Delay standalone fetch so we inspect render immediately after Linear closes while fetchStandalone is still in-flight
+  let releaseStandalone;
+  const origResp = activeHarness.fetchHandler;
+  activeHarness.fetchHandler = async (url, opts) => {
+    await new Promise((r) => {
+      releaseStandalone = r;
+    });
+    return origResp(url, opts);
+  };
+
+  linear.close();
+  assert.equal(board.ws, "work");
+  const transitionTree = board.render(bcx);
+  const transitionText = collectText(transitionTree).join(" | ");
+  assert.match(transitionText, /Invalid/);
+  assert.equal(findById(transitionTree, "bcard-p-1"), null, "Must stay on failed 'work' instead of flipping to 'personal'");
+
+  activeHarness.fetchHandler = origResp;
+  releaseStandalone?.();
+  await flushTasks(activeHarness);
+});
+
+test("bus.actions.setWorkspace preserves createWs while submitNewIssue is in-flight", async () => {
+  const fx = makeWorkspaceFixtures();
+  let resolveCreate;
+  let signalCreateStarted;
+  const createStarted = new Promise((r) => {
+    signalCreateStarted = r;
+  });
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    if (body.query?.includes("CreateIssue")) {
+      return new Promise((resolve) => {
+        resolveCreate = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                data: {
+                  issueCreate: {
+                    success: true,
+                    issue: {
+                      id: "work-inflight-1",
+                      identifier: "ACME-888",
+                      title: body.variables.input.title,
+                      url: "https://linear.app/work/issue/ACME-888",
+                      state: { id: "st-work-todo", name: "Todo", type: "unstarted", color: "#999999" },
+                      team: { id: "t-acme", key: "ACME", name: "ACME" },
+                      project: null,
+                    },
+                  },
+                },
+              }),
+          });
+        signalCreateStarted();
+      });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  inst.openCreateForm(cx);
+  const cTree = inst.render(cx);
+  clickNode(cTree, "cws-work", cx);
+  assert.equal(inst.createWs, "work");
+  inst.newTitleInput.set_value("In-flight ACME issue");
+  inst.submitNewIssue(cx);
+  await createStarted;
+
+  // Trigger bus.actions.setWorkspace("personal") while CreateIssue is still in-flight
+  globalThis[BUS_SYM].actions.setWorkspace("personal");
+  assert.equal(inst.createWs, "work", "createWs must remain 'work' while submitNewIssue is in-flight");
+
+  resolveCreate();
+  await flushTasks(activeHarness);
+  assert.equal(inst.ws, "work");
+  assert.equal(inst.detailIssueId, "work-inflight-1");
+});
+
+test("detail-back and Escape clear detail error and cancel late fetchIssueDetail failures", async () => {
+  const fx = makeWorkspaceFixtures();
+  let failDetailCount = 0;
+  let rejectLateDetail;
+  let signalLateStarted;
+  let lateStarted = new Promise((r) => {
+    signalLateStarted = r;
+  });
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    if (body.query?.includes("IssueDetail")) {
+      failDetailCount++;
+      if (failDetailCount === 1) {
+        return { ok: false, status: 500, text: async () => '{"errors":[{"message":"Detail 500 error"}]}' };
+      }
+      return new Promise((resolve) => {
+        rejectLateDetail = () =>
+          resolve({ ok: false, status: 500, text: async () => '{"errors":[{"message":"Late detail 500"}]}' });
+        signalLateStarted();
+      });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const pIssue = inst.issues.find((i) => i.id === "p-1");
+
+  // 1. Open detail -> IssueDetail fails with 500 -> click detail-back -> list has this.error === null and no banner
+  inst.openDetail(pIssue, cx);
+  await flushTasks(activeHarness);
+  assert.match(inst.error ?? "", /Detail 500 error/);
+
+  let dTree = inst.render(cx);
+  clickNode(dTree, "detail-back", cx);
+  assert.equal(inst.mode, "list");
+  assert.equal(inst.error, null);
+  assert.doesNotMatch(collectText(inst.render(cx)).join(" | "), /Detail 500 error/);
+
+  // 2. Open detail with in-flight IssueDetail -> press Escape -> late 500 rejection must NOT set this.error
+  inst.openDetail(pIssue, cx);
+  await lateStarted;
+  dTree = inst.render(cx);
+  dTree._onKeyDown({ keystroke: "escape" }, cx);
+  assert.equal(inst.mode, "list");
+  assert.equal(inst.error, null);
+
+  rejectLateDetail();
+  await flushTasks(activeHarness);
+  assert.equal(inst.error, null);
+  assert.doesNotMatch(collectText(inst.render(cx)).join(" | "), /Late detail 500/);
+});

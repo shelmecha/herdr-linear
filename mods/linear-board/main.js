@@ -28,9 +28,67 @@ import { themmeyPalette } from "./themmey.js";
 
 const BUS_SYM = Symbol.for("herdr.linear.bus.v2");
 const CACHE_KEY = "herdr.linear.cache.v1";
+const PREFS_KEY = "herdr.linear.prefs.v1";
 const API_URL = "https://api.linear.app/graphql";
 const REQUEST_TIMEOUT_MS = 15_000;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const STATE_TYPE_RANK = {
+  triage: 0,
+  backlog: 1,
+  unstarted: 2,
+  started: 3,
+  completed: 4,
+  canceled: 5,
+};
+const RESERVED_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function readStorage(key) {
+  if (checking() || typeof localStorage === "undefined") return null;
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key, value) {
+  if (checking() || typeof localStorage === "undefined") return;
+  try {
+    if (value == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readPrefsWs() {
+  const raw = readStorage(PREFS_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    const ws = typeof parsed?.ws === "string" ? parsed.ws.trim() : "";
+    return ws && ws !== "all" ? ws : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePrefsWs(ws) {
+  if (checking() || !ws || ws === "all") return;
+  let existing = {};
+  const raw = readStorage(PREFS_KEY);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+  writeStorage(PREFS_KEY, JSON.stringify({ ...existing, ws }));
+}
 
 async function fetchBoardGraphql(apiKey, query, variables = {}, cx = null) {
   const requestTask = (async () => {
@@ -145,6 +203,7 @@ function getBus() {
     repoScope: "all",
     loading: false,
     error: null,
+    errorsByWs: {},
     ready: false,
     owner: null,
     instances: new Map(),
@@ -152,6 +211,7 @@ function getBus() {
     actions: null,
   });
   if (!(b.instances instanceof Map)) b.instances = new Map();
+  if (!b.errorsByWs || typeof b.errorsByWs !== "object") b.errorsByWs = {};
   return b;
 }
 
@@ -358,24 +418,68 @@ function scopeForFolder(cwd, config = {}, issues = [], metas = {}, activeWs = "a
   ].filter(Boolean);
   const wtOpts = { allRepoFolders, worktreeRoot: config?.worktreeRoot ?? "" };
 
+  const hasActiveWs = Boolean(activeWs && activeWs !== "all");
+  const activeMeta = hasActiveWs ? (metas?.[activeWs] ?? null) : null;
+  const hasPopulatedMeta = Boolean(
+    activeMeta &&
+      typeof activeMeta === "object" &&
+      (Array.isArray(activeMeta.teams) || Array.isArray(activeMeta.projects)),
+  );
+
   const matchedProjects = [];
   const knownProjectNames = new Set();
+  const knownTeamKeys = new Set();
+  const otherWorkspaceProjNamesLower = new Set();
+  const otherWorkspaceTeamKeys = new Set();
+
   for (const i of issues) {
-    if (activeWs !== "all" && i?.ws && i.ws !== activeWs) continue;
+    if (hasActiveWs && i?.ws && i.ws !== activeWs) {
+      if (i.project) otherWorkspaceProjNamesLower.add(String(i.project).trim().toLowerCase());
+      if (i.team) otherWorkspaceTeamKeys.add(String(i.team).trim().toUpperCase());
+      continue;
+    }
     if (i?.project) knownProjectNames.add(i.project);
+    if (i?.team) knownTeamKeys.add(String(i.team).trim().toUpperCase());
   }
   for (const [wsKey, m] of Object.entries(metas ?? {})) {
-    if (activeWs !== "all" && wsKey !== activeWs) continue;
+    if (hasActiveWs && wsKey !== activeWs) {
+      for (const p of m?.projects ?? []) {
+        if (p?.name) otherWorkspaceProjNamesLower.add(String(p.name).trim().toLowerCase());
+        for (const tk of p?.teamKeys ?? []) {
+          if (tk) otherWorkspaceTeamKeys.add(String(tk).trim().toUpperCase());
+        }
+      }
+      for (const t of m?.teams ?? []) {
+        if (t?.key) otherWorkspaceTeamKeys.add(String(t.key).trim().toUpperCase());
+      }
+      continue;
+    }
     for (const p of m?.projects ?? []) {
       if (p?.name) knownProjectNames.add(p.name);
+      for (const tk of p?.teamKeys ?? []) {
+        if (tk) knownTeamKeys.add(String(tk).trim().toUpperCase());
+      }
+    }
+    for (const t of m?.teams ?? []) {
+      if (t?.key) knownTeamKeys.add(String(t.key).trim().toUpperCase());
     }
   }
+  const knownProjectNamesLower = new Set([...knownProjectNames].map((n) => n.toLowerCase()));
 
   for (const [projKeyLower, folder] of Object.entries(config?.projects ?? {})) {
     if (folderMatchesRepo(cleanCwd, folder, wtOpts)) {
-      const canonical =
-        [...knownProjectNames].find((n) => n.toLowerCase() === projKeyLower) ?? projKeyLower;
-      if (!matchedProjects.includes(canonical)) matchedProjects.push(canonical);
+      const canonical = [...knownProjectNames].find((n) => n.toLowerCase() === projKeyLower) ?? null;
+      if (hasPopulatedMeta && !canonical) continue;
+      if (
+        !hasPopulatedMeta &&
+        hasActiveWs &&
+        !knownProjectNamesLower.has(projKeyLower) &&
+        otherWorkspaceProjNamesLower.has(projKeyLower)
+      ) {
+        continue;
+      }
+      const resolvedProj = canonical ?? projKeyLower;
+      if (!matchedProjects.includes(resolvedProj)) matchedProjects.push(resolvedProj);
     }
   }
 
@@ -390,8 +494,18 @@ function scopeForFolder(cwd, config = {}, issues = [], metas = {}, activeWs = "a
 
   const matchedTeams = [];
   for (const [team, folder] of Object.entries(config?.repos ?? {})) {
-    if (folderMatchesRepo(cleanCwd, folder, wtOpts) && !matchedTeams.includes(team.toUpperCase())) {
-      matchedTeams.push(team.toUpperCase());
+    const teamUpper = team.toUpperCase();
+    if (hasPopulatedMeta && !knownTeamKeys.has(teamUpper)) continue;
+    if (
+      !hasPopulatedMeta &&
+      hasActiveWs &&
+      !knownTeamKeys.has(teamUpper) &&
+      otherWorkspaceTeamKeys.has(teamUpper)
+    ) {
+      continue;
+    }
+    if (folderMatchesRepo(cleanCwd, folder, wtOpts) && !matchedTeams.includes(teamUpper)) {
+      matchedTeams.push(teamUpper);
     }
   }
   const labels = [...matchedProjects];
@@ -590,8 +704,45 @@ function matchLivePanes(issues, allSpaces, allPanes, config = {}) {
   return map;
 }
 
+const STANDALONE_META_QUERY = `query WorkspaceMeta($teamsAfter: String, $projectsAfter: String) {
+  organization { id name urlKey }
+  teams(first: 50, after: $teamsAfter) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id key name
+      states(first: 50) { nodes { id name type color position } }
+    }
+  }
+  projects(first: 100, after: $projectsAfter) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id name state
+      teams(first: 15) { nodes { id key } }
+    }
+  }
+}`;
+
+const STANDALONE_TEAMS_PAGE_QUERY = `query TeamsPage($after: String!) {
+  teams(first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id key name
+      states(first: 50) { nodes { id name type color position } }
+    }
+  }
+}`;
+
+const STANDALONE_PROJECTS_PAGE_QUERY = `query ProjectsPage($after: String!) {
+  projects(first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id name state
+      teams(first: 15) { nodes { id key } }
+    }
+  }
+}`;
+
 const STANDALONE_QUERY = `query BoardIssues($after: String) {
-  organization { id name }
   issues(first: 100, after: $after, orderBy: updatedAt, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
     pageInfo { hasNextPage endCursor }
     nodes {
@@ -602,6 +753,51 @@ const STANDALONE_QUERY = `query BoardIssues($after: String) {
     }
   }
 }`;
+
+function sortTeamStates(states = []) {
+  return [...states]
+    .filter((s) => Boolean(s && typeof s === "object"))
+    .sort((a, b) => {
+      const ra = STATE_TYPE_RANK[a.type] ?? 99;
+      const rb = STATE_TYPE_RANK[b.type] ?? 99;
+      if (ra !== rb) return ra - rb;
+      return (a.position ?? 0) - (b.position ?? 0);
+    })
+    .map((s) => ({
+      id: s.id,
+      name: s.name ?? "",
+      type: s.type ?? "",
+      color: s.color ?? null,
+      position: s.position ?? 0,
+    }));
+}
+
+function normalizeProjectNodes(nodes = []) {
+  const closedProjectStates = new Set(["canceled", "completed"]);
+  return nodes
+    .filter((p) => Boolean(p && typeof p === "object" && p.id && !closedProjectStates.has(String(p.state ?? "").toLowerCase())))
+    .map((p) => {
+      const teamNodes = (p.teams?.nodes ?? []).filter((t) => Boolean(t && typeof t === "object"));
+      return {
+        id: p.id,
+        name: p.name ?? "",
+        state: p.state ?? "",
+        teamKeys: teamNodes.map((t) => t.key).filter(Boolean),
+        teamIds: teamNodes.map((t) => t.id).filter(Boolean),
+      };
+    });
+}
+
+function boardGraphqlError(status, body) {
+  if (status === 401 || status === 403) return "Invalid Linear API key";
+  try {
+    const message = JSON.parse(body)?.errors?.[0]?.message;
+    if (message) return /authenticat|invalid.*token|unauthorized/i.test(message) ? "Invalid Linear API key" : message;
+  } catch {
+    // ignore non-JSON body
+  }
+  return `Linear HTTP ${status}`;
+}
 
 const STANDALONE_MUTATION = `mutation BoardUpdateIssue($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) {
@@ -628,12 +824,17 @@ export default class LinearBoard extends View {
     this.standaloneMetas = {};
     this.standaloneConfig = { repos: {}, projects: {}, repoChoices: [] };
     this.boardKeys = new Map();
+    this.standaloneWorkspaceIds = [];
     this.standaloneLoading = false;
     this.standaloneError = null;
+    this.standaloneErrorsByWs = {};
     this.standaloneGen = 0;
     this.standaloneMutSeq = 0;
     this.standaloneOverrides = new Map();
     this.wasLiveBacked = false;
+    this.lastBusWs = null;
+    this.lastBusWorkspaceIds = [];
+    this.lastBusErrorsByWs = {};
     this.movingIds = new Set();
     this.focusedInput = false;
     this.colLimit = 100;
@@ -659,17 +860,36 @@ export default class LinearBoard extends View {
     const bus = getBus();
     const hasLivePanel = Boolean(bus.actions);
     this.wasLiveBacked = hasLivePanel;
-    this.ws = hasLivePanel ? (bus.ws || "all") : "all";
+    const initialBusWs = bus.ws && bus.ws !== "all" ? bus.ws : null;
+    this.ws = hasLivePanel ? (initialBusWs ?? "all") : (readPrefsWs() ?? "all");
+    this.lastBusWs = hasLivePanel ? initialBusWs : null;
+    this.lastBusWorkspaceIds = hasLivePanel && Array.isArray(bus.workspaceIds) ? [...bus.workspaceIds] : [];
+    this.lastBusErrorsByWs =
+      hasLivePanel && bus.errorsByWs && typeof bus.errorsByWs === "object" ? { ...bus.errorsByWs } : {};
     this.repoScope = hasLivePanel ? (bus.repoScope || "all") : "all";
     this.listener = () => {
       if (!this.alive) return;
       const nowLive = Boolean(bus.actions);
+      const nextBusWs = bus.ws && bus.ws !== "all" ? bus.ws : null;
       if (!this.wasLiveBacked && nowLive) {
-        // Live panel just took over: invalidate any in-flight standalone fetch so it cannot publish stale due counts.
+        // Live panel just took over: invalidate any in-flight standalone fetch and adopt bus.ws.
         this.standaloneGen++;
         this.standaloneLoading = false;
         this.standaloneError = null;
+        this.standaloneErrorsByWs = {};
+        this.standaloneWorkspaceIds = [];
         this.wasLiveBacked = true;
+        this.lastBusWs = nextBusWs;
+        this.lastBusWorkspaceIds = Array.isArray(bus.workspaceIds) ? [...bus.workspaceIds] : [];
+        this.lastBusErrorsByWs =
+          bus.errorsByWs && typeof bus.errorsByWs === "object" ? { ...bus.errorsByWs } : {};
+        if (nextBusWs && this.ws !== nextBusWs) {
+          this.ws = nextBusWs;
+          this.project = "all";
+          this.colLimit = 100;
+          this.expandedIssueId = null;
+          this.resetColScrolls();
+        }
         cx.notify();
         return;
       }
@@ -679,11 +899,46 @@ export default class LinearBoard extends View {
         this.standaloneIssues = Array.isArray(bus.issues) ? [...bus.issues] : [];
         this.standaloneMetas = bus.metas ? { ...bus.metas } : {};
         this.standaloneConfig = bus.config ? { ...bus.config } : this.standaloneConfig;
+        this.standaloneError = null;
+        const busErrs =
+          bus.errorsByWs && typeof bus.errorsByWs === "object" ? bus.errorsByWs : this.lastBusErrorsByWs;
+        this.standaloneErrorsByWs = busErrs && typeof busErrs === "object" ? { ...busErrs } : {};
+        const busWsIds =
+          Array.isArray(bus.workspaceIds) && bus.workspaceIds.length
+            ? bus.workspaceIds
+            : this.lastBusWorkspaceIds;
+        this.standaloneWorkspaceIds = Array.isArray(busWsIds) ? [...busWsIds] : [];
+        this.boardKeys.clear();
         this.wasLiveBacked = false;
+        this.lastBusWs = null;
+        if (nextBusWs && this.ws !== nextBusWs) {
+          this.ws = nextBusWs;
+          this.project = "all";
+          this.colLimit = 100;
+          this.expandedIssueId = null;
+          this.resetColScrolls();
+        }
         this.fetchStandalone(cx);
+        cx.notify();
         return;
       }
       this.wasLiveBacked = nowLive;
+      if (nowLive) {
+        if (Array.isArray(bus.workspaceIds)) this.lastBusWorkspaceIds = [...bus.workspaceIds];
+        if (bus.errorsByWs && typeof bus.errorsByWs === "object") {
+          this.lastBusErrorsByWs = { ...bus.errorsByWs };
+        }
+      }
+      if (nowLive && nextBusWs && nextBusWs !== this.lastBusWs) {
+        this.lastBusWs = nextBusWs;
+        if (this.ws !== nextBusWs) {
+          this.ws = nextBusWs;
+          this.project = "all";
+          this.colLimit = 100;
+          this.expandedIssueId = null;
+          this.resetColScrolls();
+        }
+      }
       cx.notify();
     };
     bus.listeners.add(this.listener);
@@ -693,6 +948,12 @@ export default class LinearBoard extends View {
       this.standaloneMetas = bus.metas ? { ...bus.metas } : {};
       this.standaloneConfig = bus.config ? { ...bus.config } : this.standaloneConfig;
     } else {
+      if (Array.isArray(bus.workspaceIds) && bus.workspaceIds.length) {
+        this.standaloneWorkspaceIds = [...bus.workspaceIds];
+      }
+      if (bus.errorsByWs && typeof bus.errorsByWs === "object") {
+        this.standaloneErrorsByWs = { ...bus.errorsByWs };
+      }
       if (Array.isArray(bus.issues) && bus.issues.length) {
         this.standaloneIssues = bus.issues;
         this.standaloneMetas = bus.metas ?? {};
@@ -717,6 +978,37 @@ export default class LinearBoard extends View {
       }
       this.fetchStandalone(cx);
     }
+  }
+
+  resetColScrolls() {
+    for (const h of Object.values(this.colScrolls ?? {})) {
+      try {
+        h?.scroll_to_item?.(0);
+      } catch {}
+    }
+  }
+
+  switchWorkspace(wk, cx) {
+    if (!wk || wk === "all") return;
+    this.ws = wk;
+    this.project = "all";
+    this.colLimit = 100;
+    this.expandedIssueId = null;
+    this.standaloneError = null;
+    this.resetColScrolls();
+    const bus = peekBus();
+    if (bus?.owner || bus?.actions) {
+      this.lastBusWs = wk;
+      bus.actions?.setWorkspace?.(wk);
+      const syncedWs = bus.ws && bus.ws !== "all" ? bus.ws : null;
+      if (syncedWs && syncedWs !== this.ws) {
+        this.ws = syncedWs;
+        this.lastBusWs = syncedWs;
+      }
+    } else {
+      savePrefsWs(wk);
+    }
+    cx?.notify?.();
   }
 
   close() {
@@ -771,25 +1063,43 @@ export default class LinearBoard extends View {
     }
 
     const repos = {};
+    const extraRepoArrayChoices = [];
     for (const [team, folder] of Object.entries(raw?.repos ?? {})) {
       const k = team.trim().toUpperCase();
-      const f = Array.isArray(folder) ? folder[0] : folder;
-      if (k && typeof f === "string" && f.trim()) repos[k] = expandHome(f, h);
+      if (!k || RESERVED_OBJ_KEYS.has(k.toLowerCase())) continue;
+      if (typeof folder === "string" && folder.trim()) {
+        repos[k] = expandHome(folder, h);
+      } else if (Array.isArray(folder)) {
+        const paths = folder.filter((f) => typeof f === "string" && f.trim()).map((f) => expandHome(f, h));
+        if (paths.length) {
+          repos[k] = paths[0];
+          extraRepoArrayChoices.push(...paths);
+        }
+      }
     }
     const projects = {};
     for (const [proj, folder] of Object.entries(raw?.projects ?? {})) {
       const k = proj.trim().toLowerCase();
-      if (k && typeof folder === "string" && folder.trim()) projects[k] = expandHome(folder, h);
+      if (!k || RESERVED_OBJ_KEYS.has(k)) continue;
+      if (typeof folder === "string" && folder.trim()) projects[k] = expandHome(folder, h);
     }
     const repoChoices = [];
+    const seenChoiceIds = new Set();
+    const pushChoice = (candidate) => {
+      const clean = normPath(candidate);
+      const id = pathIdentity(clean);
+      if (clean && id && !seenChoiceIds.has(id)) {
+        seenChoiceIds.add(id);
+        repoChoices.push(clean);
+      }
+    };
     for (const f of Array.isArray(raw?.repoChoices) ? raw.repoChoices : []) {
       if (typeof f === "string" && f.trim()) {
-        const exp = expandHome(f, h);
-        if (exp && !repoChoices.includes(exp)) repoChoices.push(exp);
+        pushChoice(expandHome(f, h));
       }
     }
-    for (const mapped of [...Object.values(repos), ...Object.values(projects)]) {
-      if (mapped && !repoChoices.includes(mapped)) repoChoices.push(mapped);
+    for (const mapped of [...Object.values(repos), ...extraRepoArrayChoices, ...Object.values(projects)]) {
+      pushChoice(mapped);
     }
 
     const keys = {};
@@ -797,7 +1107,7 @@ export default class LinearBoard extends View {
     for (const [wsId, spec] of Object.entries(raw?.workspaces ?? {})) {
       if (!spec || typeof spec !== "object") continue;
       const id = wsId.trim().toLowerCase();
-      if (!id || id === "__proto__" || id === "constructor" || id === "prototype") continue;
+      if (!id || RESERVED_OBJ_KEYS.has(id)) continue;
       const envVar = typeof spec.envVar === "string" ? spec.envVar.trim() : "";
       if (envVar && !isValidEnvName(envVar)) {
         throw new Error(`Invalid envVar name in linear.json: ${envVar}`);
@@ -811,7 +1121,7 @@ export default class LinearBoard extends View {
       if (!k && envVar) k = await readEnvName(envVar);
       if (k && !Object.values(keys).includes(k)) {
         keys[id] = k;
-        labels[id] = typeof spec.label === "string" && spec.label.trim() ? spec.label.trim() : wsId;
+        labels[id] = typeof spec.label === "string" && spec.label.trim() ? spec.label.trim() : null;
       }
     }
 
@@ -821,7 +1131,7 @@ export default class LinearBoard extends View {
         (await readEnvName("LINEAR_API_KEY"));
       if (fallback) {
         keys.personal = fallback;
-        labels.personal = "Personal";
+        labels.personal = null;
       }
     }
 
@@ -879,86 +1189,183 @@ export default class LinearBoard extends View {
         const entries = Object.entries(keys);
         if (!entries.length) {
           this.boardKeys.clear();
+          this.standaloneWorkspaceIds = [];
           this.standaloneConfig = config;
+          this.standaloneMetas = {};
+          this.standaloneIssues = [];
+          this.standaloneErrorsByWs = {};
           throw new Error("Open the Linear panel or set LINEAR_API_KEY");
         }
 
+        const configuredWsSet = new Set(entries.map(([k]) => k));
+        const prunedPrevMetas = {};
+        for (const [k, m] of Object.entries(this.standaloneMetas ?? {})) {
+          if (configuredWsSet.has(k)) prunedPrevMetas[k] = m;
+        }
+        this.standaloneMetas = prunedPrevMetas;
+        this.standaloneIssues = (this.standaloneIssues ?? []).filter((i) => configuredWsSet.has(i.ws));
+
         const settled = await Promise.allSettled(
           entries.map(async ([wsKey, apiKey]) => {
-            const byId = new Map();
-            const teamsMap = new Map();
-            let orgName = labels[wsKey] || wsKey;
-            let after = null;
-            let truncated = false;
-            for (let page = 0; page < 10; page++) {
-              const { ok, status, body } = await fetchBoardGraphql(apiKey, STANDALONE_QUERY, { after }, cx);
-              if (!ok) {
-                throw new Error(status === 401 || status === 403 ? "Invalid Linear API key" : `Linear HTTP ${status}`);
+            let aborted = false;
+            const parseResponse = ({ ok, status, body }) => {
+              if (!ok) throw new Error(boardGraphqlError(status, body));
+              let j;
+              try {
+                j = JSON.parse(body);
+              } catch {
+                throw new Error("Invalid JSON response from Linear");
               }
-              const j = JSON.parse(body);
               const gqlErr = j?.errors?.[0]?.message;
-              if (gqlErr) throw new Error(gqlErr);
+              if (gqlErr) {
+                throw new Error(
+                  /authenticat|invalid.*token|unauthorized/i.test(gqlErr) ? "Invalid Linear API key" : gqlErr,
+                );
+              }
+              return j;
+            };
 
-              if (j.data?.organization?.name && !labels[wsKey]) {
-                orgName = j.data.organization.name;
-              }
-              for (const n of j.data?.issues?.nodes ?? []) {
-                if (!n || typeof n !== "object" || !n.id) continue;
-                const rawStates = (n.team?.states?.nodes ?? [])
-                  .filter((s) => Boolean(s && typeof s === "object"))
-                  .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
-                if (n.team?.id && !teamsMap.has(n.team.id)) {
-                  teamsMap.set(n.team.id, {
-                    id: n.team.id,
-                    key: n.team.key ?? "",
-                    name: n.team.name ?? "",
-                    states: rawStates,
+            const metaLoader = (async () => {
+              try {
+                const firstMeta = parseResponse(
+                  await fetchBoardGraphql(
+                    apiKey,
+                    STANDALONE_META_QUERY,
+                    { teamsAfter: null, projectsAfter: null },
+                    cx,
+                  ),
+                );
+                const extraTeams = [];
+                let tCursor = firstMeta?.data?.teams?.pageInfo?.hasNextPage
+                  ? firstMeta.data.teams.pageInfo.endCursor
+                  : null;
+                for (let i = 0; i < 10 && tCursor && !aborted; i++) {
+                  const tj = parseResponse(
+                    await fetchBoardGraphql(apiKey, STANDALONE_TEAMS_PAGE_QUERY, { after: tCursor }, cx),
+                  );
+                  extraTeams.push(...(tj?.data?.teams?.nodes ?? []));
+                  tCursor = tj?.data?.teams?.pageInfo?.hasNextPage ? tj.data.teams.pageInfo.endCursor : null;
+                }
+                const extraProjects = [];
+                let pCursor = firstMeta?.data?.projects?.pageInfo?.hasNextPage
+                  ? firstMeta.data.projects.pageInfo.endCursor
+                  : null;
+                for (let i = 0; i < 10 && pCursor && !aborted; i++) {
+                  const pj = parseResponse(
+                    await fetchBoardGraphql(apiKey, STANDALONE_PROJECTS_PAGE_QUERY, { after: pCursor }, cx),
+                  );
+                  extraProjects.push(...(pj?.data?.projects?.nodes ?? []));
+                  pCursor = pj?.data?.projects?.pageInfo?.hasNextPage ? pj.data.projects.pageInfo.endCursor : null;
+                }
+                const teamsMap = new Map();
+                for (const t of [...(firstMeta?.data?.teams?.nodes ?? []), ...extraTeams]) {
+                  if (!t || typeof t !== "object" || !t.id) continue;
+                  teamsMap.set(t.id, {
+                    id: t.id,
+                    key: t.key ?? "",
+                    name: t.name ?? t.key ?? "",
+                    states: sortTeamStates(t.states?.nodes ?? []),
                   });
                 }
-                const prev = byId.get(n.id);
-                const nextUpd = n.updatedAt ?? "";
-                if (!prev || String(nextUpd) >= String(prev.updatedAt ?? "")) {
-                  byId.set(n.id, {
-                    id: n.id,
-                    ws: wsKey,
-                    identifier: n.identifier ?? "",
-                    title: n.title ?? "",
-                    url: n.url ?? "",
-                    branchName: n.branchName ?? null,
-                    priority: n.priority ?? 0,
-                    updatedAt: nextUpd,
-                    dueDate: n.dueDate ?? null,
-                    reminderAt: null,
-                    description: n.description ?? null,
-                    project: n.project?.name ?? null,
-                    stateId: n.state?.id ?? null,
-                    state: n.state?.name ?? "",
-                    stateType: n.state?.type ?? "",
-                    stateColor: n.state?.color ?? null,
-                    teamId: n.team?.id ?? null,
-                    team: n.team?.key ?? "",
-                    inlineStates: rawStates,
-                  });
+                const projById = new Map();
+                for (const normP of normalizeProjectNodes([
+                  ...(firstMeta?.data?.projects?.nodes ?? []),
+                  ...extraProjects,
+                ])) {
+                  if (normP?.id) projById.set(normP.id, normP);
                 }
+                const projects = [...projById.values()].sort((a, b) => a.name.localeCompare(b.name));
+                return {
+                  orgName: firstMeta?.data?.organization?.name ?? "",
+                  orgSlug: firstMeta?.data?.organization?.urlKey ?? "",
+                  teamsMap,
+                  projects,
+                };
+              } catch (err) {
+                aborted = true;
+                throw err;
               }
-              const info = j.data?.issues?.pageInfo;
-              after = info?.hasNextPage && info.endCursor ? info.endCursor : null;
-              if (!after) {
-                if (info?.hasNextPage) truncated = true;
-                break;
+            })();
+
+            const issuesLoader = (async () => {
+              try {
+                const byId = new Map();
+                const fallbackTeams = new Map();
+                let after = null;
+                let truncated = false;
+                for (let page = 0; page < 10 && !aborted; page++) {
+                  const j = parseResponse(
+                    await fetchBoardGraphql(apiKey, STANDALONE_QUERY, { after }, cx),
+                  );
+                  for (const n of j.data?.issues?.nodes ?? []) {
+                    if (!n || typeof n !== "object" || !n.id) continue;
+                    const rawStates = sortTeamStates(n.team?.states?.nodes ?? []);
+                    if (n.team?.id && !fallbackTeams.has(n.team.id)) {
+                      fallbackTeams.set(n.team.id, {
+                        id: n.team.id,
+                        key: n.team.key ?? "",
+                        name: n.team.name ?? n.team.key ?? "",
+                        states: rawStates,
+                      });
+                    }
+                    const prev = byId.get(n.id);
+                    const nextUpd = n.updatedAt ?? "";
+                    if (!prev || String(nextUpd) >= String(prev.updatedAt ?? "")) {
+                      byId.set(n.id, {
+                        id: n.id,
+                        ws: wsKey,
+                        identifier: n.identifier ?? "",
+                        title: n.title ?? "",
+                        url: n.url ?? "",
+                        branchName: n.branchName ?? null,
+                        priority: n.priority ?? 0,
+                        updatedAt: nextUpd,
+                        dueDate: n.dueDate ?? null,
+                        reminderAt: null,
+                        description: n.description ?? null,
+                        projectId: n.project?.id ?? null,
+                        project: n.project?.name ?? null,
+                        stateId: n.state?.id ?? null,
+                        state: n.state?.name ?? "",
+                        stateType: n.state?.type ?? "",
+                        stateColor: n.state?.color ?? null,
+                        teamId: n.team?.id ?? null,
+                        team: n.team?.key ?? "",
+                        inlineStates: rawStates,
+                      });
+                    }
+                  }
+                  const info = j.data?.issues?.pageInfo;
+                  after = info?.hasNextPage && info.endCursor ? info.endCursor : null;
+                  if (!after) {
+                    if (info?.hasNextPage) truncated = true;
+                    break;
+                  }
+                  if (page + 1 === 10) truncated = true;
+                }
+                return { issues: [...byId.values()], fallbackTeams, truncated };
+              } catch (err) {
+                aborted = true;
+                throw err;
               }
-              if (page + 1 === 10) truncated = true;
+            })();
+
+            const [metaInfo, issueInfo] = await Promise.all([metaLoader, issuesLoader]);
+            for (const [tid, t] of issueInfo.fallbackTeams.entries()) {
+              if (!metaInfo.teamsMap.has(tid)) metaInfo.teamsMap.set(tid, t);
             }
             return {
               wsKey,
               meta: {
                 ws: wsKey,
-                label: labels[wsKey] || orgName,
-                teams: [...teamsMap.values()],
-                projects: [],
-                issuesTruncated: truncated,
+                label: labels[wsKey] || metaInfo.orgName || (wsKey === "personal" ? "Personal" : wsKey),
+                orgName: metaInfo.orgName,
+                orgSlug: metaInfo.orgSlug,
+                teams: [...metaInfo.teamsMap.values()],
+                projects: metaInfo.projects,
+                issuesTruncated: issueInfo.truncated,
               },
-              issues: [...byId.values()],
+              issues: issueInfo.issues,
             };
           }),
         );
@@ -969,14 +1376,20 @@ export default class LinearBoard extends View {
         this.standaloneConfig = config;
         this.boardKeys.clear();
         for (const [k, v] of entries) this.boardKeys.set(k, v);
-        if (this.ws !== "all" && !this.boardKeys.has(this.ws)) {
-          this.ws = entries.length > 1 ? "all" : entries[0][0];
+        this.standaloneWorkspaceIds = [];
+        if (!this.ws || this.ws === "all" || !this.boardKeys.has(this.ws)) {
+          this.ws = entries[0][0];
+          this.project = "all";
+          this.colLimit = 100;
+          this.expandedIssueId = null;
+          this.resetColScrolls();
+          savePrefsWs(this.ws);
         }
 
         const nextMetas = {};
         const rawMerged = [];
         const fulfilledWs = new Set();
-        const errors = [];
+        const nextErrorsByWs = {};
         for (let idx = 0; idx < settled.length; idx++) {
           const item = settled[idx];
           const wsId = entries[idx][0];
@@ -985,11 +1398,14 @@ export default class LinearBoard extends View {
             nextMetas[item.value.wsKey] = item.value.meta;
             rawMerged.push(...item.value.issues);
           } else {
-            errors.push(`${labels[wsId] ?? wsId}: ${String(item.reason?.message ?? item.reason ?? "Failed")}`);
+            const dispLabel = labels[wsId] || (wsId === "personal" ? "Personal" : wsId);
+            nextErrorsByWs[wsId] = `${dispLabel}: ${String(item.reason?.message ?? item.reason ?? "Failed")}`;
           }
         }
+        this.standaloneErrorsByWs = nextErrorsByWs;
+        this.standaloneError = null;
         if (!fulfilledWs.size) {
-          throw new Error(errors[0] || "Failed to load Linear workspaces");
+          return;
         }
         for (const [wsId] of entries) {
           if (!fulfilledWs.has(wsId) && this.standaloneMetas[wsId]) {
@@ -1003,7 +1419,6 @@ export default class LinearBoard extends View {
         const merged = this.reconcileStandalone(rawMerged, fetchStartSeq, Date.now());
         this.standaloneMetas = nextMetas;
         this.standaloneIssues = merged;
-        this.standaloneError = errors.length ? errors.join(" · ") : null;
         const today = todayIso();
         const dueUrgent = merged.filter((i) => Boolean(i.dueDate) && i.dueDate <= today).length;
         if (!Boolean(peekBus()?.actions) && (shared("linear.dueToday") ?? 0) !== dueUrgent) {
@@ -1048,6 +1463,7 @@ export default class LinearBoard extends View {
       return;
     }
     const targetId = issue.id;
+    const targetWs = issue.ws || (this.ws && this.ws !== "all" ? this.ws : null);
     this.movingIds.add(targetId);
     cx.spawn(async (cx) => {
       try {
@@ -1055,8 +1471,8 @@ export default class LinearBoard extends View {
           const { keys } = await this.resolveStandaloneCredentials();
           for (const [k, v] of Object.entries(keys)) this.boardKeys.set(k, v);
         }
-        const apiKey = this.boardKeys.get(issue.ws) ?? (issue.ws ? null : [...this.boardKeys.values()][0]);
-        if (!apiKey) throw new Error(`Missing Linear API key for workspace '${issue.ws || "default"}'`);
+        const apiKey = this.boardKeys.get(targetWs) ?? (targetWs ? null : [...this.boardKeys.values()][0]);
+        if (!apiKey) throw new Error(`Missing Linear API key for workspace '${targetWs || "default"}'`);
         const { ok, status, body } = await fetchBoardGraphql(
           apiKey,
           STANDALONE_MUTATION,
@@ -1105,7 +1521,12 @@ export default class LinearBoard extends View {
           timeout: 3000,
         });
       } catch (e) {
-        this.standaloneError = String(e.message ?? e);
+        const msg = String(e.message ?? e);
+        if (targetWs) {
+          this.standaloneErrorsByWs = { ...this.standaloneErrorsByWs, [targetWs]: msg };
+        } else {
+          this.standaloneError = msg;
+        }
       } finally {
         this.movingIds.delete(targetId);
         if (this.alive) cx.notify();
@@ -1365,19 +1786,27 @@ export default class LinearBoard extends View {
       ...(hasLivePanel ? (bus.config ?? {}) : this.standaloneConfig),
       worktreeRoot: wtRoot,
     };
-    const rawWsKeys = hasLivePanel ? (bus.workspaceIds ?? []) : [...this.boardKeys.keys()];
+    const rawWsKeys = hasLivePanel
+      ? (bus.workspaceIds ?? [])
+      : this.boardKeys.size > 0
+        ? [...this.boardKeys.keys()]
+        : [...new Set([...(this.standaloneWorkspaceIds ?? []), ...Object.keys(this.standaloneErrorsByWs ?? {})])];
     const availableWsSet = new Set([
       ...rawWsKeys,
       ...sourceIssues.map((i) => i.ws).filter(Boolean),
     ]);
-    const wsKeys = [...availableWsSet];
-    const effectiveWs = this.ws === "all" || availableWsSet.has(this.ws) ? this.ws : "all";
+    const wsKeys = [...new Set([...availableWsSet, ...Object.keys(metas ?? {})])].filter((k) => k !== "all");
+    const effectiveWs =
+      this.ws && this.ws !== "all" && wsKeys.includes(this.ws) ? this.ws : (wsKeys[0] ?? null);
+    const wsLabelFor = (wk) => metas?.[wk]?.label ?? (wk === "personal" ? "Personal" : wk);
+    const wsLabel = effectiveWs ? wsLabelFor(effectiveWs) : "";
+    const wsTruncated = Boolean(effectiveWs && metas?.[effectiveWs]?.issuesTruncated);
 
     const allSpaces = spaces();
     const allPanes = panes();
     const activeSpace = allSpaces.find((s) => s.active);
     const cwd = focused()?.cwd || activeSpace?.folder || "";
-    const spaceScope = scopeForFolder(cwd, config, sourceIssues, metas, effectiveWs);
+    const spaceScope = scopeForFolder(cwd, config, sourceIssues, metas, effectiveWs ?? "all");
     const hasSpaceMatch = Boolean(spaceScope.label);
     const effectiveRepoScope = this.repoScope === "space" && hasSpaceMatch ? "space" : "all";
     const projScopeSet =
@@ -1393,7 +1822,7 @@ export default class LinearBoard extends View {
     const busy = Boolean((hasLivePanel && bus?.loading) || this.standaloneLoading);
 
     const baseScoped = sourceIssues.filter((i) => {
-      if (effectiveWs !== "all" && i.ws !== effectiveWs) return false;
+      if (effectiveWs && i.ws !== effectiveWs) return false;
       if (projScopeSet || teamScopeSet) {
         const inProj = Boolean(projScopeSet && projScopeSet.has(String(i.project ?? "").toLowerCase()));
         const inTeam = Boolean(teamScopeSet && teamScopeSet.has(String(i.team ?? "").toUpperCase()));
@@ -1403,11 +1832,18 @@ export default class LinearBoard extends View {
     });
 
     const projectCounts = new Map();
+    let ungroupedCount = 0;
     for (const i of baseScoped) {
       if (i.project) projectCounts.set(i.project, (projectCounts.get(i.project) ?? 0) + 1);
+      else ungroupedCount++;
     }
+    const projectPresent =
+      this.project === "__none__" ? ungroupedCount > 0 : projectCounts.has(this.project);
     const effectiveProject =
-      this.project !== "all" && !busy && baseScoped.length > 0 && !projectCounts.has(this.project)
+      this.project !== "all" &&
+      !busy &&
+      !projectPresent &&
+      (baseScoped.length > 0 || Boolean(effectiveWs && metas?.[effectiveWs]))
         ? "all"
         : this.project;
     const topProjects = [...projectCounts.entries()]
@@ -1415,7 +1851,10 @@ export default class LinearBoard extends View {
       .slice(0, 7);
 
     const filtered = baseScoped.filter((i) => {
-      if (effectiveProject !== "all" && i.project !== effectiveProject) return false;
+      if (effectiveProject !== "all") {
+        if (effectiveProject === "__none__" && i.project) return false;
+        if (effectiveProject !== "__none__" && i.project !== effectiveProject) return false;
+      }
       if (this.dueOnly && !i.dueDate) return false;
       if (needle && !`${i.identifier} ${i.title} ${i.project ?? ""} ${i.team} ${i.state}`.toLowerCase().includes(needle)) {
         return false;
@@ -1424,11 +1863,17 @@ export default class LinearBoard extends View {
     });
 
     const hasActiveFilter =
-      effectiveWs !== "all" ||
       effectiveProject !== "all" ||
       this.dueOnly ||
       Boolean(needle) ||
       effectiveRepoScope === "space";
+
+    const wsErr = effectiveWs
+      ? hasLivePanel
+        ? (bus?.errorsByWs?.[effectiveWs] ?? null)
+        : (this.standaloneErrorsByWs?.[effectiveWs] ?? null)
+      : null;
+    const activeErr = (hasLivePanel ? bus?.error : this.standaloneError) || wsErr || null;
 
     const liveMatches = matchLivePanes(sourceIssues, allSpaces, allPanes, config);
     const activeCols = COLUMNS;
@@ -1452,6 +1897,7 @@ export default class LinearBoard extends View {
         .text_color(chipInk)
         .hover((s) => s.bg(p.hover).text_color(hoverInk))
         .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
           onClick(cx);
           cx.notify();
@@ -1496,6 +1942,19 @@ export default class LinearBoard extends View {
           .border_color(p.border)
           .child(icon("linear", 15, p.accent))
           .child(div().text_size(14).font_semibold().child("Linear Board"))
+          .when(wsKeys.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .gap(4)
+                .children(
+                  wsKeys.map((wk) =>
+                    chip(`bws-${wk}`, wsLabelFor(wk), effectiveWs === wk, (cx) => {
+                      this.switchWorkspace(wk, cx);
+                    }, "layers"),
+                  ),
+                ),
+            ),
+          )
           .child(
             div()
               .px(6)
@@ -1507,27 +1966,13 @@ export default class LinearBoard extends View {
               .text_size(10.5)
               .text_color(p.ink(p.muted, p.raised))
               .tooltip(
-                Object.values(metas ?? {}).some((m) => m?.issuesTruncated)
-                  ? "Showing first 1,000 open issues per workspace"
-                  : "Filtered issues",
+                wsTruncated
+                  ? `Showing first 1,000 open issues in ${wsLabel}`
+                  : wsLabel
+                    ? `Open issues in ${wsLabel}`
+                    : "Open issues",
               )
-              .child(`${filtered.length}${Object.values(metas ?? {}).some((m) => m?.issuesTruncated) ? "+" : ""}`),
-          )
-          .when(wsKeys.length > 1, (el) =>
-            el.child(
-              h_flex()
-                .gap(4)
-                .child(chip("bws-all", "All orgs", effectiveWs === "all", () => { this.ws = "all"; this.project = "all"; this.colLimit = 100; }, "layers"))
-                .children(
-                  wsKeys.map((wk) =>
-                    chip(`bws-${wk}`, metas[wk]?.label ?? wk, effectiveWs === wk, () => {
-                      this.ws = wk;
-                      this.project = "all";
-                      this.colLimit = 100;
-                    }),
-                  ),
-                ),
-            ),
+              .child(`${sourceIssues.filter((i) => !effectiveWs || i.ws === effectiveWs).length}${wsTruncated ? "+" : ""}`),
           )
           .when(hasSpaceMatch, (el) =>
             el.child(
@@ -1617,8 +2062,9 @@ export default class LinearBoard extends View {
               .child(icon("x", 13, p.muted)),
           ),
       )
-      .when(Boolean(this.standaloneError || (hasLivePanel ? bus?.error : null)), (errEl) => {
-        const bannerMsg = this.standaloneError || (hasLivePanel ? bus?.error : null) || "";
+      .when(Boolean(activeErr), (errEl) => {
+        const bannerMsg = activeErr || "";
+        const canDismissErr = !hasLivePanel && Boolean(this.standaloneError || wsErr);
         return errEl.child(
           h_flex()
             .flex_none()
@@ -1630,7 +2076,7 @@ export default class LinearBoard extends View {
             .border_b(1)
             .border_color(p.border)
             .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.tintInk(p.danger, p.isDark ? 0.14 : 0.1, p.bg)).child(bannerMsg))
-            .when(Boolean(this.standaloneError), (dismissEl) =>
+            .when(canDismissErr, (dismissEl) =>
               dismissEl.child(
                 div()
                   .id("bdismiss-err")
@@ -1643,6 +2089,11 @@ export default class LinearBoard extends View {
                   .hover((s) => s.bg(p.hover))
                   .on_click((_e, cx) => {
                     this.standaloneError = null;
+                    if (effectiveWs && this.standaloneErrorsByWs?.[effectiveWs]) {
+                      const next = { ...this.standaloneErrorsByWs };
+                      delete next[effectiveWs];
+                      this.standaloneErrorsByWs = next;
+                    }
                     cx.notify();
                   })
                   .child(icon("x", 10.5, p.muted)),
@@ -1674,7 +2125,7 @@ export default class LinearBoard extends View {
             .child(chip("bproj-all", `All (${baseScoped.length})`, effectiveProject === "all", () => { this.project = "all"; }))
             .children(
               topProjects.map(([name, cnt], idx) =>
-                chip(`bproj-${idx}`, `${name} (${cnt})`, effectiveProject === name, () => {
+                chip(`bproj-${effectiveWs ?? "all"}-${idx}`, `${name} (${cnt})`, effectiveProject === name, () => {
                   this.project = effectiveProject === name ? "all" : name;
                 }, "folder"),
               ),
@@ -1693,7 +2144,7 @@ export default class LinearBoard extends View {
               const maxColItems = this.colLimit || 100;
               const visibleItems = items.slice(0, maxColItems);
               const colIconColor = p.stateColor(col.stateType, col.stateName || "", p.raised);
-              const errMsg = this.standaloneError || (hasLivePanel ? bus?.error : null);
+              const errMsg = activeErr;
               return v_flex()
                 .flex_1()
                 .min_w(0)
@@ -1773,7 +2224,7 @@ export default class LinearBoard extends View {
                                   .text_color(errMsg ? p.danger : p.ink(p.dim, p.raised))
                                   .child(errMsg || "No issues"),
                               )
-                              .when(filtered.length === 0 && sourceIssues.length > 0 && hasActiveFilter, (rstEl) =>
+                              .when(filtered.length === 0 && sourceIssues.some((i) => !effectiveWs || i.ws === effectiveWs) && hasActiveFilter, (rstEl) =>
                                 rstEl.child(
                                   h_flex()
                                     .id(`breset-${col.id}`)
@@ -1790,7 +2241,6 @@ export default class LinearBoard extends View {
                                     .text_color(p.fg)
                                     .hover((s) => s.bg(p.hover))
                                     .on_click((_e, cx) => {
-                                      this.ws = "all";
                                       this.project = "all";
                                       this.repoScope = "all";
                                       this.dueOnly = false;

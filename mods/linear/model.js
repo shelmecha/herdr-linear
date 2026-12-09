@@ -394,25 +394,66 @@ export function scopeForFolder(cwd, config = {}, issues = [], metas = {}, active
   ].filter(Boolean);
   const wtOpts = { allRepoFolders, worktreeRoot: config?.worktreeRoot ?? "" };
 
+  const hasActiveWs = Boolean(activeWs && activeWs !== "all");
+  const activeMeta = hasActiveWs ? metas?.[activeWs] : null;
+  const hasPopulatedMeta = Boolean(
+    activeMeta &&
+      typeof activeMeta === "object" &&
+      (Array.isArray(activeMeta.teams) || Array.isArray(activeMeta.projects)),
+  );
+
   const matchedProjects = [];
   const knownProjectNames = new Set();
+  const knownTeamKeys = new Set();
+  const otherWorkspaceProjNamesLower = new Set();
+  const otherWorkspaceTeamKeys = new Set();
   for (const i of issues) {
-    if (activeWs !== "all" && i.ws && i.ws !== activeWs) continue;
+    if (hasActiveWs && i.ws && i.ws !== activeWs) {
+      if (i.project) otherWorkspaceProjNamesLower.add(i.project.toLowerCase());
+      if (i.team) otherWorkspaceTeamKeys.add(i.team.toUpperCase());
+      continue;
+    }
     if (i.project) knownProjectNames.add(i.project);
+    if (i.team) knownTeamKeys.add(i.team.toUpperCase());
   }
   for (const [wsKey, m] of Object.entries(metas ?? {})) {
-    if (activeWs !== "all" && wsKey !== activeWs) continue;
+    if (hasActiveWs && wsKey !== activeWs) {
+      for (const p of m?.projects ?? []) {
+        if (p?.name) otherWorkspaceProjNamesLower.add(p.name.toLowerCase());
+        for (const tk of p?.teamKeys ?? []) {
+          if (tk) otherWorkspaceTeamKeys.add(tk.toUpperCase());
+        }
+      }
+      for (const t of m?.teams ?? []) {
+        if (t?.key) otherWorkspaceTeamKeys.add(t.key.toUpperCase());
+      }
+      continue;
+    }
     for (const p of m?.projects ?? []) {
-      if (p.name) knownProjectNames.add(p.name);
+      if (p?.name) knownProjectNames.add(p.name);
+      if (hasPopulatedMeta) {
+        for (const tk of p?.teamKeys ?? []) {
+          if (tk) knownTeamKeys.add(tk.toUpperCase());
+        }
+      }
+    }
+    if (hasPopulatedMeta) {
+      for (const t of m?.teams ?? []) {
+        if (t?.key) knownTeamKeys.add(t.key.toUpperCase());
+      }
     }
   }
 
   // 1. Explicit config.projects mapping (e.g. { "Design System": "~/code/ui-kit" })
   for (const [projKeyLower, folder] of Object.entries(config?.projects ?? {})) {
     if (folderMatchesRepo(cleanCwd, folder, wtOpts)) {
-      const canonical =
-        [...knownProjectNames].find((n) => n.toLowerCase() === projKeyLower) ?? projKeyLower;
-      if (!matchedProjects.includes(canonical)) matchedProjects.push(canonical);
+      const canonical = [...knownProjectNames].find((n) => n.toLowerCase() === projKeyLower);
+      if (!canonical && hasPopulatedMeta) continue;
+      if (!canonical && !hasPopulatedMeta && hasActiveWs && otherWorkspaceProjNamesLower.has(projKeyLower)) {
+        continue;
+      }
+      const resolvedProj = canonical ?? projKeyLower;
+      if (!matchedProjects.includes(resolvedProj)) matchedProjects.push(resolvedProj);
     }
   }
 
@@ -428,7 +469,11 @@ export function scopeForFolder(cwd, config = {}, issues = [], metas = {}, active
 
   // 3. Team <-> repo mapping (e.g. ENG -> ~/code/acme-api)
   // Keep BOTH matchedProjects and matchedTeams when both match so another org's project name never shadows a mapped team!
-  const matchedTeams = teamsForFolder(cwd, config?.repos, wtOpts);
+  const matchedTeams = teamsForFolder(cwd, config?.repos, wtOpts).filter((teamKey) => {
+    if (hasPopulatedMeta) return knownTeamKeys.has(teamKey);
+    if (hasActiveWs && otherWorkspaceTeamKeys.has(teamKey) && !knownTeamKeys.has(teamKey)) return false;
+    return true;
+  });
   const labels = [...matchedProjects];
   for (const t of matchedTeams) {
     if (!labels.some((l) => l.toUpperCase() === t)) labels.push(t);
@@ -465,6 +510,17 @@ export function resolveRepoForIssue(issue, config = {}) {
   }
   const teamRepo = ownStringProp(config?.repos, String(issue?.team ?? "").toUpperCase());
   return teamRepo ? normPath(teamRepo) : null;
+}
+
+export function resolveActiveWorkspace(requestedWs, wsKeys = []) {
+  const validKeys = (wsKeys ?? []).filter((k) => Boolean(k) && k !== "all");
+  if (!validKeys.length) {
+    return requestedWs && requestedWs !== "all" ? requestedWs : null;
+  }
+  if (requestedWs && requestedWs !== "all" && validKeys.includes(requestedWs)) {
+    return requestedWs;
+  }
+  return validKeys[0];
 }
 
 export function projectsForScope(

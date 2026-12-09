@@ -41,6 +41,7 @@ import {
   scopeForFolder,
   resolveRepoForIssue,
   projectsForScope,
+  resolveActiveWorkspace,
   filterIssues,
   groupIssues,
   matchLiveHerdrTargets,
@@ -1076,4 +1077,193 @@ test("QuickJS shell compatibility: mods never call setTimeout, clearTimeout, set
       `Forbidden QuickJS shell global '${hit?.[0] ?? ""}' found in ${path.relative(modsRoot, file)} (use cx.timer.after / cx.timer.every instead)`,
     );
   }
+});
+
+test("resolveActiveWorkspace never returns 'all' and projects stay inside the active workspace", () => {
+  assert.equal(resolveActiveWorkspace("all", ["personal", "work"]), "personal");
+  assert.equal(resolveActiveWorkspace("nope", ["personal", "work"]), "personal");
+  assert.equal(resolveActiveWorkspace("work", ["personal", "work"]), "work");
+  assert.equal(resolveActiveWorkspace("all", []), null);
+  assert.equal(resolveActiveWorkspace("work", []), "work");
+
+  const issues = [
+    { id: "1", ws: "personal", project: "Core" },
+    { id: "2", ws: "personal", project: null },
+    { id: "3", ws: "work", project: "Launch Bot" },
+    { id: "4", ws: "work", project: "Launch Bot" },
+  ];
+  const metas = {
+    personal: { projects: [{ name: "Core" }] },
+    work: { projects: [{ name: "Launch Bot" }, { name: "Empty Work" }] },
+  };
+  const work = projectsForScope(issues, metas, { ws: resolveActiveWorkspace("work", ["personal", "work"]) });
+  assert.deepEqual(work.projects.map((p) => [p.name, p.count]), [["Launch Bot", 2], ["Empty Work", 0]]);
+  assert.equal(work.ungroupedCount, 0);
+  const personal = projectsForScope(issues, metas, { ws: resolveActiveWorkspace("all", ["personal", "work"]) });
+  assert.deepEqual(personal.projects.map((p) => [p.name, p.count]), [["Core", 1]]);
+  assert.equal(personal.ungroupedCount, 1);
+});
+
+test("scopeForFolder isolates explicit repos and projects per workspace while preserving 'all' and missing-meta fallbacks", () => {
+  const config = parseConfig(
+    JSON.stringify({
+      repos: {
+        APP: "C:/Users/demo/code/personal-app",
+        ACME: "C:/Users/demo/code/acme-app",
+        "OPS": "C:/Users/demo/code/ops-app",
+      },
+      projects: {
+        Core: "C:/Users/demo/code/core",
+        "Acme Roadmap": "C:/Users/demo/code/acme-roadmap",
+      },
+      repoChoices: [
+        "C:/Users/demo/code/personal-app",
+        "C:/Users/demo/code/acme-app",
+        "C:/Users/demo/code/core",
+        "C:/Users/demo/code/acme-roadmap",
+      ],
+    }),
+    "C:/Users/demo",
+  );
+
+  const metas = {
+    personal: {
+      ws: "personal",
+      teams: [{ id: "t-app", key: "APP", name: "App" }],
+      projects: [{ id: "p-core", name: "Core" }],
+    },
+    work: {
+      ws: "work",
+      teams: [
+        { id: "t-acme", key: "ACME", name: "ACME" },
+        { id: "t-ops", key: "OPS", name: "OPS" },
+      ],
+      projects: [{ id: "p-lead", name: "Acme Roadmap" }],
+    },
+  };
+  const issues = [
+    { id: "1", ws: "personal", team: "APP", project: "Core" },
+    { id: "2", ws: "work", team: "ACME", project: "Acme Roadmap" },
+  ];
+
+  // Active workspace = work: must NOT match personal team (APP) or personal project (Core)
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/personal-app", config, issues, metas, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/core", config, issues, metas, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+  assert.deepEqual(scopeForFolder("D:/worktrees/personal-app/app-1", config, issues, metas, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+
+  // Active workspace = work: matches work team (ACME) and work project (Acme Roadmap)
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/acme-app", config, issues, metas, "work"), {
+    teams: ["ACME"],
+    projects: [],
+    label: "ACME",
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/acme-roadmap", config, issues, metas, "work"), {
+    teams: [],
+    projects: ["Acme Roadmap"],
+    label: "Acme Roadmap",
+  });
+  assert.deepEqual(scopeForFolder("D:/worktrees/acme-app/acme-42", config, issues, metas, "work"), {
+    teams: ["ACME"],
+    projects: [],
+    label: "ACME",
+  });
+
+  // Active workspace = personal: matches personal team (APP) and personal project (Core), excludes work
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/personal-app", config, issues, metas, "personal"), {
+    teams: ["APP"],
+    projects: [],
+    label: "APP",
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/core", config, issues, metas, "personal"), {
+    teams: [],
+    projects: ["Core"],
+    label: "Core",
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/acme-app", config, issues, metas, "personal"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/acme-roadmap", config, issues, metas, "personal"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+
+  // Fallback 1: activeWs === "all" keeps all configured repos and projects active
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/personal-app", config, issues, metas, "all"), {
+    teams: ["APP"],
+    projects: [],
+    label: "APP",
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/acme-roadmap", config, issues, metas, "all"), {
+    teams: [],
+    projects: ["Acme Roadmap"],
+    label: "Acme Roadmap",
+  });
+
+  // Fallback 2: when metas[activeWs] is absent (e.g. before initial fetch), config mappings remain usable
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/personal-app", config, [], {}, "work"), {
+    teams: ["APP"],
+    projects: [],
+    label: "APP",
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/core", config, [], {}, "work"), {
+    teams: [],
+    projects: ["core"],
+    label: "core",
+  });
+
+  // When metas[activeWs] IS populated with only teams (projects: []) or only projects (teams: []),
+  // it still constrains against that workspace without leaking another workspace's config!
+  const workTeamsOnlyMeta = { ...metas, work: { ws: "work", teams: [{ id: "t-acme", key: "ACME" }], projects: [] } };
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/personal-app", config, issues, workTeamsOnlyMeta, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/core", config, issues, workTeamsOnlyMeta, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+  const workProjectsOnlyMeta = { ...metas, work: { ws: "work", teams: [], projects: [{ id: "p-lead", name: "Acme Roadmap" }] } };
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/personal-app", config, issues, workProjectsOnlyMeta, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/core", config, issues, workProjectsOnlyMeta, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+
+  // Failed-workspace cross-org isolation: when metas.personal is populated and metas.work is absent
+  // (e.g. work failed initial fetch with 0 work issues), personal's teams/projects must NEVER leak onto work,
+  // while cold-start (metas = {}, issues = []) still preserves fallback!
+  const personalIssuesOnly = [{ id: "1", ws: "personal", team: "APP", project: "Core" }];
+  const personalMetaOnly = { personal: metas.personal };
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/personal-app", config, personalIssuesOnly, personalMetaOnly, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
+  assert.deepEqual(scopeForFolder("C:/Users/demo/code/core", config, personalIssuesOnly, personalMetaOnly, "work"), {
+    teams: [],
+    projects: [],
+    label: null,
+  });
 });
