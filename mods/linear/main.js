@@ -416,7 +416,7 @@ export default class Linear extends View {
       const lastCheck = Math.max(this.lastFetchedAt, this.lastAttemptAt);
       const elapsed = Date.now() - lastCheck;
       if (vis && !this.loading && (becameVisible ? elapsed > REFRESH_MS : elapsed >= REFRESH_MS)) {
-        this.refresh(cx);
+        this.refresh(cx, { keepPicker: true });
       }
     });
 
@@ -788,9 +788,9 @@ export default class Linear extends View {
     }
   }
 
-  refresh(cx) {
+  refresh(cx, { keepPicker = false } = {}) {
     if (checking()) return;
-    this.listPicker = null;
+    if (!keepPicker) this.listPicker = null;
     const generation = ++this.generation;
     const refreshStartSeq = this.mutationSeq;
     this.lastAttemptAt = Date.now();
@@ -2017,10 +2017,10 @@ export default class Linear extends View {
           .gap(4)
           .items_center()
           .text_size(10.5)
+          .child(div().flex_none().font_medium().text_color(p.accent).child(issue.identifier))
           .when(issue.priority === 1 || issue.priority === 2, (el) =>
             el.child(icon(priorityIconName(issue.priority), 10.5, p.priorityColor(issue.priority, rowSurface))),
           )
-          .child(div().flex_none().font_medium().text_color(p.accent).child(issue.identifier))
           .when(Boolean(badge), (el) => el.child(badge))
           .when(Boolean(livePill), (el) => el.child(livePill))
           .child(
