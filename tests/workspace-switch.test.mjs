@@ -1879,6 +1879,33 @@ test("detail branch action and comment toggles keep the composer and stable Mark
   assert.equal(findById(inst.render(cx), "detail-copy-branch"), null);
 });
 
+test("openDetail blurs a mounted composer and c is inert while a detail picker is open", async () => {
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  let rootFocus = 0;
+  inst.focusHandle.focus = () => { rootFocus += 1; };
+  const issue = { id: "p-1", identifier: "P-1", ws: "personal", title: "Issue detail", team: "P", state: "Todo" };
+  inst.openDetail(issue, cx);
+  assert.equal(rootFocus, 0);
+
+  inst.commentInput.blurred = false;
+  inst.commentInput.focus();
+  assert.equal(inst.focusedInputs.size, 1);
+  inst.openDetail({ ...issue, id: "p-2" }, cx);
+  assert.equal(inst.commentInput.blurred, true);
+  assert.equal(inst.focusedInputs.size, 0);
+  assert.equal(rootFocus, 1);
+  inst.render(cx)._onKeyDown({ keystroke: "c" }, cx);
+  assert.equal(inst.commentsHidden, true);
+
+  inst.detailPicker = "state";
+  inst.render(cx)._onKeyDown({ keystroke: "c" }, cx);
+  assert.equal(inst.commentsHidden, true);
+  inst.detailPicker = null;
+  inst.render(cx)._onKeyDown({ keystroke: "c" }, cx);
+  assert.equal(inst.commentsHidden, false);
+});
+
 test("commentsHidden round-trips through existing preferences and c is detail-only", async () => {
   activeHarness.localStorageMock.setItem(PREFS_KEY, JSON.stringify({ collapsedGroups: { todo: true } }));
   const { inst, cx } = mountView(Linear);

@@ -556,8 +556,12 @@ export default class Linear extends View {
   // parent/sub-issue navigation) keeps focus, and single-key shortcuts must
   // not fire while the user types in it.
   clearInputFocus() {
+    const hadFocus = this.focusedInputs.size > 0;
     for (const st of this.allInputStates) st?.blur();
     this.focusedInputs.clear();
+    // Hand key focus back to the pane so Esc and c keep working; skip when no
+    // input was focused so timer-driven callers never steal focus.
+    if (hadFocus) this.focusHandle.focus();
   }
 
   toggleComments(cx) {
