@@ -132,6 +132,8 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 
 | Feature | What it does |
 |---|---|
+| **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, urgent or high priority, due date, live agent, and project when applicable. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
+| **List filters and grouping** | Status tabs show counts for the workspace and space scope. Select Flat, Project, or State directly. The workspace and project pickers use the list area, so the controls stay in place. |
 | **Issue inspector and threaded comments** | Read rendered Markdown descriptions, parent and sub-issues, and paginated comments in the app. Update **State**, **Priority**, **Project**, and **Due Date** inline. `↗` opens Linear Web when you want it. |
 | **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules an `issueReminder` for `09:00` local time on that date (only when that time is more than one minute ahead), updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
 | **`+ New Issue` composer (`n`)** | Create issues with Markdown descriptions, team / state / priority / project pickers, due reminders, and `Assign to me`. |
@@ -148,7 +150,7 @@ Linear has **no concept of git repositories**. It organizes cloud issues by **Wo
 
 | Control | Scope | When to use it |
 |---|---|---|
-| **`All projects ▾`** (dropdown) | Cloud Linear Project | Browse or filter **any** Linear Project in your workspace, whichever folder is open in Herdr. |
+| **`All projects ▾`** (picker) | Cloud Linear Project | Browse or filter Linear Projects in your workspace. With **This space** on, the picker shows projects in that scope. |
 | **`This space`** (git-branch toggle) | Active Herdr folder ↔ Linear | Filter the panel or board to the Linear Project or Team linked to the **git repo open in your current Herdr space**. It matches main checkouts and `worktrees/<repo>/<branch>`. Click again to view everything. |
 | **`projects` / `repos`** (`linear.json`) | Local git checkout path | Link Linear Project names (`1 Project = 1 Repo`) or Team keys (`1 Team = 1 Repo`) to local folders, so that **Start Linear Agent** selects the right repo for you. |
 
@@ -156,13 +158,18 @@ Linear has **no concept of git repositories**. It organizes cloud issues by **Wo
 
 ## Keyboard shortcuts
 
-These keys work in the `Linear` panel.
+List shortcuts work when no text input has focus.
 
 | Key | Action |
 |---|---|
-| `j` / `↓`, `k` / `↑` | Select the next / previous issue |
-| `Enter` | Open the in-app Issue Detail |
-| `Esc` | Go back to the issue list, or close a picker or overlay |
+| `j` / `↓`, `k` / `↑` | Highlight the next / previous issue or picker option |
+| `Enter` | Open the highlighted issue, or choose the highlighted picker option |
+| `Esc` | Blur search and keep the query, close a picker, go back to the issue list, or close the overlay |
+| `1`–`5` | Show All, Due, Todo, Active, or Backlog |
+| `p` / `w` | Toggle the project / workspace picker. Workspace switching requires multiple workspaces. |
+| `/` | Focus search |
+| `o` | Open the highlighted issue in the browser |
+| `a` | Start an agent for the highlighted issue |
 | `n` | Open the `+ New Issue` composer |
 | `b` | Open the wide Kanban Board overlay |
 | `g` | Cycle the grouping (`Flat` → `Project` → `State`) |

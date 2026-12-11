@@ -367,10 +367,10 @@ export function themmeyPalette(rawTheme = {}) {
     if (stateType === "unstarted") return onKnown ? stateUnstarted : readableOn(surface, t.muted || fg, ROLE_CONTRAST);
     if (stateType === "started") {
       const isRev = /review|qa|test|verify/i.test(String(stateName ?? ""));
-      if (onKnown) return isRev ? cyan : warning;
-      return readableOn(surface, isRev ? cyanRaw : yellowRaw, ROLE_CONTRAST);
+      if (onKnown) return isRev ? cyan : success;
+      return readableOn(surface, isRev ? cyanRaw : greenRaw, ROLE_CONTRAST);
     }
-    if (stateType === "completed") return onKnown ? success : readableOn(surface, greenRaw, ROLE_CONTRAST);
+    if (stateType === "completed") return onKnown ? info : readableOn(surface, blueRaw, ROLE_CONTRAST);
     if (stateType === "canceled") return onKnown ? stateBacklog : readableOn(surface, t.dim || muted, SUBTLE_CONTRAST);
     return onKnown ? muted : readableOn(surface, muted, ROLE_CONTRAST);
   };

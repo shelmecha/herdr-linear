@@ -4,11 +4,11 @@
 import { isWindowsPath, normPath, pathIdentity } from "./api.js";
 
 export const STATUSES = [
-  { id: "all", label: "All", types: null, icon: "layers" },
-  { id: "due", label: "Due", types: null, dueOnly: true, icon: "calendar" },
-  { id: "todo", label: "Todo", types: ["unstarted"], icon: "state-todo" },
-  { id: "doing", label: "Active", types: ["started"], icon: "state-started" },
-  { id: "backlog", label: "Backlog", types: ["backlog", "triage"], icon: "state-backlog" },
+  { id: "all", label: "All", types: null },
+  { id: "due", label: "Due", types: null, dueOnly: true },
+  { id: "todo", label: "Todo", types: ["unstarted"] },
+  { id: "doing", label: "Active", types: ["started"] },
+  { id: "backlog", label: "Backlog", types: ["backlog", "triage"] },
 ];
 
 export const GROUP_MODES = [
@@ -16,6 +16,67 @@ export const GROUP_MODES = [
   { id: "project", label: "Project" },
   { id: "state", label: "State" },
 ];
+
+const MOVE_KEYS = new Map([["j", 1], ["down", 1], ["k", -1], ["up", -1]]);
+const LIST_ACTIONS = new Map([
+  ["enter", "detail"], ["escape", "escape"], ["n", "create"], ["b", "board"],
+  ["g", "group"], ["r", "refresh"], ["/", "search"], ["o", "browser"], ["a", "agent"],
+]);
+
+export function listKeyAction(key, picker = null, workspaceCount = 0) {
+  if (picker) {
+    if (key === "enter") return { type: "pick" };
+    if (key === "escape") return { type: "close-picker" };
+    if (MOVE_KEYS.has(key)) return { type: "move-picker", delta: MOVE_KEYS.get(key) };
+  }
+  if (key === "p" || (key === "w" && workspaceCount > 1)) {
+    return { type: "toggle-picker", picker: key === "p" ? "project" : "workspace" };
+  }
+  if (picker) return null;
+  if (MOVE_KEYS.has(key)) return { type: "move", delta: MOVE_KEYS.get(key) };
+  if (/^[1-5]$/.test(key)) return { type: "status", status: STATUSES[Number(key) - 1].id };
+  const type = LIST_ACTIONS.get(key);
+  return type ? { type } : null;
+}
+
+function matchesStatus(issue, spec) {
+  return (!spec?.dueOnly || Boolean(issue.dueDate)) &&
+    (!spec?.types || spec.types.includes(issue.stateType));
+}
+
+export function statusCounts(scopedBase = []) {
+  return Object.fromEntries(STATUSES.map((spec) => [
+    spec.id,
+    scopedBase.filter((issue) => matchesStatus(issue, spec)).length,
+  ]));
+}
+
+export function workspacePickerOptions(wsKeys, issues, metas, labels, current) {
+  const counts = new Map();
+  for (const { ws } of issues) {
+    if (ws) counts.set(ws, (counts.get(ws) ?? 0) + 1);
+  }
+  return wsKeys.map((key) => ({
+    id: `ws-opt-${key}`,
+    value: key,
+    label: metas?.[key]?.label ?? labels?.[key] ?? (key === "personal" ? "Personal" : key),
+    count: counts.get(key) ?? 0,
+    truncated: Boolean(metas?.[key]?.issuesTruncated),
+    current: key === current,
+    icon: "layers",
+  }));
+}
+
+export function projectPickerOptions(projects, ungroupedCount, total, workspace, current) {
+  const options = [{ id: "pf-all", value: "all", label: "All projects", count: total, icon: "layers" }];
+  if (ungroupedCount > 0) {
+    options.push({ id: "pf-none", value: "__none__", label: "No project", count: ungroupedCount, icon: "x" });
+  }
+  for (const [index, { name, count }] of projects.entries()) {
+    options.push({ id: `pf-item-${workspace}-${index}`, value: name, label: name, count, icon: "folder" });
+  }
+  return options.map((option) => ({ ...option, current: option.value === current, truncated: false }));
+}
 
 export const DUE_PRESETS = [
   { id: "today", label: "Today" },
@@ -582,7 +643,6 @@ export function filterIssues(
   { status = "all", text = "", ws = "all", project = "all", repoScope = "all", repoTeams = [], repoProjects = [] } = {},
 ) {
   const spec = STATUSES.find((s) => s.id === status);
-  const types = spec?.types ?? null;
   const dueOnly = Boolean(spec?.dueOnly);
   const needle = String(text ?? "").trim().toLowerCase();
   const projScopeSet =
@@ -605,8 +665,7 @@ export function filterIssues(
       if (project === "__none__" && i.project) return false;
       if (project !== "__none__" && i.project !== project) return false;
     }
-    if (dueOnly && !i.dueDate) return false;
-    if (types && !types.includes(i.stateType)) return false;
+    if (!matchesStatus(i, spec)) return false;
     if (needle) {
       const labelBlob = (i.labels ?? []).map((l) => l.name).join(" ");
       const hay = `${i.identifier} ${i.title} ${i.project ?? ""} ${i.team} ${i.state} ${i.branchName ?? ""} ${labelBlob}`.toLowerCase();

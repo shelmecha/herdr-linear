@@ -41,12 +41,82 @@ import {
   scopeForFolder,
   resolveRepoForIssue,
   projectsForScope,
+  workspacePickerOptions,
+  projectPickerOptions,
+  listKeyAction,
+  statusCounts,
   resolveActiveWorkspace,
   filterIssues,
   groupIssues,
   matchLiveHerdrTargets,
   formatTerminalBrief,
 } from "../mods/linear/model.js";
+
+test("list key actions map status keys and confine navigation to an open picker", () => {
+  const statuses = ["all", "due", "todo", "doing", "backlog"];
+  statuses.forEach((status, index) => {
+    assert.deepEqual(listKeyAction(String(index + 1)), { type: "status", status });
+  });
+  for (const [key, delta] of [["j", 1], ["down", 1], ["k", -1], ["up", -1]]) {
+    assert.deepEqual(listKeyAction(key), { type: "move", delta });
+    assert.deepEqual(listKeyAction(key, "project"), { type: "move-picker", delta });
+  }
+  for (const [key, type] of Object.entries({
+    enter: "detail", escape: "escape", n: "create", b: "board", g: "group",
+    r: "refresh", "/": "search", o: "browser", a: "agent",
+  })) {
+    assert.deepEqual(listKeyAction(key), { type });
+  }
+  assert.deepEqual(listKeyAction("enter", "workspace"), { type: "pick" });
+  assert.deepEqual(listKeyAction("escape", "workspace"), { type: "close-picker" });
+  assert.deepEqual(listKeyAction("p", "workspace", 2), { type: "toggle-picker", picker: "project" });
+  assert.deepEqual(listKeyAction("w", "project", 2), { type: "toggle-picker", picker: "workspace" });
+  assert.equal(listKeyAction("w", null, 1), null);
+  assert.equal(listKeyAction("ctrl-1"), null);
+  for (const key of ["n", "b", "g", "r", "/", "o", "a", "1", "2", "3", "4", "5"]) {
+    assert.equal(listKeyAction(key, "project"), null);
+  }
+});
+
+test("status counts share the filter predicates within the supplied workspace and space scope", () => {
+  const base = [
+    { ws: "personal", team: "APP", stateType: "unstarted", dueDate: "2026-12-12" },
+    { ws: "personal", team: "APP", stateType: "started" },
+    { ws: "personal", team: "APP", stateType: "triage", dueDate: "2026-12-13" },
+    { ws: "personal", team: "APP", stateType: "backlog" },
+    { ws: "personal", team: "WEB", stateType: "unstarted", dueDate: "2026-12-14" },
+    { ws: "work", team: "APP", stateType: "unstarted", dueDate: "2026-12-15" },
+  ];
+  const scope = { ws: "personal", repoScope: "space", repoTeams: ["APP"] };
+  const counts = statusCounts(filterIssues(base, scope));
+  assert.deepEqual(counts, { all: 4, due: 2, todo: 1, doing: 1, backlog: 2 });
+  for (const [status, count] of Object.entries(counts)) {
+    assert.equal(filterIssues(base, { ...scope, status }).length, count);
+  }
+  assert.deepEqual(statusCounts(), { all: 0, due: 0, todo: 0, doing: 0, backlog: 0 });
+});
+
+test("picker options preserve workspace labels and project counts including empty projects", () => {
+  const workspaces = workspacePickerOptions(
+    ["personal", "work", "other"], [{ ws: "work" }, { ws: "work" }],
+    { work: { label: "Work", issuesTruncated: true } }, { other: "Other" }, "work",
+  );
+  assert.deepEqual(workspaces.map(({ value, label, count, truncated, current }) =>
+    [value, label, count, truncated, current]), [
+    ["personal", "Personal", 0, false, false],
+    ["work", "Work", 2, true, true],
+    ["other", "Other", 0, false, false],
+  ]);
+  const projects = [{ name: "Core", count: 3 }, { name: "Empty", count: 0 }];
+  assert.deepEqual(projectPickerOptions(projects, 2, 5, "work", "Core").map(({ id, label, count, current }) =>
+    [id, label, count, current]), [
+    ["pf-all", "All projects", 5, false],
+    ["pf-none", "No project", 2, false],
+    ["pf-item-work-0", "Core", 3, true],
+    ["pf-item-work-1", "Empty", 0, false],
+  ]);
+  assert.deepEqual(projectPickerOptions([], 0, 0, "work", "all").map(({ value }) => value), ["all"]);
+});
 
 test("parseEnvKeyFromDotenv handles export, quotes, comments, and CRLF", () => {
   const sample = [

@@ -57,6 +57,10 @@ import {
 } from "./api.js";
 import {
   STATUSES,
+  listKeyAction,
+  statusCounts,
+  workspacePickerOptions,
+  projectPickerOptions,
   GROUP_MODES,
   DUE_PRESETS,
   stateIconName,
@@ -269,8 +273,9 @@ export default class Linear extends View {
     this.groupBy = "none";
     this.repoScope = "all"; // "all" | "space"
     this.project = "all";
-    this.projectMenuOpen = false;
-    this.wsMenuOpen = false;
+    this.listPicker = null;
+    this.pickerIdx = 0;
+    this.hoverRowId = null;
     this.collapsedGroups = {};
     this.text = "";
     this.selectedIdx = 0;
@@ -319,10 +324,9 @@ export default class Linear extends View {
     this.listScroll = ScrollHandle.new();
     this.detailScroll = ScrollHandle.new();
     this.createScroll = ScrollHandle.new();
-    this.projectScroll = ScrollHandle.new();
-    this.wsScroll = ScrollHandle.new();
+    this.pickerScroll = ScrollHandle.new();
 
-    this.searchInput = InputState.new({ placeholder: "Search id, title, label…" });
+    this.searchInput = InputState.new({ placeholder: "Search (/)…" });
     this.customDueInput = InputState.new({ placeholder: "YYYY-MM-DD" });
     this.commentInput = TextareaState.new({ placeholder: "Add comment… (Cmd/Ctrl+Enter)", rows: 3 });
     this.commentInput.set_auto_grow(2, 6);
@@ -346,6 +350,12 @@ export default class Linear extends View {
     trackInput("newTitle", this.newTitleInput);
     trackInput("newDesc", this.newDescInput);
     trackInput("newDue", this.newDueInput);
+    this.searchInput.on("focus", (_e, cx) => {
+      if (this.listPicker) {
+        this.listPicker = null;
+        cx.notify();
+      }
+    });
     this.allInputStates = [
       this.searchInput,
       this.customDueInput,
@@ -357,6 +367,8 @@ export default class Linear extends View {
 
     this.searchInput.on("change", (_e, cx) => {
       this.text = this.searchInput.value();
+      this.hoverRowId = null;
+      this.listScroll.scroll_to_item(0);
       this.selectedIdx = 0;
       cx.notify();
     });
@@ -455,8 +467,7 @@ export default class Linear extends View {
     this.listScroll?.release();
     this.detailScroll?.release();
     this.createScroll?.release();
-    this.projectScroll?.release();
-    this.wsScroll?.release();
+    this.pickerScroll?.release();
     this.focusHandle?.release();
   }
 
@@ -554,8 +565,7 @@ export default class Linear extends View {
         this.project = "all";
         this.selectedIdx = 0;
         this.rowLimit = 200;
-        this.wsMenuOpen = false;
-        this.projectMenuOpen = false;
+        this.listPicker = null;
         this.listScroll?.scroll_to_item?.(0);
         this.exitMismatchedDetail(busWs);
         if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
@@ -597,8 +607,7 @@ export default class Linear extends View {
         if (!nextWs) return;
         this.ws = nextWs;
         this.error = null;
-        this.wsMenuOpen = false;
-        this.projectMenuOpen = false;
+        this.listPicker = null;
         this.project = "all";
         this.selectedIdx = 0;
         this.rowLimit = 200;
@@ -659,8 +668,7 @@ export default class Linear extends View {
           peer.project = "all";
           peer.selectedIdx = 0;
           peer.rowLimit = 200;
-          peer.wsMenuOpen = false;
-          peer.projectMenuOpen = false;
+          peer.listPicker = null;
           peer.listScroll?.scroll_to_item?.(0);
         }
         peer.exitMismatchedDetail?.(null);
@@ -669,8 +677,7 @@ export default class Linear extends View {
         peer.project = "all";
         peer.selectedIdx = 0;
         peer.rowLimit = 200;
-        peer.wsMenuOpen = false;
-        peer.projectMenuOpen = false;
+        peer.listPicker = null;
         peer.listScroll?.scroll_to_item?.(0);
         peer.exitMismatchedDetail?.(resolvedPeerWs);
         if (peer.mode === "create" && peer.creatingSeq !== peer.createSessionSeq) {
@@ -783,8 +790,7 @@ export default class Linear extends View {
 
   refresh(cx) {
     if (checking()) return;
-    this.wsMenuOpen = false;
-    this.projectMenuOpen = false;
+    this.listPicker = null;
     const generation = ++this.generation;
     const refreshStartSeq = this.mutationSeq;
     this.lastAttemptAt = Date.now();
@@ -819,8 +825,7 @@ export default class Linear extends View {
           this.project = "all";
           this.selectedIdx = 0;
           this.rowLimit = 200;
-          this.wsMenuOpen = false;
-          this.projectMenuOpen = false;
+          this.listPicker = null;
           this.listScroll?.scroll_to_item?.(0);
           this.exitMismatchedDetail(null);
           if (hadCached) this.saveCache();
@@ -852,8 +857,7 @@ export default class Linear extends View {
           this.project = "all";
           this.selectedIdx = 0;
           this.rowLimit = 200;
-          this.wsMenuOpen = false;
-          this.projectMenuOpen = false;
+          this.listPicker = null;
           this.listScroll?.scroll_to_item?.(0);
           this.exitMismatchedDetail(resolvedWs);
           if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
@@ -973,13 +977,13 @@ export default class Linear extends View {
   }
 
   openDetail(issue, cx) {
-    this.wsMenuOpen = false;
-    this.projectMenuOpen = false;
+    this.listPicker = null;
     const reqSeq = ++this.detailReqSeq;
     const startTouch = this.issueTouchSeq.get(issue.id) ?? 0;
     this.focusedInputs.clear();
     this.error = null;
     this.mode = "detail";
+    this.hoverRowId = null;
     this.detailIssueId = issue.id;
     this.lastDetailIssue = issue;
     this.detailPicker = null;
@@ -1087,8 +1091,7 @@ export default class Linear extends View {
   }
 
   openCreateForm(cx) {
-    this.wsMenuOpen = false;
-    this.projectMenuOpen = false;
+    this.listPicker = null;
     this.createSessionSeq++;
     const wsOrder = this.knownWorkspaceKeys();
     const defaultWs = resolveActiveWorkspace(this.ws, wsOrder) ?? "personal";
@@ -1103,6 +1106,7 @@ export default class Linear extends View {
     this.error = null;
     this.focusedInputs.clear();
     this.mode = "create";
+    this.hoverRowId = null;
     cx.notify();
   }
 
@@ -1554,8 +1558,7 @@ export default class Linear extends View {
 
   openBoard() {
     if (checking()) return;
-    this.wsMenuOpen = false;
-    this.projectMenuOpen = false;
+    this.listPicker = null;
     this.publishBus();
     openOverlay({
       mod: "linear-board",
@@ -1622,10 +1625,10 @@ export default class Linear extends View {
     const nextWs = resolveActiveWorkspace(wsKey, this.knownWorkspaceKeys());
     if (!nextWs || nextWs === "all") return;
     this.ws = nextWs;
+    this.hoverRowId = null;
     this.error = null;
     this.project = "all";
-    this.wsMenuOpen = false;
-    this.projectMenuOpen = false;
+    this.listPicker = null;
     this.selectedIdx = 0;
     this.rowLimit = 200;
     this.listScroll?.scroll_to_item?.(0);
@@ -1645,16 +1648,54 @@ export default class Linear extends View {
     this.selectWorkspace(wsKeys[(wsKeys.indexOf(cur) + 1) % wsKeys.length], cx);
   }
 
-  cycleGroupBy(cx) {
-    const ids = GROUP_MODES.map((g) => g.id);
-    this.groupBy = ids[(ids.indexOf(this.groupBy) + 1) % ids.length];
-    this.wsMenuOpen = false;
-    this.projectMenuOpen = false;
+  setListStatus(status, cx) {
+    this.status = status;
+    this.listPicker = null;
+    this.hoverRowId = null;
+    this.selectedIdx = 0;
+    this.listScroll.scroll_to_item(0);
     this.savePrefs();
     cx.notify();
   }
 
-  handleKeyDown(e, visibleFlat, cx) {
+  setGroupBy(groupBy, cx) {
+    this.groupBy = groupBy;
+    this.listPicker = null;
+    this.hoverRowId = null;
+    this.savePrefs();
+    cx.notify();
+  }
+
+  cycleGroupBy(cx) {
+    const ids = GROUP_MODES.map((g) => g.id);
+    this.setGroupBy(ids[(ids.indexOf(this.groupBy) + 1) % ids.length], cx);
+  }
+
+  toggleListPicker(picker, options, cx) {
+    this.listPicker = this.listPicker === picker ? null : picker;
+    this.hoverRowId = null;
+    if (this.listPicker) {
+      this.pickerIdx = Math.max(0, options.findIndex((option) => option.current));
+      this.pickerScroll.scroll_to_item(this.pickerIdx);
+    }
+    this.focusHandle.focus();
+    cx.notify();
+  }
+
+  pickListOption(picker, option, cx) {
+    if (!option) return;
+    this.listPicker = null;
+    if (picker === "workspace") {
+      this.selectWorkspace(option.value, cx);
+    } else {
+      this.project = option.value;
+      this.selectedIdx = 0;
+      this.listScroll.scroll_to_item(0);
+      cx.notify();
+    }
+  }
+
+  handleKeyDown(e, visibleFlat, pickerOptions, cx) {
     if (this.focusedInputs.size > 0) {
       if (e.keystroke === "escape") {
         for (const st of this.allInputStates) st?.blur();
@@ -1663,15 +1704,13 @@ export default class Linear extends View {
       }
       return;
     }
-    const k = e.keystroke;
-    if (k === "escape") {
-      if (this.wsMenuOpen) {
-        this.wsMenuOpen = false;
-        cx.notify();
-      } else if (this.projectMenuOpen) {
-        this.projectMenuOpen = false;
-        cx.notify();
-      } else if (this.detailPicker) {
+    const action = this.mode === "list"
+      ? listKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length)
+      : e.keystroke === "escape" ? { type: "escape" } : null;
+    if (!action) return;
+
+    if (action.type === "escape") {
+      if (this.detailPicker) {
         this.detailPicker = null;
         cx.notify();
       } else if (this.createPicker) {
@@ -1696,30 +1735,53 @@ export default class Linear extends View {
       }
       return;
     }
-    if (this.mode === "list") {
-      const curIdx = visibleFlat.length > 0 ? Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1) : 0;
-      if ((k === "j" || k === "down") && visibleFlat.length > 0) {
-        this.selectedIdx = Math.min(visibleFlat.length - 1, curIdx + 1);
-        const target = visibleFlat[this.selectedIdx];
-        if (target) this.listScroll.scroll_to_item(target.childIndex);
+
+    const options = pickerOptions[this.listPicker] ?? [];
+    const pickerIdx = Math.min(this.pickerIdx, options.length - 1);
+    const curIdx = Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1);
+    const issue = visibleFlat[curIdx]?.issue;
+    switch (action.type) {
+      case "toggle-picker":
+        this.toggleListPicker(action.picker, pickerOptions[action.picker], cx);
+        break;
+      case "close-picker":
+        this.listPicker = null;
         cx.notify();
-      } else if ((k === "k" || k === "up") && visibleFlat.length > 0) {
-        this.selectedIdx = Math.max(0, curIdx - 1);
-        const target = visibleFlat[this.selectedIdx];
-        if (target) this.listScroll.scroll_to_item(target.childIndex);
-        cx.notify();
-      } else if (k === "enter" && visibleFlat[curIdx]) {
-        this.selectedIdx = curIdx;
-        this.openDetail(visibleFlat[curIdx].issue, cx);
-      } else if (k === "n") {
-        this.openCreateForm(cx);
-      } else if (k === "b") {
-        this.openBoard();
-      } else if (k === "g") {
-        this.cycleGroupBy(cx);
-      } else if (k === "r") {
-        this.refresh(cx);
-      }
+        break;
+      case "move-picker":
+        if (options.length > 0) {
+          this.pickerIdx = Math.max(0, Math.min(options.length - 1, pickerIdx + action.delta));
+          this.pickerScroll.scroll_to_item(this.pickerIdx);
+          cx.notify();
+        }
+        break;
+      case "pick":
+        this.pickListOption(this.listPicker, options[pickerIdx], cx);
+        break;
+      case "move":
+        if (issue) {
+          this.selectedIdx = Math.max(0, Math.min(visibleFlat.length - 1, curIdx + action.delta));
+          this.listScroll.scroll_to_item(visibleFlat[this.selectedIdx].childIndex);
+          cx.notify();
+        }
+        break;
+      case "detail":
+        if (issue) {
+          this.selectedIdx = curIdx;
+          this.openDetail(issue, cx);
+        }
+        break;
+      case "status": this.setListStatus(action.status, cx); break;
+      case "create": this.openCreateForm(cx); break;
+      case "board": this.openBoard(); break;
+      case "group": this.cycleGroupBy(cx); break;
+      case "refresh": this.refresh(cx); break;
+      case "search":
+        cx.stop_propagation();
+        this.searchInput.focus();
+        break;
+      case "browser": if (issue) openUrl(issue.url, cx); break;
+      case "agent": if (issue) this.startAgent(issue); break;
     }
   }
 
@@ -1757,8 +1819,6 @@ export default class Linear extends View {
       .justify_center()
       .rounded(5)
       .cursor_pointer()
-      .border_1()
-      .border_color(p.border)
       .text_color(p.muted)
       .hover((s) => s.bg(p.raised).text_color(p.fg))
       .accessibility_label(tooltip)
@@ -1876,12 +1936,46 @@ export default class Linear extends View {
       .child(label);
   }
 
+  renderListPicker(picker, options, p) {
+    const highlight = Math.min(this.pickerIdx, options.length - 1);
+    return v_flex().flex_1().min_h(0).px(10).py(10).gap(4)
+      .child(div().flex_none().px(7).text_size(10.5).text_color(p.dim).child(picker === "workspace" ? "Workspace" : "Project"))
+      .child(
+        div().flex_1().min_h(0).relative()
+          .child(
+            v_flex().id("linear-list-picker").absolute().inset_0()
+              .overflow_y_scroll().track_scroll(this.pickerScroll).gap(1)
+              .children(options.map((option, index) => {
+                const rowBg = option.current ? p.selected : index === highlight ? p.hover : p.bg;
+                return h_flex()
+                  .id(option.id)
+                  .h(26)
+                  .flex_none()
+                  .px(7)
+                  .gap(5)
+                  .items_center()
+                  .rounded(5)
+                  .cursor_pointer()
+                  .text_size(10.5)
+                  .bg(rowBg)
+                  .text_color(p.ink(option.current || index === highlight ? p.fg : p.muted, rowBg))
+                  .hover((st) => st.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .on_click((_e, cx) => this.pickListOption(picker, option, cx))
+                  .child(icon(option.current ? "check" : option.icon, 10.5, p.ink(option.current ? p.accent : p.dim, rowBg)))
+                  .child(div().flex_1().min_w(0).truncate().child(option.label))
+                  .child(div().flex_none().text_size(10).text_color(p.ink(p.dim, rowBg)).child(`${option.count}${option.truncated ? "+" : ""}`));
+              })),
+          )
+          .child(Scrollbar.vertical("linear-list-picker").absolute().inset_0()),
+      );
+  }
+
   renderRow(issue, isSelected, match, p) {
-    const rowSurface = isSelected ? p.selected : p.bg;
-    const prioColor = p.priorityColor(issue.priority, rowSurface);
+    const isHovered = this.hoverRowId === issue.id;
+    const rowSurface = isHovered ? p.hover : isSelected ? p.selected : p.bg;
     const stateColor = p.stateColor(issue.stateType, issue.state, rowSurface);
     const stIcon = stateIconName(issue.stateType, issue.state);
-    const prIcon = priorityIconName(issue.priority);
     const badge = this.dueBadge(issue, p);
     const livePill = this.liveMatchPill(issue, match, p);
     const doneBusy = this.completingIds.has(issue.id);
@@ -1889,79 +1983,70 @@ export default class Linear extends View {
     return v_flex()
       .id(`issue-${issue.id}`)
       .flex_none()
+      .h(48)
       .px(9)
-      .py(7.5)
-      .gap(3.5)
+      .justify_center()
+      .gap(2)
       .rounded(8)
       .cursor_pointer()
       .when(isSelected, (el) => el.bg(p.selected))
       .hover((s) => s.bg(p.hover))
+      .on_hover((hovered, cx) => {
+        const next = hovered ? issue.id : this.hoverRowId === issue.id ? null : this.hoverRowId;
+        if (next !== this.hoverRowId) {
+          this.hoverRowId = next;
+          cx.notify();
+        }
+      })
       .on_click((_e, cx) => this.openDetail(issue, cx))
       .child(
         h_flex()
-          .gap(5)
+          .h(16)
+          .gap(4.5)
           .items_center()
-          .child(icon(stIcon, 13.5, stateColor))
-          .when(issue.priority > 0, (el) => el.child(icon(prIcon, 11.5, prioColor)))
-          .child(div().flex_none().text_size(11).font_medium().text_color(p.accent).child(issue.identifier))
-          .when(Boolean(badge), (e) => e.child(badge))
-          .when(Boolean(livePill), (e) => e.child(livePill))
-          .child(div().flex_1())
-          .child(this.rowIconBtn(`ext-${issue.id}`, icon("external", 10.5, p.muted), "Open in Linear browser", (cx) => openUrl(issue.url, cx), p))
-          .when(Boolean(issue.doneStateId), (e) =>
-            e.child(
-              this.rowIconBtn(
-                `done-${issue.id}`,
-                doneBusy ? icon("refresh", 10.5, p.warning).spin(900) : icon("check", 11, p.muted),
-                "Mark Done",
-                (cx) => this.completeIssue(issue, cx),
-                p,
-              ),
-            ),
+          .child(
+            div().id(`st-ico-${issue.id}`).size(13.5).flex_none()
+              .tooltip(issue.state).child(icon(stIcon, 13.5, stateColor)),
           )
-          .child(this.pillActionBtn(`agent-${issue.id}`, "bot", "Agent", "Start agent in worktree", () => this.startAgent(issue), p)),
-      )
-      .child(
-        div()
-          .w_full()
-          .min_w(0)
-          .pl(18)
-          .truncate()
-          .text_size(12)
-          .text_color(p.fg)
-          .child(issue.title),
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(p.fg).child(issue.title)),
       )
       .child(
         h_flex()
+          .h(20)
           .pl(18)
-          .gap(6)
+          .gap(4)
           .items_center()
           .text_size(10.5)
-          .text_color(p.dim)
-          .child(div().flex_none().text_color(p.muted).child(issue.state))
-          .when(Boolean(issue.project) && this.groupBy !== "project", (e) =>
-            e.child(
-              h_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(3.5)
-                .items_center()
-                .child(icon("folder", 10, p.dim))
-                .child(div().flex_1().min_w(0).truncate().child(issue.project)),
-            ),
+          .when(issue.priority === 1 || issue.priority === 2, (el) =>
+            el.child(icon(priorityIconName(issue.priority), 10.5, p.priorityColor(issue.priority, rowSurface))),
           )
-          .when(!issue.project || this.groupBy === "project", (e) => e.child(div().flex_1()))
-          .when(Boolean(issue.children?.length), (e) =>
-            e.child(
-              h_flex()
-                .flex_none()
-                .gap(2.5)
-                .items_center()
-                .child(icon("git-branch", 10, p.dim))
-                .child(div().child(`${issue.children.length}`)),
-            ),
+          .child(div().flex_none().font_medium().text_color(p.accent).child(issue.identifier))
+          .when(Boolean(badge), (el) => el.child(badge))
+          .when(Boolean(livePill), (el) => el.child(livePill))
+          .child(
+            div().flex_1().min_w(0).truncate().text_color(p.dim)
+              .when(Boolean(issue.project) && this.groupBy !== "project", (el) => el.child(issue.project)),
           )
-          .child(div().flex_none().child(ago(issue.updatedAt))),
+          .child(
+            h_flex().w(64).h(20).flex_none().gap(2).items_center().justify_end()
+              .when(isHovered || isSelected, (el) =>
+                el
+                  .child(this.rowIconBtn(`ext-${issue.id}`, icon("external", 10.5, p.muted), "Open in Linear browser", (cx) => openUrl(issue.url, cx), p))
+                  .when(Boolean(issue.doneStateId), (actions) =>
+                    actions.child(
+                      this.rowIconBtn(
+                        `done-${issue.id}`,
+                        doneBusy ? icon("refresh", 10.5, p.warning).spin(900) : icon("check", 11, p.muted),
+                        "Mark Done",
+                        (cx) => this.completeIssue(issue, cx),
+                        p,
+                      ),
+                    ),
+                  )
+                  .when(!issue.doneStateId, (actions) => actions.child(div().size(20).flex_none()))
+                  .child(this.rowIconBtn(`agent-${issue.id}`, icon("bot", 10.5, p.muted), "Start agent in worktree", () => this.startAgent(issue), p)),
+              ),
+          ),
       );
   }
 
@@ -3055,14 +3140,11 @@ export default class Linear extends View {
 
     const wsKeys = this.knownWorkspaceKeys();
     const effectiveWs = resolveActiveWorkspace(this.ws, wsKeys) ?? "all";
-    const wsLabelFor = (wk) =>
-      this.metas?.[wk]?.label ?? this.labels?.[wk] ?? (wk === "personal" ? "Personal" : wk);
-    const wsIssueCounts = new Map();
-    for (const i of this.issues) {
-      if (i.ws) wsIssueCounts.set(i.ws, (wsIssueCounts.get(i.ws) ?? 0) + 1);
-    }
+    const workspaceOptions = workspacePickerOptions(wsKeys, this.issues, this.metas, this.labels, effectiveWs);
+    const activeWorkspace = workspaceOptions.find((option) => option.current);
+    const wsLabel = activeWorkspace?.label ?? "";
     const hasWs = effectiveWs !== "all";
-    const wsIssueCount = hasWs ? (wsIssueCounts.get(effectiveWs) ?? 0) : this.issues.length;
+    const wsIssueCount = hasWs ? (activeWorkspace?.count ?? 0) : this.issues.length;
     const wsTruncated = hasWs ? Boolean(this.metas?.[effectiveWs]?.issuesTruncated) : false;
     const wsError = hasWs ? (this.errorsByWs?.[effectiveWs] ?? null) : null;
     const listBannerError =
@@ -3084,7 +3166,7 @@ export default class Linear extends View {
       repoTeams: spaceScope.teams,
       repoProjects: spaceScope.projects,
     });
-    const dueCount = scopedBase.filter((i) => Boolean(i.dueDate)).length;
+    const counts = statusCounts(scopedBase);
     const { projects, ungroupedCount } = projectsForScope(this.issues, this.metas, {
       ws: effectiveWs,
       repoScope: effectiveRepoScope,
@@ -3135,21 +3217,19 @@ export default class Linear extends View {
     const clampedSelectedIdx =
       visibleFlat.length > 0 ? Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1) : 0;
 
-    const wsLabel = hasWs ? wsLabelFor(effectiveWs) : "";
-    const groupLabel = GROUP_MODES.find((g) => g.id === this.groupBy)?.label ?? "Flat";
-    const projLabel =
-      effectiveProject === "all"
-        ? "All projects"
-        : effectiveProject === "__none__"
-          ? "No project"
-          : effectiveProject;
+    const pickerOptions = {
+      workspace: workspaceOptions,
+      project: projectPickerOptions(projects, ungroupedCount, counts.all, effectiveWs, effectiveProject),
+    };
+    const activeProject = pickerOptions.project.find((option) => option.current);
+    const projLabel = activeProject?.label ?? (effectiveProject === "__none__" ? "No project" : effectiveProject);
 
     const root = v_flex()
       .id("linear")
       .size_full()
       .min_h(0)
       .track_focus(this.focusHandle)
-      .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, cx))
+      .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, pickerOptions, cx))
       .when(!bare, (el) => el.rounded(10).overflow_hidden().border_1().border_color(p.border))
       .bg(p.bg)
       .text_color(p.fg)
@@ -3165,7 +3245,7 @@ export default class Linear extends View {
     const listChildren = [];
     let flatCursor = 0;
     for (const grp of groups) {
-      if (flatCursor >= maxRows) break;
+      if (this.listPicker || flatCursor >= maxRows) break;
       const collapsed = Boolean(grp.label && this.collapsedGroups[grp.key]);
       if (grp.label) {
         const isStateGrp = grp.key.startsWith("state:");
@@ -3184,6 +3264,7 @@ export default class Linear extends View {
             .hover((s) => s.bg(p.hover))
             .on_click((_e, cx) => {
               this.collapsedGroups = { ...this.collapsedGroups, [grp.key]: !collapsed };
+              this.hoverRowId = null;
               this.savePrefs();
               cx.notify();
             })
@@ -3203,7 +3284,7 @@ export default class Linear extends View {
         }
       }
     }
-    if (totalUncappedRows > flatCursor) {
+    if (!this.listPicker && totalUncappedRows > flatCursor) {
       listChildren.push(
         h_flex()
           .id("linear-load-more")
@@ -3245,7 +3326,7 @@ export default class Linear extends View {
           .child(icon("linear", 14, p.accent))
           .child((bare ? div().font_medium() : div().font_semibold()).child("Linear"))
           .when(hasWs, (el) => {
-            const menuOn = this.wsMenuOpen && wsKeys.length > 1;
+            const menuOn = this.listPicker === "workspace" && wsKeys.length > 1;
             const wsBg = menuOn ? p.selected : p.tintBg(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
             const wsInk = menuOn ? p.ink(p.fg, p.selected) : p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
             const pill = h_flex()
@@ -3266,13 +3347,9 @@ export default class Linear extends View {
                 ? pill
                     .cursor_pointer()
                     .hover((s) => s.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
-                    .tooltip("Switch Linear workspace")
+                    .tooltip("Switch Linear workspace (w)")
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => {
-                      this.wsMenuOpen = !this.wsMenuOpen;
-                      this.projectMenuOpen = false;
-                      cx.notify();
-                    })
+                    .on_click((_e, cx) => this.toggleListPicker("workspace", pickerOptions.workspace, cx))
                     .child(icon("chevron-down", 10, wsInk))
                 : pill.tooltip(`Linear workspace: ${wsLabel}`),
             );
@@ -3334,12 +3411,11 @@ export default class Linear extends View {
               .gap(4)
               .items_center()
               .children(
-                STATUSES.map((s) => {
-                  const active = this.status === s.id;
-                  const label = s.id === "due" && dueCount > 0 ? `Due (${dueCount})` : s.label;
-                  const icColor = active ? p.accent : p.dim;
+                STATUSES.map((status, index) => {
+                  const active = this.status === status.id;
+                  const count = counts[status.id];
                   return h_flex()
-                    .id(`status-${s.id}`)
+                    .id(`status-${status.id}`)
                     .h(22)
                     .px(7)
                     .gap(4)
@@ -3348,20 +3424,14 @@ export default class Linear extends View {
                     .rounded(5)
                     .cursor_pointer()
                     .text_size(10.5)
-                    .bg(active ? p.selected : p.raised)
+                    .when(active, (el) => el.bg(p.selected))
                     .text_color(active ? p.fg : p.muted)
                     .hover((st) => st.bg(p.hover))
+                    .tooltip(`Show ${status.label} (${index + 1})`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => {
-                      this.status = s.id;
-                      this.selectedIdx = 0;
-                      this.wsMenuOpen = false;
-                      this.projectMenuOpen = false;
-                      this.savePrefs();
-                      cx.notify();
-                    })
-                    .child(icon(s.icon, 10.5, icColor))
-                    .child(label);
+                    .on_click((_e, cx) => this.setListStatus(status.id, cx))
+                    .child(status.label)
+                    .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}`)));
                 }),
               ),
           )
@@ -3369,6 +3439,91 @@ export default class Linear extends View {
             h_flex()
               .gap(5)
               .items_center()
+              .child(
+                h_flex()
+                  .id("project-filter-btn")
+                  .h(22)
+                  .px(7)
+                  .gap(4.5)
+                  .flex_1()
+                  .min_w(0)
+                  .items_center()
+                  .rounded(5)
+                  .cursor_pointer()
+                  .bg(effectiveProject !== "all" || this.listPicker === "project" ? p.selected : p.raised)
+                  .text_size(10)
+                  .text_color(effectiveProject !== "all" ? p.fg : p.muted)
+                  .hover((s) => s.bg(p.hover))
+                  .tooltip(wsLabel ? `Filter by Linear Project in ${wsLabel} (p)` : "Filter by Linear Project (p)")
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .on_click((_e, cx) => this.toggleListPicker("project", pickerOptions.project, cx))
+                  .child(icon("folder", 11, effectiveProject !== "all" ? p.accent : p.dim))
+                  .child(div().flex_1().min_w(0).truncate().child(projLabel))
+                  .child(icon("chevron-down", 11, p.dim)),
+              )
+              .child(
+                h_flex().id("group-control").flex_none().items_center().rounded(5).bg(p.raised).p(1)
+                  .children(GROUP_MODES.map((group) =>
+                    h_flex()
+                      .id(`group-${group.id}`)
+                      .h(20)
+                      .px(6)
+                      .items_center()
+                      .rounded(4)
+                      .cursor_pointer()
+                      .text_size(10)
+                      .text_color(this.groupBy === group.id ? p.fg : p.muted)
+                      .when(this.groupBy === group.id, (el) => el.bg(p.selected))
+                      .hover((st) => st.bg(p.hover))
+                      .tooltip(`Group: ${group.label} (g to cycle)`)
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click((_e, cx) => this.setGroupBy(group.id, cx))
+                      .child(group.label),
+                  )),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .h(27)
+                  .px(8.5)
+                  .gap(6)
+                  .items_center()
+                  .rounded(7)
+                  .border_1()
+                  .border_color(p.border)
+                  .bg(p.input)
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .child(icon("search", 12.5, this.text.trim() ? p.accent : p.dim))
+                  .child(div().flex_1().min_w(0).h_full().child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(p.fg)))
+                  .when(Boolean(this.text), (el) =>
+                    el.child(
+                      div()
+                        .id("clear-search")
+                        .size(18)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(4)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(p.hover))
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                        .on_click((_e, cx) => {
+                          this.searchInput.set_value("");
+                          this.text = "";
+                          this.listPicker = null;
+                          cx.notify();
+                        })
+                        .child(icon("x", 11, p.muted)),
+                    ),
+                  ),
+              )
               .when(hasSpaceMatch, (el) => {
                 const spaceOn = effectiveRepoScope === "space";
                 const spBg = spaceOn ? p.tintBg(p.accentRaw) : p.raised;
@@ -3381,6 +3536,7 @@ export default class Linear extends View {
                     .px(7)
                     .gap(4)
                     .flex_none()
+                    .max_w(120)
                     .items_center()
                     .rounded(5)
                     .cursor_pointer()
@@ -3397,253 +3553,17 @@ export default class Linear extends View {
                     .on_click((_e, cx) => {
                       this.repoScope = this.repoScope === "space" ? "all" : "space";
                       this.selectedIdx = 0;
-                      this.wsMenuOpen = false;
-                      this.projectMenuOpen = false;
+                      this.listPicker = null;
+                      this.hoverRowId = null;
+                      this.listScroll.scroll_to_item(0);
                       this.savePrefs();
                       this.publishBus();
                       cx.notify();
                     })
                     .child(icon("git-branch", 10.5, spaceOn ? spInk : p.dim))
-                    .child(spaceOn ? `This space · ${spaceScope.label}` : "This space"),
+                    .child(div().min_w(0).truncate().child(spaceOn ? `This space · ${spaceScope.label}` : "This space")),
                 );
-              })
-              .child(
-                h_flex()
-                  .id("project-filter-btn")
-                  .h(22)
-                  .px(7)
-                  .gap(4.5)
-                  .flex_1()
-                  .min_w(0)
-                  .items_center()
-                  .rounded(5)
-                  .cursor_pointer()
-                  .bg(effectiveProject !== "all" || this.projectMenuOpen ? p.selected : p.raised)
-                  .text_size(10)
-                  .text_color(effectiveProject !== "all" ? p.fg : p.muted)
-                  .hover((s) => s.bg(p.hover))
-                  .tooltip(wsLabel ? `Filter by Linear Project in ${wsLabel}` : "Filter by Linear Project")
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_e, cx) => {
-                    this.projectMenuOpen = !this.projectMenuOpen;
-                    this.wsMenuOpen = false;
-                    cx.notify();
-                  })
-                  .child(icon("folder", 11, effectiveProject !== "all" ? p.accent : p.dim))
-                  .child(div().flex_1().min_w(0).truncate().child(projLabel))
-                  .child(icon("chevron-down", 11, p.dim)),
-              )
-              .child(
-                h_flex()
-                  .id("group-toggle")
-                  .h(22)
-                  .px(7)
-                  .gap(4)
-                  .flex_none()
-                  .items_center()
-                  .rounded(5)
-                  .cursor_pointer()
-                  .bg(this.groupBy !== "none" ? p.selected : p.raised)
-                  .text_size(10)
-                  .text_color(this.groupBy !== "none" ? p.fg : p.muted)
-                  .tooltip("Cycle grouping: Flat / Project / State (g)")
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_e, cx) => this.cycleGroupBy(cx))
-                  .child(icon("group", 11, this.groupBy !== "none" ? p.accent : p.dim))
-                  .child(groupLabel),
-              ),
-          )
-          .when(this.wsMenuOpen && wsKeys.length > 1, (el) =>
-            el.child(
-              div()
-                .h(Math.min(144, wsKeys.length * 24 + 8))
-                .w_full()
-                .relative()
-                .rounded(7)
-                .border_1()
-                .border_color(p.border)
-                .bg(p.raised)
-                .child(
-                  v_flex()
-                    .id("linear-ws-menu")
-                    .absolute()
-                    .inset_0()
-                    .overflow_y_scroll()
-                    .track_scroll(this.wsScroll)
-                    .p(4)
-                    .gap(1)
-                    .children(
-                      wsKeys.map((wk) => {
-                        const active = wk === effectiveWs;
-                        const rowBg = active ? p.selected : p.raised;
-                        return h_flex()
-                          .id(`ws-opt-${wk}`)
-                          .h(23)
-                          .px(7)
-                          .gap(5)
-                          .items_center()
-                          .rounded(5)
-                          .cursor_pointer()
-                          .text_size(10.5)
-                          .bg(rowBg)
-                          .text_color(p.ink(active ? p.fg : p.muted, rowBg))
-                          .hover((s) => s.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
-                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                          .on_click((_e, cx) => this.selectWorkspace(wk, cx))
-                          .child(icon("layers", 10.5, p.ink(active ? p.accent : p.dim, rowBg)))
-                          .child(div().flex_1().min_w(0).truncate().child(wsLabelFor(wk)))
-                          .child(
-                            div()
-                              .text_size(10)
-                              .text_color(p.ink(p.dim, rowBg))
-                              .child(`${wsIssueCounts.get(wk) ?? 0}${this.metas?.[wk]?.issuesTruncated ? "+" : ""}`),
-                          );
-                      }),
-                    ),
-                )
-                .child(Scrollbar.vertical("linear-ws-menu").absolute().inset_0()),
-            ),
-          )
-          .when(this.projectMenuOpen, (el) =>
-            el.child(
-              div()
-                .h(Math.min(168, (projects.length + 1 + (ungroupedCount > 0 ? 1 : 0)) * 24 + 8))
-                .w_full()
-                .relative()
-                .rounded(7)
-                .border_1()
-                .border_color(p.border)
-                .bg(p.raised)
-                .child(
-                  v_flex()
-                    .id("linear-proj-menu")
-                    .absolute()
-                    .inset_0()
-                    .overflow_y_scroll()
-                    .track_scroll(this.projectScroll)
-                    .p(4)
-                    .gap(1)
-                    .child(
-                      h_flex()
-                        .id("pf-all")
-                        .h(23)
-                        .px(7)
-                        .gap(5)
-                        .items_center()
-                        .rounded(5)
-                        .cursor_pointer()
-                        .text_size(10.5)
-                        .bg(effectiveProject === "all" ? p.selected : p.raised)
-                        .hover((s) => s.bg(p.hover))
-                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                        .on_click((_e, cx) => {
-                          this.project = "all";
-                          this.projectMenuOpen = false;
-                          this.selectedIdx = 0;
-                          cx.notify();
-                        })
-                        .child(icon("layers", 10.5, p.dim))
-                        .child(div().flex_1().child("All projects"))
-                        .child(div().text_size(10).text_color(p.dim).child(`${scopedBase.length}`)),
-                    )
-                    .when(ungroupedCount > 0, (uEl) =>
-                      uEl.child(
-                        h_flex()
-                          .id("pf-none")
-                          .h(23)
-                          .px(7)
-                          .gap(5)
-                          .items_center()
-                          .rounded(5)
-                          .cursor_pointer()
-                          .text_size(10.5)
-                          .bg(effectiveProject === "__none__" ? p.selected : p.raised)
-                          .hover((s) => s.bg(p.hover))
-                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                          .on_click((_e, cx) => {
-                            this.project = "__none__";
-                            this.projectMenuOpen = false;
-                            this.selectedIdx = 0;
-                            cx.notify();
-                          })
-                          .child(icon("x", 10.5, p.dim))
-                          .child(div().flex_1().child("No project"))
-                          .child(div().text_size(10).text_color(p.dim).child(`${ungroupedCount}`)),
-                      ),
-                    )
-                    .children(
-                      projects.map((proj, i) =>
-                        h_flex()
-                          .id(`pf-item-${effectiveWs}-${i}`)
-                          .h(23)
-                          .px(7)
-                          .gap(5)
-                          .items_center()
-                          .rounded(5)
-                          .cursor_pointer()
-                          .text_size(10.5)
-                          .bg(effectiveProject === proj.name ? p.selected : p.raised)
-                          .hover((s) => s.bg(p.hover))
-                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                          .on_click((_e, cx) => {
-                            this.project = proj.name;
-                            this.projectMenuOpen = false;
-                            this.selectedIdx = 0;
-                            cx.notify();
-                          })
-                          .child(icon("folder", 10.5, p.muted))
-                          .child(div().flex_1().min_w(0).truncate().child(proj.name))
-                          .child(div().text_size(10).text_color(p.dim).child(`${proj.count}`)),
-                      ),
-                    ),
-                )
-                .child(Scrollbar.vertical("linear-proj-menu").absolute().inset_0()),
-            ),
-          )
-          .child(
-            h_flex()
-              .w_full()
-              .h(27)
-              .px(8.5)
-              .gap(6)
-              .items_center()
-              .rounded(7)
-              .border_1()
-              .border_color(p.border)
-              .bg(p.input)
-              .on_mouse_down("left", (_e, cx) => {
-                cx.stop_propagation();
-                if (this.wsMenuOpen || this.projectMenuOpen) {
-                  this.wsMenuOpen = false;
-                  this.projectMenuOpen = false;
-                  cx.notify();
-                }
-              })
-              .child(icon("search", 12.5, this.text.trim() ? p.accent : p.dim))
-              .child(div().flex_1().h_full().child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(p.fg)))
-              .when(Boolean(this.text), (el) =>
-                el.child(
-                  div()
-                    .id("clear-search")
-                    .size(18)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(4)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(p.hover))
-                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => {
-                      this.searchInput.set_value("");
-                      this.text = "";
-                      this.wsMenuOpen = false;
-                      this.projectMenuOpen = false;
-                      cx.notify();
-                    })
-                    .child(icon("x", 11, p.muted)),
-                ),
-              ),
+              }),
           ),
       )
       .when(Boolean(listBannerError), (el) =>
@@ -3665,7 +3585,7 @@ export default class Linear extends View {
         ),
       )
       .child(
-        div()
+        this.listPicker ? this.renderListPicker(this.listPicker, pickerOptions[this.listPicker], p) : div()
           .flex_1()
           .min_h(0)
           .relative()
@@ -3723,8 +3643,7 @@ export default class Linear extends View {
                               this.repoScope = "all";
                               this.text = "";
                               this.rowLimit = 200;
-                              this.wsMenuOpen = false;
-                              this.projectMenuOpen = false;
+                              this.listPicker = null;
                               this.searchInput.set_value("");
                               this.selectedIdx = 0;
                               this.savePrefs();

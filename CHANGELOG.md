@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — 2026-12-11
+
+- Linear list controls now show scoped status counts and direct Flat, Project, and State grouping. Workspace and project pickers replace the issue rows while open, keeping the controls in place.
+- Added keyboard shortcuts for status tabs, pickers, search, opening an issue in the browser, and starting an agent.
+- Issue rows use two lines with a state symbol and compact actions shown on hover or selection. In Progress uses green, In Review uses cyan, and Done uses blue.
+
 ## 0.2.0 — 2026-12-10
 
 - Single-workspace header & project scoping (`mods/linear`, `mods/linear/model.js`, `SPEC.md`, `RECIPE.md`): show the active workspace pill alongside its issue count in the header and scope the project filter and `scopeForFolder` repo/project mappings strictly to the active workspace instead of a mixed "All orgs" view (`verified`: `46/46` tests, `herdr-app check`).

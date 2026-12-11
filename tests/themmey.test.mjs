@@ -96,6 +96,14 @@ test("themmeyPalette enforces WCAG contrast and avoids pure #000/#fff across Dar
     assert.ok(contrast(p.bg, p.stateColor("started", "In Progress")) >= ROLE_CONTRAST);
     assert.ok(contrast(p.bg, p.stateColor("started", "In Review")) >= ROLE_CONTRAST);
     assert.ok(contrast(p.bg, p.stateColor("completed", "Done")) >= ROLE_CONTRAST);
+    for (const surface of [p.bg, p.hover, p.selected]) {
+      assert.equal(p.stateColor("started", "In Progress", surface), p.success);
+      assert.equal(p.stateColor("completed", "Done", surface), p.info);
+    }
+    const customSurface = "#767676";
+    assert.equal(p.stateColor("started", "In Progress", customSurface), readableOn(customSurface, rawTheme.ansi2, ROLE_CONTRAST));
+    assert.equal(p.stateColor("started", "In Review", customSurface), readableOn(customSurface, rawTheme.ansi6, ROLE_CONTRAST));
+    assert.equal(p.stateColor("completed", "Done", customSurface), readableOn(customSurface, rawTheme.ansi4, ROLE_CONTRAST));
 
     // Tinted pills maintain >=4.5:1 between tintInk and tintBg
     for (const sem of [p.accentRaw, p.danger, p.warning, p.success]) {

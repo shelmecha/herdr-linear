@@ -105,6 +105,12 @@ function makeEl(tag, extra = {}) {
           return proxy;
         };
       }
+      if (prop === "on_hover") {
+        return (fn) => {
+          target._onHover = fn;
+          return proxy;
+        };
+      }
       if (prop === "hover") {
         return (fn) => {
           if (typeof fn === "function") fn(makeEl("hover"));
@@ -159,8 +165,12 @@ class MockInputState {
     this._value = String(v ?? "");
   }
   set_auto_grow() {}
+  focus() {
+    this.emit("focus");
+  }
   blur() {
     this.blurred = true;
+    this.emit("blur");
   }
   release() {
     this.released = true;
@@ -715,9 +725,8 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   // Switch status to "all" so all 3 personal / 2 work issues appear in list
   inst.status = "all";
   let tree = inst.render(cx);
-  let text = collectText(tree).join(" | ");
   assert.equal(inst.ws, "personal");
-  assert.match(text, /Due \(1\)/);
+  assert.deepEqual(collectText(findById(tree, "status-due")), ["Due", "1"]);
   assert.ok(findById(tree, "issue-p-1"));
   assert.ok(findById(tree, "issue-p-3"));
   assert.equal(findById(tree, "issue-c-1"), null);
@@ -728,22 +737,20 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   // Open project menu on personal -> must list Core & Empty Personal, never Acme Roadmap
   clickNode(tree, "project-filter-btn", cx);
   tree = inst.render(cx);
-  const persProjMenu = collectText(findById(tree, "linear-proj-menu")).join(" | ");
+  const persProjMenu = collectText(findById(tree, "linear-list-picker")).join(" | ");
   assert.match(persProjMenu, /Core/);
   assert.match(persProjMenu, /Empty Personal/);
   assert.doesNotMatch(persProjMenu, /Acme Roadmap/);
 
-  // Open workspace menu (clicking ws-toggle closes projectMenuOpen), then switch to work via ws-opt-work
+  // Open workspace menu (clicking ws-toggle replaces the project picker), then switch to work via ws-opt-work
   clickNode(tree, "ws-toggle", cx);
-  assert.equal(inst.wsMenuOpen, true);
-  assert.equal(inst.projectMenuOpen, false);
+  assert.equal(inst.listPicker, "workspace");
   tree = inst.render(cx);
   assert.ok(findById(tree, "ws-opt-work"), "wsMenu should use workspace-qualified id ws-opt-work");
   clickNode(tree, "ws-opt-work", cx);
 
   assert.equal(inst.ws, "work");
-  assert.equal(inst.wsMenuOpen, false);
-  assert.equal(inst.projectMenuOpen, false);
+  assert.equal(inst.listPicker, null);
   assert.equal(inst.project, "all");
   assert.equal(inst.selectedIdx, 0);
   assert.equal(inst.rowLimit, 200);
@@ -752,8 +759,7 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
 
   // Render work: count = 2, Due (2), only ACME issues, zero personal leakage
   tree = inst.render(cx);
-  text = collectText(tree).join(" | ");
-  assert.match(text, /Due \(2\)/);
+  assert.deepEqual(collectText(findById(tree, "status-due")), ["Due", "2"]);
   assert.ok(collectText(tree).includes("2"));
   assert.ok(findById(tree, "issue-c-1"));
   assert.ok(findById(tree, "issue-c-2"));
@@ -762,7 +768,7 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   // Project menu on work must list Acme Roadmap (workspace-qualified pf-item-work-*), never Core
   clickNode(tree, "project-filter-btn", cx);
   tree = inst.render(cx);
-  const workProjMenu = collectText(findById(tree, "linear-proj-menu")).join(" | ");
+  const workProjMenu = collectText(findById(tree, "linear-list-picker")).join(" | ");
   assert.match(workProjMenu, /Acme Roadmap/);
   assert.doesNotMatch(workProjMenu, /Core/);
   assert.doesNotMatch(workProjMenu, /Empty Personal/);
@@ -772,8 +778,7 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
 
   // Clicking status chip closes open project/ws menu
   clickNode(tree, "status-todo", cx);
-  assert.equal(inst.projectMenuOpen, false);
-  assert.equal(inst.wsMenuOpen, false);
+  assert.equal(inst.listPicker, null);
 
   // Repeated switch back to personal -> work -> personal
   inst.status = "all";
@@ -795,6 +800,100 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   tree = inst.render(cx);
   assert.ok(findById(tree, "issue-c-1"));
   assert.equal(findById(tree, "issue-p-1"), null);
+});
+
+test("Linear list connects shortcuts and picker navigation without acting on hidden rows", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
+  press("1");
+  assert.equal(inst.status, "all");
+  assert.equal(findById(inst.render(cx), "status-todo")._tooltip, "Show Todo (3)");
+  press("p");
+  const pickerTree = inst.render(cx);
+  assert.ok(findById(pickerTree, "linear-list-picker"));
+  assert.equal(findById(pickerTree, "linear-list"), null);
+  assert.ok(findById(pickerTree, "group-control"));
+  for (const key of ["n", "b", "3", "o", "a"]) press(key);
+  assert.equal(inst.mode, "list");
+  assert.equal(inst.status, "all");
+  assert.equal(activeHarness.openOverlays.length, 0);
+  assert.equal(activeHarness.openedUrls.length, 0);
+  press("j");
+  assert.equal(inst.pickerScroll.scrollToItemCalls.at(-1), 1);
+  assert.equal(inst.selectedIdx, 0);
+  press("enter");
+  assert.equal(inst.project, "__none__");
+  assert.equal(inst.listPicker, null);
+  press("w");
+  press("down");
+  press("enter");
+  assert.equal(inst.ws, "work");
+  press("p");
+  press("escape");
+  assert.ok(findById(inst.render(cx), "linear-list"));
+  clickNode(inst.render(cx), "group-state", cx);
+  assert.equal(inst.groupBy, "state");
+  press("g");
+  assert.equal(inst.groupBy, "none");
+
+  press("o");
+  assert.equal(activeHarness.openedUrls.length, 1);
+  const launched = [];
+  inst.startAgent = (issue) => launched.push(issue.id);
+  press("a");
+  assert.equal(launched.length, 1);
+
+  press("/");
+  assert.ok(inst.focusedInputs.has("search"));
+  inst.searchInput.set_value("keep my query");
+  inst.searchInput.emit("change", null, cx);
+  press("3");
+  assert.equal(inst.status, "all");
+  press("escape");
+  assert.equal(inst.focusedInputs.has("search"), false);
+  assert.equal(inst.text, "keep my query");
+});
+
+test("Linear renders row actions on selection or hover and keeps hover ownership across row transitions", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  inst.status = "all";
+  let tree = inst.render(cx);
+  const rows = findAll(tree, (el) => el._id?.startsWith("issue-"));
+  assert.equal(rows.length, 3);
+  const [first, second, third] = rows;
+  const actionId = (row) => row._id.replace(/^issue-/, "agent-");
+  assert.ok(findById(tree, actionId(first)));
+  assert.equal(findById(tree, actionId(second)), null);
+  const issue = inst.issues.find((item) => second._id === `issue-${item.id}`);
+  assert.equal(findById(second, `st-ico-${issue.id}`)._tooltip, issue.state);
+  assert.equal(second._children.length, 2);
+  const beforeHover = cx.notifyCount;
+  second._onHover(true, cx);
+  second._onHover(true, cx);
+  assert.equal(cx.notifyCount, beforeHover + 1);
+  tree = inst.render(cx);
+  assert.ok(findById(tree, actionId(second)));
+  third._onHover(true, cx);
+  second._onHover(false, cx);
+  tree = inst.render(cx);
+  assert.ok(findById(tree, actionId(third)));
+  assert.equal(findById(tree, actionId(second)), null);
+  third._onHover(false, cx);
+  assert.equal(findById(inst.render(cx), actionId(third)), null);
 });
 
 test("LinearBoard (live-backed) syncs two-way with Linear bus across repeated switches and clears expanded card / column scrolls", async () => {
@@ -978,12 +1077,12 @@ test("Second Linear instance mount seeds from live bus.owner without clobbering 
   // 3. Docked switches to personal -> overlay adopts via busListener & resets ephemeral state
   overlay.project = "Acme Roadmap";
   overlay.selectedIdx = 4;
-  overlay.wsMenuOpen = true;
+  overlay.listPicker = "workspace";
   docked.selectWorkspace("personal", dcx);
   assert.equal(overlay.ws, "personal");
   assert.equal(overlay.project, "all");
   assert.equal(overlay.selectedIdx, 0);
-  assert.equal(overlay.wsMenuOpen, false);
+  assert.equal(overlay.listPicker, null);
 
   // 4. Switch overlay to work, then close overlay -> bus.ws stays "work"
   overlay.selectWorkspace("work", ocx);
