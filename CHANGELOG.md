@@ -4,6 +4,7 @@
 
 - Issue detail shows only the workspace and team below the title. The branch icon beside **Open in Linear browser** copies the branch name.
 - Collapse individual comments into one-line previews, or click **Comments** or press `c` to hide all comment cards. The composer stays visible, and Herdr remembers the section setting.
+- Comment headers show the author's first name. Two authors who share a first name keep their full names.
 
 ## 0.3.0 — 2026-12-11
 

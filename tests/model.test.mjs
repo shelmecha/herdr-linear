@@ -35,6 +35,7 @@ import {
   pruneReminders,
   reconcileRefreshedIssues,
   dueInfo,
+  commentAuthorLabels,
   commentPreview,
   urgentIssues,
   buildDailyToastPayload,
@@ -52,6 +53,25 @@ import {
   matchLiveHerdrTargets,
   formatTerminalBrief,
 } from "../mods/linear/model.js";
+
+test("commentAuthorLabels shortens to first names and keeps full names on a clash", () => {
+  const labels = commentAuthorLabels([
+    { author: "Shelvi Mae Alferez" },
+    { author: "  Dave   Smith " },
+    { author: "Shelvi Mae Alferez" },
+    { author: "Unknown" },
+    { author: null },
+  ]);
+  assert.equal(labels.get("Shelvi Mae Alferez"), "Shelvi");
+  assert.equal(labels.get("Dave   Smith"), "Dave");
+  assert.equal(labels.get("Unknown"), "Unknown");
+  assert.equal(labels.size, 3);
+  const clash = commentAuthorLabels([{ author: "Alex Reyes" }, { author: "Alex Tan" }, { author: "Bo Li" }]);
+  assert.equal(clash.get("Alex Reyes"), "Alex Reyes");
+  assert.equal(clash.get("Alex Tan"), "Alex Tan");
+  assert.equal(clash.get("Bo Li"), "Bo");
+  assert.equal(commentAuthorLabels().size, 0);
+});
 
 test("commentPreview flattens Markdown to plain text", () => {
   const body = "## Updates\r\n\r\n> **Fixed *today*** [the link](https://example.com/a_(b))\n- [x] `foo_bar`\n~~old~~";

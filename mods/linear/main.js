@@ -74,6 +74,7 @@ import {
   shortDate,
   dueInfo,
   ago,
+  commentAuthorLabels,
   commentPreview,
   urgentIssues,
   buildDailyToastPayload,
@@ -2090,6 +2091,7 @@ export default class Linear extends View {
 
   renderDetail(issue, liveMatch, p, bare) {
     const meta = this.metas?.[issue.ws];
+    const authorLabels = commentAuthorLabels(this.detailComments.slice(-100));
     const teamMeta = meta?.teams?.find((tm) => tm.id === issue.teamId || tm.key === issue.team) ?? null;
     const states = teamMeta?.states ?? [];
     const projects = meta?.projects ?? [];
@@ -2633,7 +2635,7 @@ export default class Linear extends View {
                             .child(
                               div().min_w(0).truncate().text_size(10.5).font_medium().text_color(p.fg)
                                 .when(collapsed, (author) => author.max_w(120))
-                                .child(c.author),
+                                .child(authorLabels.get(String(c.author ?? "").trim()) ?? c.author),
                             )
                             .child(
                               div().flex_1().min_w(0).truncate().text_size(10.5).text_color(p.ink(p.dim, p.raised))

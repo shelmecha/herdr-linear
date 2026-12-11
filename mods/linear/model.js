@@ -303,6 +303,17 @@ export function commentPreview(body, max = 80) {
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join("").trimEnd()}…`;
 }
 
+// Short author labels for comment headers: first name only. Two different
+// authors that share a first name keep their full names, so a thread stays
+// unambiguous. Keys are the full names found on the comments.
+export function commentAuthorLabels(comments = []) {
+  const first = (name) => String(name ?? "").trim().split(/\s+/)[0] ?? "";
+  const names = [...new Set(comments.map((c) => String(c?.author ?? "").trim()).filter(Boolean))];
+  const counts = new Map();
+  for (const name of names) counts.set(first(name), (counts.get(first(name)) ?? 0) + 1);
+  return new Map(names.map((name) => [name, counts.get(first(name)) > 1 ? name : first(name)]));
+}
+
 export function urgentIssues(issues = [], today = todayIso()) {
   return issues
     .filter((i) => Boolean(i.dueDate) && i.dueDate <= today)
