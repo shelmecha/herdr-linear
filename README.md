@@ -134,7 +134,7 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 |---|---|
 | **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, urgent or high priority, due date, live agent, and project when applicable. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
 | **List filters and grouping** | Status tabs show counts for the workspace and space scope. Select Flat, Project, or State directly. The workspace and project pickers use the list area, so the controls stay in place. |
-| **Issue inspector and threaded comments** | Read Markdown descriptions, related issues, and comments. Click a comment header for a one-line preview or click **Comments** to hide all cards and reach the composer. Herdr remembers the section setting. Update **State**, **Priority**, **Project**, and **Due Date** inline. `↗` opens Linear Web, and the branch icon beside it copies the branch name. |
+| **Issue inspector and threaded comments** | Read Markdown descriptions, related issues, and comments. Click a comment header for a one-line preview or click **Comments** to hide all cards and reach the composer. Herdr remembers the section setting. The title metadata shows workspace, team, project, and milestone. Update **State**, **Priority**, and **Due Date** in one row. The header folder icon opens the project and milestone pane. `↗` opens Linear Web, and the branch icon copies the branch name. |
 | **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules an `issueReminder` for `09:00` local time on that date (only when that time is more than one minute ahead), updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
 | **`+ New Issue` composer (`n`)** | Create issues with Markdown descriptions, team / state / priority / project pickers, due reminders, and `Assign to me`. |
 | **Live branch and running-agent detection** | An issue that matches an open Herdr branch or tab shows a live `● Working` spinner or a `● Tab` pill. A click focuses that running space or tab and does not start a duplicate worktree. |
@@ -158,7 +158,7 @@ Linear has **no concept of git repositories**. It organizes cloud issues by **Wo
 
 ## Keyboard shortcuts
 
-List shortcuts and the detail `c` shortcut work when no text input has focus.
+List shortcuts and the detail `p` and `c` shortcuts work when no text input has focus.
 
 | Key | Action |
 |---|---|
@@ -166,7 +166,8 @@ List shortcuts and the detail `c` shortcut work when no text input has focus.
 | `Enter` | Open the highlighted issue, or choose the highlighted picker option |
 | `Esc` | Blur search and keep the query, close a picker, go back to the issue list, or close the overlay |
 | `1`–`5` | Show All, Due, Todo, Active, or Backlog |
-| `p` / `w` | Toggle the project / workspace picker. Workspace switching requires multiple workspaces. |
+| `p` | Toggle the project filter in the list or the project and milestone pane in issue detail. |
+| `w` | Toggle the workspace picker in the list when multiple workspaces are available. |
 | `/` | Focus search |
 | `o` | Open the highlighted issue in the browser |
 | `a` | Start an agent for the highlighted issue |

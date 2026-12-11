@@ -69,6 +69,7 @@ export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
       id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
       assignee { id isMe name }
       project { id name }
+      projectMilestone { id name }
       parent { id identifier title url }
       children(first: 12) { nodes { id identifier title url state { name type color } } }
       state { id name type color }
@@ -81,6 +82,8 @@ export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
 export const ISSUE_DETAIL_QUERY = `query IssueDetail($id: String!, $commentsAfter: String) {
   issue(id: $id) {
     id updatedAt description dueDate snoozedUntilAt
+    project { id name }
+    projectMilestone { id name }
     comments(first: 50, after: $commentsAfter) {
       pageInfo { hasNextPage endCursor }
       nodes { id body createdAt user { id name } }
@@ -97,6 +100,15 @@ export const ISSUE_COMMENTS_PAGE_QUERY = `query IssueCommentsPage($id: String!, 
   }
 }`;
 
+export const PROJECT_MILESTONES_QUERY = `query ProjectMilestones($id: String!, $after: String) {
+  project(id: $id) {
+    projectMilestones(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id name targetDate sortOrder }
+    }
+  }
+}`;
+
 export const UPDATE_ISSUE_MUTATION = `mutation UpdateIssue($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) {
     success
@@ -104,6 +116,7 @@ export const UPDATE_ISSUE_MUTATION = `mutation UpdateIssue($id: String!, $input:
       id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
       assignee { id isMe name }
       project { id name }
+      projectMilestone { id name }
       parent { id identifier title url }
       children(first: 12) { nodes { id identifier title url state { name type color } } }
       state { id name type color }
@@ -437,6 +450,8 @@ export function normalizeIssueNode(n, wsKey = "personal", meta = null) {
     assigneeName: n.assignee?.name ?? null,
     projectId: n.project?.id ?? null,
     project: n.project?.name ?? null,
+    milestoneId: n.projectMilestone?.id ?? null,
+    milestone: n.projectMilestone?.name ?? null,
     parent:
       n.parent && typeof n.parent === "object" && n.parent.id
         ? { id: n.parent.id, identifier: n.parent.identifier ?? "", title: n.parent.title ?? "", url: n.parent.url ?? "" }
@@ -498,6 +513,10 @@ export function parseIssueComments(json, extraCommentNodes = []) {
     description: issue.description ?? null,
     dueDate: issue.dueDate ?? null,
     snoozedUntilAt: issue.snoozedUntilAt ?? null,
+    projectId: issue.project?.id ?? null,
+    project: issue.project?.name ?? null,
+    milestoneId: issue.projectMilestone?.id ?? null,
+    milestone: issue.projectMilestone?.name ?? null,
     comments,
   };
 }
@@ -683,6 +702,21 @@ export async function fetchIssueDetail(apiKey, issueId, fetchImpl = fetch, sched
   return parseIssueComments(first, extraComments);
 }
 
+export async function fetchProjectMilestones(apiKey, projectId, fetchImpl = fetch, scheduleTimeout = null) {
+  const milestones = [];
+  let after = null;
+  do {
+    const json = await graphqlRequest(
+      apiKey, PROJECT_MILESTONES_QUERY, { id: projectId, after }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout,
+    );
+    const connection = json?.data?.project?.projectMilestones;
+    if (!connection) throw new Error("Milestones unavailable");
+    milestones.push(...(connection.nodes ?? []).filter((node) => node?.id && node.name));
+    after = connection.pageInfo?.hasNextPage ? connection.pageInfo.endCursor : null;
+  } while (after);
+  return milestones;
+}
+
 export async function updateIssueFields(
   apiKey,
   issueId,
@@ -838,6 +872,8 @@ function sanitizeCachedIssue(i) {
     assigneeName: i.assigneeName ?? null,
     projectId: i.projectId ?? null,
     project: typeof i.project === "string" && i.project ? i.project : null,
+    milestoneId: i.milestoneId ?? null,
+    milestone: typeof i.milestone === "string" && i.milestone ? i.milestone : null,
     parent: i.parent && typeof i.parent === "object" ? i.parent : null,
     children: Array.isArray(i.children) ? i.children.filter((c) => Boolean(c && typeof c === "object")) : [],
     stateId: i.stateId ?? null,

@@ -264,6 +264,14 @@ export function shortDate(iso) {
   return `${m} ${Number(parts[2])}`;
 }
 
+export function sortMilestones(milestones) {
+  return [...milestones].sort((a, b) => (a.sortOrder ?? Infinity) - (b.sortOrder ?? Infinity));
+}
+
+export function shortTargetDate(date) {
+  return isValidIsoDate(date) ? shortDate(date) : "";
+}
+
 export function dueInfo(dueDate, today = todayIso()) {
   if (!dueDate) return null;
   if (dueDate < today) return { kind: "overdue", label: `Overdue · ${shortDate(dueDate)}` };

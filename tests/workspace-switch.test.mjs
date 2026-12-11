@@ -573,6 +573,7 @@ function makeGraphqlResponder(fixturesByKey, overrides = {}) {
     }
 
     if (query.includes("IssueDetail")) {
+      const issue = fx.issues.find((issue) => issue.id === body.variables?.id);
       return {
         ok: true,
         status: 200,
@@ -585,6 +586,8 @@ function makeGraphqlResponder(fixturesByKey, overrides = {}) {
                 description: "Detail body",
                 dueDate: null,
                 snoozedUntilAt: null,
+                project: issue?.project ?? null,
+                projectMilestone: issue?.projectMilestone ?? null,
                 comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
               },
             },
@@ -649,6 +652,192 @@ function mountView(Ctor, propsObj = {}) {
   trackedInstances.push(inst);
   return { inst, cx };
 }
+
+function graphqlResponse(payload) {
+  return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+}
+
+function milestoneResponse(nodes) {
+  return graphqlResponse({ data: { project: { projectMilestones: { nodes } } } });
+}
+
+async function mountProjectDetail(onRequest) {
+  const fx = makeWorkspaceFixtures();
+  fx.personal.issues[0].branchName = "app-101-branch";
+  fx.personal.issues[0].projectMilestone = { id: "phase-1", name: "Phase 1" };
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({ test_personal_key: fx.personal, test_work_key: fx.work }, {
+    onRequest: (_token, body) => onRequest?.(body, fx.personal),
+  });
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  return {
+    inst,
+    cx,
+    open: (id) => inst.openDetail(inst.issues.find((issue) => issue.id === id), cx),
+    render: () => inst.render(cx),
+    click: (id) => clickNode(inst.render(cx), id, cx),
+    key: (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx),
+  };
+}
+
+test("detail metadata, chips, and header keep project and due controls in place", async () => {
+  const view = await mountProjectDetail();
+  for (const [id, projectLabel, tooltip, precedingButton] of [
+    ["p-1", "Core › Phase 1", "Project: Core (p)", "detail-copy-branch"],
+    ["p-3", "Core", "Project: Core (p)", "detail-open"],
+    ["p-2", "No project", "Set project (p)", "detail-open"],
+  ]) {
+    view.open(id);
+    await flushTasks(activeHarness);
+    const tree = view.render();
+    const meta = findById(tree, "detail-meta");
+    assert.deepEqual(collectText(meta), ["Personal · App", projectLabel]);
+    assert.equal(findAll(meta, (node) => typeof node._onClick === "function").length, 0);
+    const chips = findById(tree, "detail-properties");
+    assert.deepEqual(chips._children.map((child) => child._id), ["pick-state", "pick-prio", "pick-due"]);
+    assert.equal(findById(tree, "pick-proj"), null);
+    const header = findAll(tree, (node) => node._children.some((child) => child?._id === "detail-project"))[0];
+    const buttonIndex = header._children.findIndex((child) => child._id === "detail-project");
+    assert.equal(header._children[buttonIndex - 1]._id, precedingButton);
+    assert.equal(header._children[buttonIndex]._tooltip, tooltip);
+  }
+});
+
+test("the detail project pane is a body overlay and responds to click, p, and Escape", async () => {
+  const view = await mountProjectDetail(({ query }) => query.includes("ProjectMilestones") && milestoneResponse([]));
+  view.open("p-1");
+  await flushTasks(activeHarness);
+  const inactiveBg = findById(view.render(), "detail-project")._bg;
+  view.click("pick-prio");
+  view.click("detail-project");
+  assert.equal(view.inst.detailPicker, "project");
+  let tree = view.render();
+  assert.notEqual(findById(tree, "detail-project")._bg, inactiveBg);
+  const body = findAll(tree, (node) => node._children.some((child) => child?._id === "linear-detail-scroll"))[0];
+  assert.ok(findById(body, "detail-project-pane"));
+  assert.ok(collectText(body).includes("Loading milestones…"));
+  view.key("c");
+  assert.equal(view.inst.commentsHidden, false);
+  view.key("escape");
+  assert.equal(view.inst.mode, "detail");
+  assert.equal(findById(view.render(), "detail-project-pane"), null);
+  view.key("p");
+  await flushTasks(activeHarness);
+  tree = view.render();
+  assert.ok(collectText(findById(tree, "detail-project-pane")).includes("No milestones"));
+  const catcher = findById(tree, "detail-project-catcher");
+  let stopped = 0;
+  const eventCx = { ...view.cx, stop_propagation: () => { stopped++; } };
+  catcher._onMouseDown({}, eventCx);
+  catcher._onClick({}, eventCx);
+  assert.equal(stopped, 2);
+  assert.equal(view.inst.detailPicker, null);
+  view.inst.commentInput.focus();
+  view.key("p");
+  assert.equal(view.inst.detailPicker, null);
+  view.inst.commentInput.blur();
+  view.key("p");
+  view.click("detail-project-close");
+  assert.equal(view.inst.detailPicker, null);
+});
+
+test("project and milestone picks update the detail optimistically and send the right mutation", async () => {
+  const inputs = [];
+  const oldProject = Promise.withResolvers();
+  const milestones = [
+    { id: "phase-3", name: "Phase 3", sortOrder: 3 },
+    { id: "phase-2", name: "Phase 2", targetDate: "2026-12-20", sortOrder: 2 },
+  ];
+  const view = await mountProjectDetail(({ query, variables }, fx) => {
+    if (query.includes("ProjectMilestones")) return variables.id === "pr-core" ? oldProject.promise : milestoneResponse(milestones);
+    if (!query.includes("mutation UpdateIssue")) return null;
+    const { input } = variables;
+    inputs.push(input);
+    const issue = fx.issues.find((item) => item.id === variables.id);
+    if (Object.hasOwn(input, "projectId")) issue.project = fx.projects.find((project) => project.id === input.projectId) ?? null;
+    issue.projectMilestone = milestones.find((milestone) => milestone.id === input.projectMilestoneId) ?? null;
+    return graphqlResponse({ data: { issueUpdate: { success: true, issue } } });
+  });
+  view.open("p-1");
+  await flushTasks(activeHarness);
+  view.key("p");
+  await new Promise((resolve) => setImmediate(resolve));
+  view.click("detail-project-pr-empty-pers");
+  assert.equal(view.inst.detailPicker, "project");
+  assert.equal(collectText(findById(view.render(), "detail-meta")).at(-1), "Empty Personal");
+  oldProject.resolve(milestoneResponse([{ id: "old-project", name: "Old project phase" }]));
+  await flushTasks(activeHarness);
+  assert.equal(view.inst.projectMilestones.has("personal:pr-core"), false);
+  let pane = findById(view.render(), "detail-project-pane");
+  assert.deepEqual(collectText(pane), ["Project", "No project", "Core", "Empty Personal", "No milestone", "Phase 2", "Dec 20", "Phase 3"]);
+  view.click("detail-milestone-phase-2");
+  assert.equal(view.inst.detailPicker, null);
+  assert.equal(collectText(findById(view.render(), "detail-meta")).at(-1), "Empty Personal › Phase 2");
+  await flushTasks(activeHarness);
+  view.key("p");
+  pane = findById(view.render(), "detail-project-pane");
+  assert.ok(findById(pane, "detail-milestone-phase-2")._bg);
+  view.click("detail-milestone-clear");
+  assert.equal(view.inst.detailPicker, null);
+  await flushTasks(activeHarness);
+  view.key("p");
+  view.click("detail-project-clear");
+  assert.equal(view.inst.detailPicker, null);
+  await flushTasks(activeHarness);
+  assert.equal(collectText(findById(view.render(), "detail-meta")).at(-1), "No project");
+  assert.deepEqual(inputs, [
+    { projectId: "pr-empty-pers", projectMilestoneId: null },
+    { projectMilestoneId: "phase-2" },
+    { projectMilestoneId: null },
+    { projectId: null, projectMilestoneId: null },
+  ]);
+});
+
+test("milestone fetches are lazy, ignore a superseded issue, and expire between pane openings", async (t) => {
+  const requests = [];
+  const view = await mountProjectDetail(({ query, variables }) => {
+    if (!query.includes("ProjectMilestones")) return null;
+    const request = Promise.withResolvers();
+    requests.push({ project: variables.id, resolve: request.resolve });
+    return request.promise;
+  });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  view.open("p-1");
+  await flushTasks(activeHarness);
+  assert.equal(requests.length, 0);
+  view.key("p");
+  view.key("p");
+  view.key("p");
+  await tick();
+  assert.deepEqual(requests.map(({ project }) => project), ["pr-core"]);
+  view.open("p-3");
+  view.key("p");
+  await tick();
+  assert.deepEqual(requests.map(({ project }) => project), ["pr-core", "pr-core"]);
+  requests[0].resolve(milestoneResponse([{ id: "stale", name: "Stale phase" }]));
+  await tick();
+  assert.equal(findById(view.render(), "detail-milestone-stale"), null);
+  assert.ok(collectText(view.render()).includes("Loading milestones…"));
+  requests[1].resolve(milestoneResponse([{ id: "active", name: "Active phase" }]));
+  await flushTasks(activeHarness);
+  assert.ok(findById(view.render(), "detail-milestone-active"));
+  view.key("p");
+  view.key("p");
+  await tick();
+  assert.equal(requests.length, 2);
+  const liveNow = Date.now();
+  t.mock.method(Date, "now", () => 61_000 + liveNow);
+  view.key("p");
+  view.key("p");
+  await tick();
+  assert.equal(requests.length, 3);
+  requests[2].resolve(graphqlResponse({ errors: [{ message: "Milestones unavailable for this project" }] }));
+  await flushTasks(activeHarness);
+  assert.ok(collectText(view.render()).includes("Milestones unavailable for this project"));
+  view.inst.selectWorkspace("work", view.cx);
+  assert.equal(view.inst.projectMilestones.size, 0);
+});
 
 before(async () => {
   origFetch = globalThis.fetch;

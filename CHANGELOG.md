@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 — 2026-12-11
+
+- Issue detail shows the project and optional milestone below the title, with State, Priority, and Due on one row.
+- The header folder button and `p` open a right-side project and milestone picker. Changing projects clears the previous milestone and keeps the pane open for the next selection.
+
 ## 0.3.1 — 2026-12-11
 
 - Issue detail shows only the workspace and team below the title. The branch icon beside **Open in Linear browser** copies the branch name.

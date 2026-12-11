@@ -21,7 +21,7 @@ herdr-linear/
 │   │   ├── model.js          # Pure filtering, grouping (none/project/state), due-date & reminder math, branch<->issue matching, Herdr live space/tab/pane matching
 │   │   ├── open.js           # Safe https-only URL opener (cx.open_url first, Windows rundll32, macOS open, Linux xdg-open)
 │   │   ├── themmey.js        # Pure O(1)-per-row WCAG >= 4.5:1 contrast & palette engine across all 167 `shelmecha/themmey` themes
-│   │   └── main.js           # Docked #panel + overlay View: List, Inline Issue Detail (with Markdown, state/priority/project/due+reminder pickers, threaded comments + post comment), Inline + New Issue form, collapsible groups, keyboard nav, native toast reminders
+│   │   └── main.js           # Docked #panel + overlay View: List, Issue Detail (Markdown, state/priority/due chips, project and milestone pane, threaded comments), Inline + New Issue form, collapsible groups, keyboard nav, native toast reminders
 │   ├── linear-board/
 │   │   ├── mod.json          # { "place": "none", "title": "Linear Board", "focusable": true, "overlay": { "width": 1060, "height": 720 } }
 │   │   ├── themmey.js        # Live WCAG contrast & palette engine synced across all 167 `shelmecha/themmey` themes
@@ -81,12 +81,13 @@ herdr-linear/
 
 ### Epic C: In-App Issue Detail, Inline Edit, Threaded Comments & `+ New Issue` (No Forced Chrome Jump!)
 - **Clicking an issue row in `#panel` opens the In-App Issue Detail view** (not Chrome! Keep external browser on a dedicated `↗` icon button on the row/detail header):
-  - Sticky header: `← Back` (`Esc` also goes back!), `ENG-121`, `↗` (open in Linear browser), `Copy ID/branch`, and `Agent` / `Jump to Tab`.
+  - Sticky header: `← Back`, `ENG-121`, `↗` (open in Linear browser), `Copy ID/branch`, a folder button, and `Agent` / `Jump to Tab`.
+  - Title metadata shows workspace and team, then project and optional milestone.
   - **Interactive property pills (click to cycle or open inline picker row):**
     1. **State picker:** Lists all workflow states for that issue's team (`Backlog`, `Todo`, `In Progress`, `In Review`, `Done`, `Canceled`) -> `issueUpdate(id, { stateId })`.
     2. **Priority picker:** `None (0)`, `Urgent (1)`, `High (2)`, `Medium (3)`, `Low (4)` -> `issueUpdate(id, { priority })`.
-    3. **Project picker:** Lists that workspace/team's projects (+ `No project`) -> `issueUpdate(id, { projectId })`.
-    4. **Due Date & Reminder picker (Epic D below!).**
+    3. **Due Date & Reminder picker (Epic D below!).**
+  - **Project pane:** The folder button or `p` toggles the right-side overlay. `Esc` dismisses it before returning to the list. Selecting a different project keeps the pane open and updates `{ projectId, projectMilestoneId: null }`. Selecting a milestone or clearing the project closes it. Milestones load on demand for the current project and are cached in memory for 60 seconds between openings, with the cache cleared on workspace change.
   - **Rendered Markdown description:** `TextView.markdown(...)` (or fallback `"No description"`), plus Parent / Sub-issues links if present!
   - **Comments section:** Fetches paginated issue comments (`comments(first: 50, after: $commentsAfter)` + cursor pages) when detail opens, renders each comment cleanly with author + relative time, and provides a **Post Comment** `Textarea` (`Cmd/Ctrl+Enter` or `Post` button -> `commentCreate(input: { issueId, body })`) with per-issue draft persistence in `localStorage`!
 - **`+` (`New Issue`) button in the panel header (`n` shortcut):**

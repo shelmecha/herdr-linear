@@ -47,6 +47,7 @@ import {
   repoOptions,
   fetchWorkspaceBundle,
   fetchIssueDetail,
+  fetchProjectMilestones,
   updateIssueFields,
   setIssueDueAndReminder,
   createLinearIssue,
@@ -72,6 +73,8 @@ import {
   pruneReminders,
   reconcileRefreshedIssues,
   shortDate,
+  shortTargetDate,
+  sortMilestones,
   dueInfo,
   ago,
   commentAuthorLabels,
@@ -91,6 +94,7 @@ import { themmeyPalette } from "./themmey.js";
 import { openUrl } from "./open.js";
 
 const REFRESH_MS = 90_000;
+const MILESTONE_TTL_MS = 60_000;
 const CACHE_KEY = "herdr.linear.cache.v1";
 const PREFS_KEY = "herdr.linear.prefs.v1";
 const REMINDERS_KEY = "herdr.linear.reminders.v1";
@@ -287,6 +291,9 @@ export default class Linear extends View {
     this.detailIssueId = null;
     this.detailReqSeq = 0;
     this.detailPicker = null; // null | "state" | "priority" | "project" | "due"
+    this.projectMilestones = new Map();
+    this.milestoneRequest = null;
+    this.detailProjectEdits = new Map();
     this.detailComments = [];
     this.commentsHidden = false;
     this.collapsedComments = new Set();
@@ -327,6 +334,7 @@ export default class Linear extends View {
     this.focusHandle = cx.focus_handle();
     this.listScroll = ScrollHandle.new();
     this.detailScroll = ScrollHandle.new();
+    this.projectScroll = ScrollHandle.new();
     this.createScroll = ScrollHandle.new();
     this.pickerScroll = ScrollHandle.new();
 
@@ -470,6 +478,7 @@ export default class Linear extends View {
     this.newDueInput?.release();
     this.listScroll?.release();
     this.detailScroll?.release();
+    this.projectScroll?.release();
     this.createScroll?.release();
     this.pickerScroll?.release();
     this.focusHandle?.release();
@@ -585,7 +594,10 @@ export default class Linear extends View {
   bindBus(cx) {
     const bus = getBus();
     this.notifySelf = () => {
-      if (this.alive) cx.notify();
+      if (this.alive) {
+        this.syncProjectMilestones(cx);
+        cx.notify();
+      }
     };
     this.busListener = () => {
       if (!this.alive) return;
@@ -981,6 +993,7 @@ export default class Linear extends View {
         }
         this.metas = nextMetas;
         this.issues = reconciled;
+        this.syncProjectMilestones(cx);
         this.lastFetchedAt = Date.now();
         this.error = null;
         this.saveCache();
@@ -1003,9 +1016,23 @@ export default class Linear extends View {
     if (cx?.phase?.() !== "render") cx.notify();
   }
 
+  get ws() {
+    return this.activeWs;
+  }
+
+  set ws(workspace) {
+    if (this.activeWs !== workspace) {
+      this.projectMilestones?.clear();
+      this.milestoneRequest = null;
+    }
+    this.activeWs = workspace;
+  }
+
   currentDetailIssue() {
     if (!this.detailIssueId) return null;
-    return this.issues.find((i) => i.id === this.detailIssueId) ?? this.lastDetailIssue ?? null;
+    const issue = this.issues.find((i) => i.id === this.detailIssueId) ?? this.lastDetailIssue ?? null;
+    const edit = this.detailProjectEdits.get(this.detailIssueId);
+    return issue && edit ? { ...issue, ...edit } : issue;
   }
 
   openDetail(issue, cx) {
@@ -1020,6 +1047,7 @@ export default class Linear extends View {
     this.detailIssueId = issue.id;
     this.lastDetailIssue = issue;
     this.detailPicker = null;
+    this.milestoneRequest = null;
     this.detailComments = [];
     this.detailLoading = false;
     this.detailRev++;
@@ -1044,7 +1072,7 @@ export default class Linear extends View {
         this.detailComments = mergeDetailComments(detail.comments, this.detailComments);
         const touchedSinceStart = (this.issueTouchSeq.get(targetId) ?? 0) > startTouch;
         if (detail.hasIssue) {
-          this.issues = this.issues.map((item) => {
+          const applyDetail = (item) => {
             if (item.id !== targetId) return item;
             const serverOlder = Boolean(
               detail.updatedAt && item.updatedAt && String(detail.updatedAt) < String(item.updatedAt),
@@ -1057,13 +1085,19 @@ export default class Linear extends View {
                   description: detail.description,
                   dueDate: detail.dueDate,
                   snoozedUntilAt: detail.snoozedUntilAt,
+                  projectId: detail.projectId,
+                  project: detail.project,
+                  milestoneId: detail.milestoneId,
+                  milestone: detail.milestone,
                 };
-          });
-        }
-        if (this.lastDetailIssue?.id === targetId) {
-          this.lastDetailIssue = this.issues.find((x) => x.id === targetId) ?? this.lastDetailIssue;
+          };
+          this.issues = this.issues.map(applyDetail);
+          if (this.lastDetailIssue?.id === targetId) {
+            this.lastDetailIssue = this.issues.find((item) => item.id === targetId) ?? applyDetail(this.lastDetailIssue);
+          }
         }
         this.detailRev++;
+        this.syncProjectMilestones(cx);
         this.publishBus({ claim: true });
       } catch (e) {
         if (
@@ -1083,6 +1117,53 @@ export default class Linear extends View {
       }
     });
     cx.notify();
+  }
+
+  toggleProjectPane(cx) {
+    if (this.detailPicker === "project") {
+      this.detailPicker = null;
+    } else {
+      this.clearInputFocus();
+      this.focusHandle.focus();
+      this.detailPicker = "project";
+      this.projectScroll.scroll_to_item(0);
+      this.syncProjectMilestones(cx, true);
+    }
+    cx.notify();
+  }
+
+  syncProjectMilestones(cx, reopen = false) {
+    if (checking() || this.mode !== "detail" || this.detailPicker !== "project") return;
+    const issue = this.currentDetailIssue();
+    const projectId = issue?.projectId;
+    const key = projectId ? `${issue.ws}:${projectId}` : null;
+    const issueId = issue?.id;
+    if (key && this.milestoneRequest?.key === key && this.milestoneRequest.issueId === issueId) return;
+    this.milestoneRequest = null;
+    if (!key) return;
+
+    const cached = this.projectMilestones.get(key);
+    if (cached && (!reopen || Date.now() - cached.fetchedAt <= MILESTONE_TTL_MS)) return;
+    const apiKey = this.activeKeyFor(issue.ws);
+    if (!apiKey) return;
+    const request = { key, issueId };
+    this.milestoneRequest = request;
+
+    cx.spawn(async (cx) => {
+      let result;
+      try {
+        const nodes = await fetchProjectMilestones(apiKey, projectId, fetch, makeScheduleTimeout(cx));
+        result = { milestones: sortMilestones(nodes) };
+      } catch (e) {
+        result = { error: String(e.message ?? e).split("\n")[0] || "Milestones unavailable" };
+      }
+      if (!this.alive || this.milestoneRequest !== request) return;
+      this.milestoneRequest = null;
+      const current = this.currentDetailIssue();
+      if (this.mode !== "detail" || current?.id !== issueId || current.ws !== issue.ws || current.projectId !== projectId) return;
+      this.projectMilestones.set(key, { ...result, fetchedAt: Date.now() });
+      cx.notify();
+    });
   }
 
   exitMismatchedDetail(nextWs) {
@@ -1209,7 +1290,7 @@ export default class Linear extends View {
     this.publishBus({ claim: true });
   }
 
-  mutateIssue(issue, input, toastTitle, cx) {
+  mutateIssue(issue, input, toastTitle, cx, { keepProjectPane = false } = {}) {
     if (checking() || this.busyIssueIds.has(issue.id)) return;
     const targetWs = issue.ws;
     const targetMeta = this.metas?.[targetWs] ?? null;
@@ -1218,7 +1299,19 @@ export default class Linear extends View {
     const targetId = issue.id;
     const startSeq = this.mutationSeq;
     this.busyIssueIds.add(targetId);
-    if (this.detailIssueId === targetId) this.detailPicker = null;
+    if (this.detailIssueId === targetId && !keepProjectPane) this.detailPicker = null;
+    if ("projectMilestoneId" in input) {
+      const edit = { milestoneId: input.projectMilestoneId, milestone: null };
+      if ("projectId" in input) {
+        edit.projectId = input.projectId;
+        edit.project = targetMeta?.projects?.find((project) => project.id === input.projectId)?.name ?? null;
+      } else {
+        const entry = this.projectMilestones.get(`${targetWs}:${issue.projectId}`);
+        edit.milestone = entry?.milestones?.find((milestone) => milestone.id === input.projectMilestoneId)?.name ?? null;
+      }
+      this.detailProjectEdits.set(targetId, edit);
+      this.syncProjectMilestones(cx, true);
+    }
     cx.spawn(async (cx) => {
       try {
         const updated = await updateIssueFields(
@@ -1249,6 +1342,7 @@ export default class Linear extends View {
           this.publishBus();
         }
       } finally {
+        if (this.detailProjectEdits.delete(targetId) && this.alive) this.syncProjectMilestones(cx);
         this.busyIssueIds.delete(targetId);
         if (this.alive) cx.notify();
       }
@@ -1742,6 +1836,10 @@ export default class Linear extends View {
       this.toggleComments(cx);
       return;
     }
+    if (this.mode === "detail" && e.keystroke === "p") {
+      this.toggleProjectPane(cx);
+      return;
+    }
     const action = this.mode === "list"
       ? listKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length)
       : e.keystroke === "escape" ? { type: "escape" } : null;
@@ -2089,12 +2187,102 @@ export default class Linear extends View {
       );
   }
 
+  renderProjectPane(issue, projects, p) {
+    const scrollId = "detail-project-scroll";
+    const key = `${issue.ws}:${issue.projectId}`;
+    const cached = this.projectMilestones.get(key);
+    const loading = this.milestoneRequest?.key === key && this.milestoneRequest.issueId === issue.id;
+    const busy = this.busyIssueIds.has(issue.id);
+    const stopMouseDown = (_e, cx) => cx.stop_propagation();
+    const close = (cx) => {
+      this.detailPicker = null;
+      cx.notify();
+    };
+    const row = (id, glyph, name, selected, onClick, date = "") =>
+      h_flex().id(id).h(26).flex_none().min_w(0).px(6).gap(5).items_center()
+        .rounded(5).text_size(10.5).text_color(p.fg)
+        .when(selected, (el) => el.bg(p.selected))
+        .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(p.hover)))
+        .on_mouse_down("left", stopMouseDown)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (!busy) onClick(cx);
+        })
+        .child(icon(glyph, 11, p.muted))
+        .child(div().flex_1().min_w(0).truncate().child(name))
+        .when(Boolean(date), (el) => el.child(div().flex_none().text_color(p.dim).child(date)))
+        .when(selected, (el) => el.child(icon("check", 11, p.fg)));
+
+    const milestoneRows = () => {
+      const milestones = cached?.milestones;
+      if (loading || !milestones?.length) {
+        const status = loading ? "Loading milestones…" : cached?.error ?? (milestones ? "No milestones" : "Milestones unavailable");
+        return [div().h(26).flex_none().px(6).flex().items_center().text_size(10.5).text_color(p.dim)
+          .child(div().min_w(0).truncate().child(status))];
+      }
+      const pick = (id, cx) => this.mutateIssue(
+        issue, { projectMilestoneId: id }, id ? "Milestone updated" : "Milestone cleared", cx,
+      );
+      return [
+        row("detail-milestone-clear", "x", "No milestone", !issue.milestoneId, (cx) => pick(null, cx)),
+        ...milestones.map((milestone) => row(
+          `detail-milestone-${milestone.id}`, "layers", milestone.name, milestone.id === issue.milestoneId,
+          (cx) => pick(milestone.id, cx), shortTargetDate(milestone.targetDate),
+        )),
+      ];
+    };
+
+    const projectRows = issue.projectId && !projects.some((project) => project.id === issue.projectId)
+      ? [...projects, { id: issue.projectId, name: issue.project }]
+      : projects;
+    return h_flex().absolute().inset_0()
+      .child(
+        div().id("detail-project-catcher").h_full().flex_1().min_w(56)
+          .on_mouse_down("left", stopMouseDown)
+          .on_click((_e, cx) => { cx.stop_propagation(); close(cx); }),
+      )
+      .child(
+        v_flex().id("detail-project-pane").h_full().min_h(0).w(264).max_w(264).min_w(0).flex_shrink(1)
+          .overflow_hidden().bg(p.raised).border_l(1).border_color(p.border)
+          .on_mouse_down("left", stopMouseDown)
+          .on_click((_e, cx) => cx.stop_propagation())
+          .child(
+            h_flex().h(26).flex_none().mx(12).mt(12).items_center().justify_between()
+              .child(div().text_size(11).font_medium().text_color(p.muted).child("Project"))
+              .child(this.headerIconBtn("detail-project-close", icon("x", 11, p.muted), "Close project pane", close, p).bg(p.raised)),
+          )
+          .child(
+            div().flex_1().min_h(0).relative()
+              .child(
+                v_flex().id(scrollId).absolute().inset_0().overflow_y_scroll().track_scroll(this.projectScroll).p(6)
+                  .child(row("detail-project-clear", "x", "No project", !issue.projectId, (cx) => {
+                    this.mutateIssue(issue, { projectId: null, projectMilestoneId: null }, "Project cleared", cx);
+                  }))
+                  .children(projectRows.map((project) => {
+                    const current = project.id === issue.projectId;
+                    return v_flex().flex_none().min_w(0)
+                      .child(row(`detail-project-${project.id}`, "folder", project.name, current, (cx) => {
+                        if (current) return;
+                        this.mutateIssue(issue, { projectId: project.id, projectMilestoneId: null }, "Project updated", cx, { keepProjectPane: true });
+                      }))
+                      .when(current, (el) => el.child(v_flex().min_w(0).pl(18).children(milestoneRows())));
+                  })),
+              )
+              .child(Scrollbar.vertical(scrollId).absolute().inset_0()),
+          ),
+      );
+  }
+
   renderDetail(issue, liveMatch, p, bare) {
     const meta = this.metas?.[issue.ws];
     const authorLabels = commentAuthorLabels(this.detailComments.slice(-100));
     const teamMeta = meta?.teams?.find((tm) => tm.id === issue.teamId || tm.key === issue.team) ?? null;
     const states = teamMeta?.states ?? [];
     const projects = meta?.projects ?? [];
+    const projectPaneOpen = this.detailPicker === "project";
+    const projectLabel = issue.project
+      ? `${issue.project}${issue.milestone ? ` › ${issue.milestone}` : ""}`
+      : "No project";
     const prioObj = PRIORITIES.find((pr) => pr.value === (issue.priority ?? 0)) ?? PRIORITIES[0];
     const prioColor = p.priorityColor(issue.priority, p.raised);
     const stateColor = p.stateColor(issue.stateType, issue.state, p.raised);
@@ -2108,7 +2296,8 @@ export default class Linear extends View {
         .h(25)
         .px(8)
         .gap(5)
-        .flex_none()
+        .min_w(0)
+        .when(id !== "pick-state", (el) => el.flex_none())
         .items_center()
         .rounded(6)
         .cursor_pointer()
@@ -2121,7 +2310,7 @@ export default class Linear extends View {
           cx.notify();
         })
         .child(icon(iconName, 12, iconColor))
-        .child(div().text_size(10.5).text_color(textColor ?? p.fg).child(val));
+        .child(div().min_w(0).truncate().text_size(10.5).text_color(textColor ?? p.fg).child(val));
 
     return v_flex()
       .size_full()
@@ -2187,6 +2376,12 @@ export default class Linear extends View {
               ),
             ),
           )
+          .child(this.headerIconBtn(
+            "detail-project",
+            icon("folder", 12.5, projectPaneOpen ? p.fg : p.muted),
+            `${issue.project ? `Project: ${issue.project}` : "Set project"} (p)`,
+            (cx) => this.toggleProjectPane(cx), p, projectPaneOpen,
+          ))
           .child(div().flex_1())
           .when(Boolean(terminalId), (el) =>
             el.child(this.pillActionBtn("detail-term", "terminal", "Term", "Send issue brief to active terminal", (cx) => this.sendToTerminal(issue, cx), p)),
@@ -2226,6 +2421,7 @@ export default class Linear extends View {
                   .child(div().w_full().min_w(0).text_size(13.5).font_semibold().text_color(p.fg).child(issue.title))
                   .child(
                     h_flex()
+                      .id("detail-meta")
                       .flex_wrap()
                       .gap(8)
                       .items_center()
@@ -2237,12 +2433,17 @@ export default class Linear extends View {
                           .items_center()
                           .child(icon("layers", 10.5, p.dim))
                           .child(div().child(`${meta?.label ?? issue.ws} · ${issue.teamName || issue.team}`)),
+                      )
+                      .child(
+                        h_flex().min_w(0).max_w("100%").gap(4).items_center()
+                          .child(icon("folder", 10.5, p.dim))
+                          .child(div().min_w(0).truncate().child(projectLabel)),
                       ),
                   ),
               )
               .child(
                 h_flex()
-                  .flex_wrap()
+                  .id("detail-properties")
                   .gap(5)
                   .child(
                     propChip(
@@ -2262,16 +2463,6 @@ export default class Linear extends View {
                       prioObj.short,
                       this.detailPicker === "priority",
                       () => { this.detailPicker = this.detailPicker === "priority" ? null : "priority"; },
-                    ),
-                  )
-                  .child(
-                    propChip(
-                      "pick-proj",
-                      "folder",
-                      p.muted,
-                      issue.project || "No project",
-                      this.detailPicker === "project",
-                      () => { this.detailPicker = this.detailPicker === "project" ? null : "project"; },
                     ),
                   )
                   .child(
@@ -2341,52 +2532,6 @@ export default class Linear extends View {
                           .on_click((_e, cx) => this.mutateIssue(issue, { priority: pr.value }, "Priority updated", cx))
                           .child(icon(priorityIconName(pr.value), 11.5, p.priorityColor(pr.value, p.bg)))
                           .child(pr.label),
-                      ),
-                    ),
-                ),
-              )
-              .when(this.detailPicker === "project", (el) =>
-                el.child(
-                  h_flex()
-                    .flex_wrap()
-                    .p(8)
-                    .gap(4)
-                    .rounded(8)
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.raised)
-                    .child(
-                      h_flex()
-                        .id("proj-clear")
-                        .h(23)
-                        .px(7.5)
-                        .gap(4)
-                        .items_center()
-                        .rounded(5)
-                        .cursor_pointer()
-                        .text_size(10.5)
-                        .bg(!issue.projectId ? p.selected : p.bg)
-                        .hover((s) => s.bg(p.hover))
-                        .on_click((_e, cx) => this.mutateIssue(issue, { projectId: null }, "Project cleared", cx))
-                        .child(icon("x", 10.5, p.dim))
-                        .child("No project"),
-                    )
-                    .children(
-                      projects.map((proj) =>
-                        h_flex()
-                          .id(`proj-set-${proj.id}`)
-                          .h(23)
-                          .px(7.5)
-                          .gap(4)
-                          .items_center()
-                          .rounded(5)
-                          .cursor_pointer()
-                          .text_size(10.5)
-                          .bg(proj.id === issue.projectId ? p.selected : p.bg)
-                          .hover((s) => s.bg(p.hover))
-                          .on_click((_e, cx) => this.mutateIssue(issue, { projectId: proj.id }, "Project updated", cx))
-                          .child(icon("folder", 10.5, p.muted))
-                          .child(proj.name),
                       ),
                     ),
                 ),
@@ -2695,7 +2840,8 @@ export default class Linear extends View {
                   ),
               ),
           )
-          .child(Scrollbar.vertical("linear-detail-scroll").absolute().inset_0()),
+          .child(Scrollbar.vertical("linear-detail-scroll").absolute().inset_0())
+          .when(projectPaneOpen, (el) => el.child(this.renderProjectPane(issue, projects, p))),
       );
   }
 

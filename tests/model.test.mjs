@@ -34,6 +34,8 @@ import {
   localNineAmReminderIso,
   pruneReminders,
   reconcileRefreshedIssues,
+  shortTargetDate,
+  sortMilestones,
   dueInfo,
   commentAuthorLabels,
   commentPreview,
@@ -53,6 +55,24 @@ import {
   matchLiveHerdrTargets,
   formatTerminalBrief,
 } from "../mods/linear/model.js";
+
+test("sortMilestones follows Linear sort order without mutating the result from the API", () => {
+  const milestones = [
+    { id: "later", sortOrder: 2.5 },
+    { id: "missing", sortOrder: null },
+    { id: "first", sortOrder: -1 },
+    { id: "same-order", sortOrder: 2.5 },
+  ];
+  assert.deepEqual(sortMilestones(milestones).map(({ id }) => id), ["first", "later", "same-order", "missing"]);
+  assert.equal(milestones[0].id, "later");
+});
+
+test("shortTargetDate formats a milestone's date and omits empty or invalid dates", () => {
+  assert.equal(shortTargetDate("2026-12-20"), "Dec 20");
+  assert.equal(shortTargetDate("2027-01-03"), "Jan 3");
+  assert.equal(shortTargetDate("2027-02-30"), "");
+  assert.equal(shortTargetDate(null), "");
+});
 
 test("commentAuthorLabels shortens to first names and keeps full names on a clash", () => {
   const labels = commentAuthorLabels([
