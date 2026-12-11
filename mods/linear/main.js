@@ -552,6 +552,14 @@ export default class Linear extends View {
     );
   }
 
+  // Blur before clearing: an input that stays mounted (the composer across
+  // parent/sub-issue navigation) keeps focus, and single-key shortcuts must
+  // not fire while the user types in it.
+  clearInputFocus() {
+    for (const st of this.allInputStates) st?.blur();
+    this.focusedInputs.clear();
+  }
+
   toggleComments(cx) {
     this.commentsHidden = !this.commentsHidden;
     this.savePrefs();
@@ -999,7 +1007,7 @@ export default class Linear extends View {
     this.listPicker = null;
     const reqSeq = ++this.detailReqSeq;
     const startTouch = this.issueTouchSeq.get(issue.id) ?? 0;
-    this.focusedInputs.clear();
+    this.clearInputFocus();
     this.error = null;
     this.mode = "detail";
     this.hoverRowId = null;
@@ -1078,7 +1086,7 @@ export default class Linear extends View {
     if (!mismatched) return;
     if (this.mode === "detail") {
       this.mode = "list";
-      this.focusedInputs.clear();
+      this.clearInputFocus();
     }
     if (this.detailIssueId || this.lastDetailIssue || this.detailLoading) {
       this.detailReqSeq++;
@@ -1125,7 +1133,7 @@ export default class Linear extends View {
     this.newDescInput.set_value("");
     this.newDueInput.set_value("");
     this.error = null;
-    this.focusedInputs.clear();
+    this.clearInputFocus();
     this.mode = "create";
     this.hoverRowId = null;
     cx.notify();
@@ -1725,7 +1733,7 @@ export default class Linear extends View {
       }
       return;
     }
-    if (this.mode === "detail" && e.keystroke === "c") {
+    if (this.mode === "detail" && !this.detailPicker && e.keystroke === "c") {
       this.toggleComments(cx);
       return;
     }
@@ -2128,7 +2136,7 @@ export default class Linear extends View {
               icon("back", 13.5, p.muted),
               "Back to issues (Esc)",
               (cx) => {
-                this.focusedInputs.clear();
+                this.clearInputFocus();
                 this.detailReqSeq++;
                 this.detailLoading = false;
                 this.detailPicker = null;
@@ -2716,7 +2724,7 @@ export default class Linear extends View {
               "Cancel (Esc)",
               (cx) => {
                 this.createSessionSeq++;
-                this.focusedInputs.clear();
+                this.clearInputFocus();
                 this.error = null;
                 this.mode = "list";
                 cx.notify();
