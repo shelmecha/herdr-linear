@@ -932,7 +932,7 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   // Open project menu on personal -> must list Core & Empty Personal, never Acme Roadmap
   clickNode(tree, "project-filter-btn", cx);
   tree = inst.render(cx);
-  const persProjMenu = collectText(findById(tree, "linear-list-picker")).join(" | ");
+  const persProjMenu = collectText(findById(tree, "list-project-pane")).join(" | ");
   assert.match(persProjMenu, /Core/);
   assert.match(persProjMenu, /Empty Personal/);
   assert.doesNotMatch(persProjMenu, /Acme Roadmap/);
@@ -963,7 +963,7 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   // Project menu on work must list Acme Roadmap (workspace-qualified pf-item-work-*), never Core
   clickNode(tree, "project-filter-btn", cx);
   tree = inst.render(cx);
-  const workProjMenu = collectText(findById(tree, "linear-list-picker")).join(" | ");
+  const workProjMenu = collectText(findById(tree, "list-project-pane")).join(" | ");
   assert.match(workProjMenu, /Acme Roadmap/);
   assert.doesNotMatch(workProjMenu, /Core/);
   assert.doesNotMatch(workProjMenu, /Empty Personal/);
@@ -973,7 +973,7 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
 
   // Clicking status chip closes open project/ws menu
   clickNode(tree, "status-todo", cx);
-  assert.equal(inst.listPicker, null);
+  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
 
   // Repeated switch back to personal -> work -> personal
   inst.status = "all";
@@ -1010,22 +1010,49 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   press("1");
   assert.equal(inst.status, "all");
   assert.equal(findById(inst.render(cx), "status-todo")._tooltip, "Show Todo (3)");
+  const tree = inst.render(cx);
+  const projectButton = findById(tree, "btn-project");
+  const header = findAll(tree, (node) => node._children.includes(projectButton))[0];
+  const idx = header._children.indexOf(projectButton);
+  assert.deepEqual(header._children.slice(idx - 2, idx + 2).map((child) => child._id),
+    ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
+  assert.equal(projectButton._tooltip, "Projects (p)");
+
+  for (const trigger of [() => clickNode(inst.render(cx), "btn-project", cx), () => press("p"),
+    () => clickNode(inst.render(cx), "project-filter-btn", cx)]) {
+    trigger();
+    const open = inst.render(cx);
+    const layer = findAll(open, (node) => node._children.some((child) => child?._id === "list-project-pane"))[0];
+    const body = findAll(open, (node) => node._children.includes(layer))[0];
+    assert.equal(body._children[0]._id, "linear-list");
+    assert.equal(body._children.at(-1), layer);
+    assert.notEqual(findById(open, "btn-project")._bg, projectButton._bg);
+    assert.equal(findById(open, "linear-list-picker"), null);
+    press("escape");
+    assert.equal(findById(inst.render(cx), "list-project-pane"), null);
+  }
+
   press("p");
-  const pickerTree = inst.render(cx);
-  assert.ok(findById(pickerTree, "linear-list-picker"));
-  assert.equal(findById(pickerTree, "linear-list"), null);
-  assert.ok(findById(pickerTree, "group-control"));
-  for (const key of ["n", "b", "3", "o", "a"]) press(key);
+  for (const key of ["j", "k", "up", "down", "enter", "o", "a", "1", "2", "3", "4", "5", "g", "w", "/", "n", "b"]) press(key);
   assert.equal(inst.mode, "list");
   assert.equal(inst.status, "all");
+  assert.equal(inst.groupBy, "none");
+  assert.equal(inst.listPicker, null);
+  assert.equal(inst.focusedInputs.size, 0);
   assert.equal(activeHarness.openOverlays.length, 0);
   assert.equal(activeHarness.openedUrls.length, 0);
-  press("j");
-  assert.equal(inst.pickerScroll.scrollToItemCalls.at(-1), 1);
   assert.equal(inst.selectedIdx, 0);
-  press("enter");
-  assert.equal(inst.project, "__none__");
-  assert.equal(inst.listPicker, null);
+
+  inst.refresh(cx, { keepPicker: true });
+  await flushTasks(activeHarness);
+  const catcher = findById(inst.render(cx), "list-project-catcher");
+  let stopped = 0;
+  const eventCx = { ...cx, stop_propagation: () => stopped++ };
+  catcher._onMouseDown({}, eventCx);
+  catcher._onClick({}, eventCx);
+  assert.equal(stopped, 2);
+  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
+
   press("w");
   press("down");
   press("enter");
@@ -1054,6 +1081,131 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   press("escape");
   assert.equal(inst.focusedInputs.has("search"), false);
   assert.equal(inst.text, "keep my query");
+});
+
+test("list project and milestone picks filter issues, preserve scoped counts, and close at the right time", async () => {
+  const view = await mountProjectDetail(({ query, variables }) => query.includes("ProjectMilestones") &&
+    milestoneResponse(variables.id === "pr-core"
+      ? [{ id: "phase-1", name: "Phase 1", targetDate: "2026-12-20" }, { id: "empty-phase", name: "Empty phase" }]
+      : []));
+  const { inst, click, render, key } = view;
+  const core = "list-project-pf-item-personal-Core";
+  const empty = "list-project-pf-item-personal-Empty%20Personal";
+  key("1");
+  key("p");
+  assert.deepEqual(collectText(findById(render(), core)), ["Core", "2"]);
+  assert.deepEqual(collectText(findById(render(), empty)), ["Empty Personal"]);
+  assert.deepEqual(collectText(findById(render(), "list-project-pf-all")), ["All projects", "3"]);
+  click(core);
+  assert.equal(inst.project, "Core");
+  assert.equal(inst.milestone, "all");
+  assert.ok(findById(render(), "list-project-pane"));
+  assert.equal(findById(render(), "issue-p-2"), null);
+  assert.ok(collectText(findById(render(), "list-project-pane")).includes("Loading milestones…"));
+  await flushTasks(activeHarness);
+  assert.deepEqual(collectText(findById(render(), "list-milestone-phase-1")), ["Phase 1", "Dec 20"]);
+  click("list-milestone-phase-1");
+  assert.equal(inst.milestone, "phase-1");
+  assert.equal(findById(render(), "list-project-pane"), null);
+  assert.equal(findById(render(), "issue-p-3"), null);
+  assert.ok(findById(render(), "issue-p-1"));
+  assert.deepEqual(collectText(findById(render(), "project-filter-btn")), ["Core › Phase 1"]);
+  assert.equal(findById(render(), "btn-project")._tooltip, "Project: Core (p)");
+  assert.deepEqual(collectText(findById(render(), "status-todo")), ["Todo", "1"]);
+  assert.deepEqual(collectText(findById(render(), "status-doing")), ["Active"]);
+  assert.deepEqual(collectText(findById(render(), "status-all")), ["All", "1"]);
+
+  key("p");
+  assert.deepEqual(collectText(findById(render(), core)), ["Core", "2"]);
+  click("list-milestone-clear");
+  assert.equal(inst.project, "Core");
+  assert.equal(inst.milestone, "all");
+  assert.equal(findById(render(), "list-project-pane"), null);
+
+  key("p");
+  click("list-milestone-empty-phase");
+  click("reset-filters");
+  assert.deepEqual([inst.project, inst.milestone], ["all", "all"]);
+
+  key("p");
+  click(core);
+  click("list-milestone-phase-1");
+  key("p");
+  click(empty);
+  assert.deepEqual([inst.project, inst.milestone], ["Empty Personal", "all"]);
+  await flushTasks(activeHarness);
+  assert.ok(collectText(findById(render(), "list-project-pane")).includes("No milestones"));
+  click(core);
+  click("list-milestone-phase-1");
+  key("p");
+  click("list-project-pf-all");
+  assert.deepEqual([inst.project, inst.milestone], ["all", "all"]);
+  assert.equal(findById(render(), "list-project-pane"), null);
+  key("p");
+  view.open("p-1");
+  assert.equal(inst.listProjectPaneOpen, false);
+});
+
+test("the list pane ignores milestone responses from a previous project", async () => {
+  const previous = Promise.withResolvers();
+  const { click, key, render } = await mountProjectDetail(({ query, variables }) => {
+    if (!query.includes("ProjectMilestones")) return;
+    if (variables.id === "pr-core") return previous.promise;
+    return milestoneResponse([{ id: "current", name: "Current phase" }]);
+  });
+  key("p");
+  click("list-project-pf-item-personal-Core");
+  click("list-project-pf-item-personal-Empty%20Personal");
+  previous.resolve(milestoneResponse([{ id: "previous", name: "Previous phase" }]));
+  await flushTasks(activeHarness);
+  assert.equal(findById(render(), "list-milestone-previous"), null);
+  assert.ok(findById(render(), "list-milestone-current"));
+});
+
+test("milestone filters round-trip through preferences and synchronize between list instances", async () => {
+  const view = await mountProjectDetail(({ query }) => query.includes("ProjectMilestones") &&
+    milestoneResponse([{ id: "phase-1", name: "Phase 1" }]));
+  const { inst, click, key } = view;
+  const { inst: peer } = mountView(Linear);
+  await flushTasks(activeHarness);
+  key("p");
+  click("list-project-pf-item-personal-Core");
+  await flushTasks(activeHarness);
+  click("list-milestone-phase-1");
+  const prefs = JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY));
+  assert.deepEqual([prefs.project, prefs.milestone], ["Core", "phase-1"]);
+  assert.deepEqual([peer.project, peer.milestone], ["Core", "phase-1"]);
+  await flushTasks(activeHarness);
+
+  inst.close();
+  peer.close();
+  const { inst: restored, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  assert.deepEqual([restored.project, restored.milestone], ["Core", "phase-1"]);
+  restored.selectWorkspace("work", cx);
+  assert.deepEqual([restored.project, restored.milestone], ["all", "all"]);
+
+  const bus = globalThis[BUS_SYM];
+  bus.ws = "personal";
+  bus.project = "Core";
+  delete bus.milestone;
+  restored.busListener();
+  assert.deepEqual([restored.project, restored.milestone], ["Core", "all"]);
+});
+
+test("a successful milestone fetch drops a missing saved filter without opening the pane", async () => {
+  activeHarness.localStorageMock.setItem(PREFS_KEY, JSON.stringify({ project: "Core", milestone: "deleted" }));
+  const { inst, render } = await mountProjectDetail(({ query }) => query.includes("ProjectMilestones") && milestoneResponse([]));
+  assert.deepEqual([inst.project, inst.milestone], ["Core", "all"]);
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).milestone, "all");
+  assert.equal(globalThis[BUS_SYM].milestone, "all");
+  assert.equal(findById(render(), "list-project-pane"), null);
+  assert.ok(findById(render(), "issue-p-1"));
+
+  activeHarness.localStorageMock.setItem(PREFS_KEY, JSON.stringify({ project: "Empty Personal" }));
+  inst.setProjectFilter("Core", "phase-1");
+  inst.hydrateLocalState();
+  assert.deepEqual([inst.project, inst.milestone], ["Empty Personal", "all"]);
 });
 
 test("Linear renders row actions on selection or hover and keeps hover ownership across row transitions", async () => {

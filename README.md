@@ -133,7 +133,7 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 | Feature | What it does |
 |---|---|
 | **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, urgent or high priority, due date, live agent, and project when applicable. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
-| **List filters and grouping** | Status tabs show counts for the workspace and space scope. Select Flat, Project, or State directly. The workspace and project pickers use the list area, so the controls stay in place. |
+| **List filters and grouping** | Status tabs show counts for the current workspace, space, project, and milestone filters. Select Flat, Project, or State directly. Open the project pane beside Refresh with the folder button, the project filter, or `p`. The list stays in place underneath. |
 | **Issue inspector and threaded comments** | Read Markdown descriptions, related issues, and comments. Click a comment header for a one-line preview or click **Comments** to hide all cards and reach the composer. Herdr remembers the section setting. The title metadata shows workspace, team, project, and milestone. Update **State**, **Priority**, and **Due Date** in one row. The header folder icon opens the project and milestone pane. `↗` opens Linear Web, and the branch icon copies the branch name. |
 | **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules an `issueReminder` for `09:00` local time on that date (only when that time is more than one minute ahead), updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
 | **`+ New Issue` composer (`n`)** | Create issues with Markdown descriptions, team / state / priority / project pickers, due reminders, and `Assign to me`. |
@@ -150,7 +150,7 @@ Linear has **no concept of git repositories**. It organizes cloud issues by **Wo
 
 | Control | Scope | When to use it |
 |---|---|---|
-| **`All projects ▾`** (picker) | Cloud Linear Project | Browse or filter Linear Projects in your workspace. With **This space** on, the picker shows projects in that scope. |
+| **`All projects ▾`** (picker) | Cloud Linear Project | Choose a project to filter the list, then optionally choose one of its milestones. The pane shows issue counts for each project in the current workspace and space scope. |
 | **`This space`** (git-branch toggle) | Active Herdr folder ↔ Linear | Filter the panel or board to the Linear Project or Team linked to the **git repo open in your current Herdr space**. It matches main checkouts and `worktrees/<repo>/<branch>`. Click again to view everything. |
 | **`projects` / `repos`** (`linear.json`) | Local git checkout path | Link Linear Project names (`1 Project = 1 Repo`) or Team keys (`1 Team = 1 Repo`) to local folders, so that **Start Linear Agent** selects the right repo for you. |
 
@@ -162,11 +162,11 @@ List shortcuts and the detail `p` and `c` shortcuts work when no text input has 
 
 | Key | Action |
 |---|---|
-| `j` / `↓`, `k` / `↑` | Highlight the next / previous issue or picker option |
-| `Enter` | Open the highlighted issue, or choose the highlighted picker option |
+| `j` / `↓`, `k` / `↑` | Highlight the next / previous issue or workspace option |
+| `Enter` | Open the highlighted issue, or choose the highlighted workspace option |
 | `Esc` | Blur search and keep the query, close a picker, go back to the issue list, or close the overlay |
 | `1`–`5` | Show All, Due, Todo, Active, or Backlog |
-| `p` | Toggle the project filter in the list or the project and milestone pane in issue detail. |
+| `p` | Toggle the project pane. Select a row to filter the list or assign the project or milestone in issue detail. |
 | `w` | Toggle the workspace picker in the list when multiple workspaces are available. |
 | `/` | Focus search |
 | `o` | Open the highlighted issue in the browser |

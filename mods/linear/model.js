@@ -29,9 +29,8 @@ export function listKeyAction(key, picker = null, workspaceCount = 0) {
     if (key === "escape") return { type: "close-picker" };
     if (MOVE_KEYS.has(key)) return { type: "move-picker", delta: MOVE_KEYS.get(key) };
   }
-  if (key === "p" || (key === "w" && workspaceCount > 1)) {
-    return { type: "toggle-picker", picker: key === "p" ? "project" : "workspace" };
-  }
+  if (key === "p") return { type: "toggle-project" };
+  if (key === "w" && workspaceCount > 1) return { type: "toggle-picker", picker: "workspace" };
   if (picker) return null;
   if (MOVE_KEYS.has(key)) return { type: "move", delta: MOVE_KEYS.get(key) };
   if (/^[1-5]$/.test(key)) return { type: "status", status: STATUSES[Number(key) - 1].id };
@@ -72,8 +71,8 @@ export function projectPickerOptions(projects, ungroupedCount, total, workspace,
   if (ungroupedCount > 0) {
     options.push({ id: "pf-none", value: "__none__", label: "No project", count: ungroupedCount, icon: "x" });
   }
-  for (const [index, { name, count }] of projects.entries()) {
-    options.push({ id: `pf-item-${workspace}-${index}`, value: name, label: name, count, icon: "folder" });
+  for (const { name, count } of projects) {
+    options.push({ id: `pf-item-${workspace}-${encodeURIComponent(name)}`, value: name, label: name, count, icon: "folder" });
   }
   return options.map((option) => ({ ...option, current: option.value === current, truncated: false }));
 }
@@ -681,7 +680,7 @@ export function projectsForScope(
 
 export function filterIssues(
   issues = [],
-  { status = "all", text = "", ws = "all", project = "all", repoScope = "all", repoTeams = [], repoProjects = [] } = {},
+  { status = "all", text = "", ws = "all", project = "all", milestone = "all", repoScope = "all", repoTeams = [], repoProjects = [] } = {},
 ) {
   const spec = STATUSES.find((s) => s.id === status);
   const dueOnly = Boolean(spec?.dueOnly);
@@ -705,6 +704,7 @@ export function filterIssues(
     if (project && project !== "all") {
       if (project === "__none__" && i.project) return false;
       if (project !== "__none__" && i.project !== project) return false;
+      if (milestone !== "all" && i.milestoneId !== milestone) return false;
     }
     if (!matchesStatus(i, spec)) return false;
     if (needle) {

@@ -114,7 +114,7 @@ test("list key actions map status keys and confine navigation to an open picker"
   });
   for (const [key, delta] of [["j", 1], ["down", 1], ["k", -1], ["up", -1]]) {
     assert.deepEqual(listKeyAction(key), { type: "move", delta });
-    assert.deepEqual(listKeyAction(key, "project"), { type: "move-picker", delta });
+    assert.deepEqual(listKeyAction(key, "workspace"), { type: "move-picker", delta });
   }
   for (const [key, type] of Object.entries({
     enter: "detail", escape: "escape", n: "create", b: "board", g: "group",
@@ -124,12 +124,12 @@ test("list key actions map status keys and confine navigation to an open picker"
   }
   assert.deepEqual(listKeyAction("enter", "workspace"), { type: "pick" });
   assert.deepEqual(listKeyAction("escape", "workspace"), { type: "close-picker" });
-  assert.deepEqual(listKeyAction("p", "workspace", 2), { type: "toggle-picker", picker: "project" });
-  assert.deepEqual(listKeyAction("w", "project", 2), { type: "toggle-picker", picker: "workspace" });
+  assert.deepEqual(listKeyAction("p", "workspace", 2), { type: "toggle-project" });
+  assert.deepEqual(listKeyAction("w", "workspace", 2), { type: "toggle-picker", picker: "workspace" });
   assert.equal(listKeyAction("w", null, 1), null);
   assert.equal(listKeyAction("ctrl-1"), null);
   for (const key of ["n", "b", "g", "r", "/", "o", "a", "1", "2", "3", "4", "5"]) {
-    assert.equal(listKeyAction(key, "project"), null);
+    assert.equal(listKeyAction(key, "workspace"), null);
   }
 });
 
@@ -167,8 +167,8 @@ test("picker options preserve workspace labels and project counts including empt
     [id, label, count, current]), [
     ["pf-all", "All projects", 5, false],
     ["pf-none", "No project", 2, false],
-    ["pf-item-work-0", "Core", 3, true],
-    ["pf-item-work-1", "Empty", 0, false],
+    ["pf-item-work-Core", "Core", 3, true],
+    ["pf-item-work-Empty", "Empty", 0, false],
   ]);
   assert.deepEqual(projectPickerOptions([], 0, 0, "work", "all").map(({ value }) => value), ["all"]);
 });

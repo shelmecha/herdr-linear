@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3 — 2026-12-12
+
+- Open the project pane from the issue list using the folder button beside Refresh, the project filter, or `p`. Choose a project or milestone to filter the list. The panel remembers both filters.
+
 ## 0.3.2 — 2026-12-11
 
 - Issue detail shows the project and optional milestone below the title, with State, Priority, and Due on one row.
