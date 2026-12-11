@@ -33,9 +33,12 @@ herdr-linear/
 │       ├── themmey.js        # Live WCAG >= 4.5:1 contrast & palette engine synced across all 167 `shelmecha/themmey` themes
 │       └── main.js           # Worktree + space agent launcher using settings().worktrees?.directory (e.g. D:/worktrees when configured; defaults to ~/.herdr/worktrees) + option to "Send to active terminal" via hc(["send", "--", ...])!
 └── tests/
-    ├── model.test.mjs        # Comprehensive unit tests for filtering, grouping, due dates, branch/tab matching, config parsing, pagination
-    ├── task.test.mjs         # Comprehensive unit tests for branch validation, Windows/POSIX worktree porcelain parsing, prompt sanitization
-    └── themmey.test.mjs      # WCAG >= 4.5:1 multi-surface & hover/input contrast tests across dark, light, mid-gray, and mixed-polarity themes
+    ├── icons.test.mjs            # Every mod icon is a self-contained SVG; no Nerd Font private-use glyphs
+    ├── model.test.mjs            # Unit tests for filtering, grouping, due dates, branch/tab matching, config parsing, pagination, comment previews
+    ├── release-hygiene.test.mjs  # package.json version matches the top CHANGELOG.md heading; workflow permission and SHA-pin checks
+    ├── task.test.mjs             # Unit tests for branch validation, Windows/POSIX worktree porcelain parsing, prompt sanitization
+    ├── themmey.test.mjs          # WCAG >= 4.5:1 multi-surface & hover/input contrast tests across dark, light, mid-gray, and mixed-polarity themes
+    └── workspace-switch.test.mjs # Panel behaviour with stubbed Herdr modules: workspace switch, pickers, list controls, detail view, comment toggles, focus
 ```
 
 ## 2. Hard GPUI-Kit & Herdr Runtime Rules (Read the `gpui-kit.d.ts` that Herdr generates in each mod folder!)
