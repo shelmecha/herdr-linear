@@ -2215,7 +2215,7 @@ export default class Linear extends View {
 
     const milestoneRows = () => {
       const milestones = cached?.milestones;
-      if (loading || !milestones?.length) {
+      if (!milestones?.length) {
         const status = loading ? "Loading milestones…" : cached?.error ?? (milestones ? "No milestones" : "Milestones unavailable");
         return [div().h(26).flex_none().px(6).flex().items_center().text_size(10.5).text_color(p.dim)
           .child(div().min_w(0).truncate().child(status))];
@@ -2226,7 +2226,7 @@ export default class Linear extends View {
       return [
         row("detail-milestone-clear", "x", "No milestone", !issue.milestoneId, (cx) => pick(null, cx)),
         ...milestones.map((milestone) => row(
-          `detail-milestone-${milestone.id}`, "layers", milestone.name, milestone.id === issue.milestoneId,
+          `detail-milestone-${milestone.id}`, "diamond", milestone.name, milestone.id === issue.milestoneId,
           (cx) => pick(milestone.id, cx), shortTargetDate(milestone.targetDate),
         )),
       ];
