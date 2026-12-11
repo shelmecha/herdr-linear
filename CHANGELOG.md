@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — 2026-12-11
+
+- Issue detail shows only the workspace and team below the title. The branch icon beside **Open in Linear browser** copies the branch name.
+- Collapse individual comments into one-line previews, or click **Comments** or press `c` to hide all comment cards. The composer stays visible, and Herdr remembers the section setting.
+
 ## 0.3.0 — 2026-12-11
 
 - Linear list controls now show scoped status counts and direct Flat, Project, and State grouping. Workspace and project pickers replace the issue rows while open, keeping the controls in place.

@@ -134,7 +134,7 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 |---|---|
 | **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, urgent or high priority, due date, live agent, and project when applicable. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
 | **List filters and grouping** | Status tabs show counts for the workspace and space scope. Select Flat, Project, or State directly. The workspace and project pickers use the list area, so the controls stay in place. |
-| **Issue inspector and threaded comments** | Read rendered Markdown descriptions, parent and sub-issues, and paginated comments in the app. Update **State**, **Priority**, **Project**, and **Due Date** inline. `↗` opens Linear Web when you want it. |
+| **Issue inspector and threaded comments** | Read Markdown descriptions, related issues, and comments. Click a comment header for a one-line preview or click **Comments** to hide all cards and reach the composer. Herdr remembers the section setting. Update **State**, **Priority**, **Project**, and **Due Date** inline. `↗` opens Linear Web, and the branch icon beside it copies the branch name. |
 | **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules an `issueReminder` for `09:00` local time on that date (only when that time is more than one minute ahead), updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
 | **`+ New Issue` composer (`n`)** | Create issues with Markdown descriptions, team / state / priority / project pickers, due reminders, and `Assign to me`. |
 | **Live branch and running-agent detection** | An issue that matches an open Herdr branch or tab shows a live `● Working` spinner or a `● Tab` pill. A click focuses that running space or tab and does not start a duplicate worktree. |
@@ -158,7 +158,7 @@ Linear has **no concept of git repositories**. It organizes cloud issues by **Wo
 
 ## Keyboard shortcuts
 
-List shortcuts work when no text input has focus.
+List shortcuts and the detail `c` shortcut work when no text input has focus.
 
 | Key | Action |
 |---|---|
@@ -174,6 +174,7 @@ List shortcuts work when no text input has focus.
 | `b` | Open the wide Kanban Board overlay |
 | `g` | Cycle the grouping (`Flat` → `Project` → `State`) |
 | `r` | Refresh the workspaces |
+| `c` | Show or hide comment cards in issue detail |
 | `Cmd/Ctrl + Enter` | Post the comment (when the comment box has focus) |
 
 ## Configuration

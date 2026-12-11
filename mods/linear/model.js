@@ -281,6 +281,28 @@ export function ago(iso, now = Date.now()) {
   return `${Math.round(minutes / 1440)}d`;
 }
 
+export function commentPreview(body, max = 80) {
+  if (max <= 0) return "";
+  const text = String(body ?? "")
+    .replace(/^ {0,3}(?:`{3,}|~{3,}).*$/gm, "")
+    .replace(/^\s*(?:>\s*)+/gm, "")
+    .replace(/^\s*(?:#{1,6}|[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/gm, "")
+    .replace(/^\s*(?:[-*_]\s*){3,}$|^\s*=+\s*$/gm, "")
+    .replace(/!?\[([^\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))*\)|!?\[([^\]\n]+)\]\[[^\]\n]*\]/g,
+      (_match, linkLabel, referenceLabel) => linkLabel ?? referenceLabel)
+    .replace(/<(https?:\/\/[^<>\s]+)>/g, "$1")
+    .replace(/<\/?[a-z][a-z\d-]*(?:\s[^<>]*)?\s*\/?>/gi, "")
+    .replace(/\*\*(?=\S)([^\n]+?)\*\*/g, "$1")
+    .replace(/(?<!\w)(__?)(?=\S)([^_\n]+?)\1(?!\w)/g, "$2")
+    .replace(/\*(?=\S)([^*\n]+?)\*|~~(?=\S)([^~\n]+?)~~/g,
+      (_match, italic, struck) => italic ?? struck)
+    .replace(/`+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = Array.from(text);
+  return chars.length <= max ? text : `${chars.slice(0, max - 1).join("").trimEnd()}…`;
+}
+
 export function urgentIssues(issues = [], today = todayIso()) {
   return issues
     .filter((i) => Boolean(i.dueDate) && i.dueDate <= today)

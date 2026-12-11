@@ -35,6 +35,7 @@ import {
   pruneReminders,
   reconcileRefreshedIssues,
   dueInfo,
+  commentPreview,
   urgentIssues,
   buildDailyToastPayload,
   teamsForFolder,
@@ -51,6 +52,20 @@ import {
   matchLiveHerdrTargets,
   formatTerminalBrief,
 } from "../mods/linear/model.js";
+
+test("commentPreview flattens Markdown to plain text", () => {
+  const body = "## Updates\r\n\r\n> **Fixed *today*** [the link](https://example.com/a_(b))\n- [x] `foo_bar`\n~~old~~";
+  assert.equal(commentPreview(body), "Updates Fixed today the link foo_bar old");
+  assert.equal(commentPreview("```js\nrun()\n```\n![Screenshot](preview.png)"), "run() Screenshot");
+  assert.equal(commentPreview(null), "");
+});
+
+test("commentPreview caps the length including the ellipsis", () => {
+  assert.equal(commentPreview("a".repeat(80)), "a".repeat(80));
+  assert.equal(commentPreview("a".repeat(81)), `${"a".repeat(79)}…`);
+  assert.equal(commentPreview("🌱 grows", 4), "🌱 g…");
+  assert.equal(commentPreview("hello", 0), "");
+});
 
 test("list key actions map status keys and confine navigation to an open picker", () => {
   const statuses = ["all", "due", "todo", "doing", "backlog"];

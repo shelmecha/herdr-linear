@@ -74,6 +74,7 @@ import {
   shortDate,
   dueInfo,
   ago,
+  commentPreview,
   urgentIssues,
   buildDailyToastPayload,
   scopeForFolder,
@@ -286,6 +287,8 @@ export default class Linear extends View {
     this.detailReqSeq = 0;
     this.detailPicker = null; // null | "state" | "priority" | "project" | "due"
     this.detailComments = [];
+    this.commentsHidden = false;
+    this.collapsedComments = new Set();
     this.detailLoading = false;
     this.detailRev = 0;
     this.copiedTag = null;
@@ -505,6 +508,7 @@ export default class Linear extends View {
         if (p.collapsedGroups && typeof p.collapsedGroups === "object") {
           this.collapsedGroups = p.collapsedGroups;
         }
+        this.commentsHidden = p.commentsHidden === true;
       } catch {
         // ignore corrupt prefs
       }
@@ -543,8 +547,22 @@ export default class Linear extends View {
         groupBy: this.groupBy,
         repoScope: this.repoScope,
         collapsedGroups: this.collapsedGroups,
+        commentsHidden: this.commentsHidden,
       }),
     );
+  }
+
+  toggleComments(cx) {
+    this.commentsHidden = !this.commentsHidden;
+    this.savePrefs();
+    if (!checking()) {
+      for (const peer of getBus().instances.keys()) {
+        if (peer === this || !peer.alive) continue;
+        peer.commentsHidden = this.commentsHidden;
+        peer.notifySelf?.();
+      }
+    }
+    cx.notify();
   }
 
   saveCache() {
@@ -624,6 +642,7 @@ export default class Linear extends View {
 
     const liveOwner = bus.owner && bus.owner !== this && bus.owner.alive ? bus.owner : null;
     if (liveOwner) {
+      this.commentsHidden = liveOwner.commentsHidden ?? this.commentsHidden;
       this.issues = Array.isArray(liveOwner.issues) ? [...liveOwner.issues] : this.issues;
       this.metas = liveOwner.metas ? { ...liveOwner.metas } : this.metas;
       this.labels = liveOwner.labels ? { ...liveOwner.labels } : this.labels;
@@ -984,6 +1003,7 @@ export default class Linear extends View {
     this.error = null;
     this.mode = "detail";
     this.hoverRowId = null;
+    if (this.detailIssueId !== issue.id) this.collapsedComments.clear();
     this.detailIssueId = issue.id;
     this.lastDetailIssue = issue;
     this.detailPicker = null;
@@ -1066,6 +1086,7 @@ export default class Linear extends View {
       this.lastDetailIssue = null;
       this.detailPicker = null;
       this.detailComments = [];
+      this.collapsedComments.clear();
       this.detailLoading = false;
     }
   }
@@ -1704,6 +1725,10 @@ export default class Linear extends View {
       }
       return;
     }
+    if (this.mode === "detail" && e.keystroke === "c") {
+      this.toggleComments(cx);
+      return;
+    }
     const action = this.mode === "list"
       ? listKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length)
       : e.keystroke === "escape" ? { type: "escape" } : null;
@@ -1726,6 +1751,7 @@ export default class Linear extends View {
           this.detailIssueId = null;
           this.lastDetailIssue = null;
           this.detailComments = [];
+          this.collapsedComments.clear();
         }
         this.error = null;
         this.mode = "list";
@@ -2109,6 +2135,7 @@ export default class Linear extends View {
                 this.detailIssueId = null;
                 this.lastDetailIssue = null;
                 this.detailComments = [];
+                this.collapsedComments.clear();
                 this.error = null;
                 this.mode = "list";
                 cx.notify();
@@ -2133,6 +2160,17 @@ export default class Linear extends View {
               "Open in Linear browser",
               (cx) => openUrl(issue.url, cx),
               p,
+            ),
+          )
+          .when(Boolean(issue.branchName), (el) =>
+            el.child(
+              this.headerIconBtn(
+                "detail-copy-branch",
+                this.copiedTag === "branch" ? icon("check", 12.5, p.success) : icon("git-branch", 12.5, p.muted),
+                `Copy branch: ${issue.branchName}`,
+                (cx) => this.copyText(issue.branchName, "branch", cx),
+                p,
+              ),
             ),
           )
           .child(div().flex_1())
@@ -2185,30 +2223,6 @@ export default class Linear extends View {
                           .items_center()
                           .child(icon("layers", 10.5, p.dim))
                           .child(div().child(`${meta?.label ?? issue.ws} · ${issue.teamName || issue.team}`)),
-                      )
-                      .when(Boolean(issue.assigneeName), (e) =>
-                        e.child(
-                          h_flex()
-                            .gap(3.5)
-                            .items_center()
-                            .child(icon("user", 10.5, p.dim))
-                            .child(div().child(issue.assigneeName)),
-                        ),
-                      )
-                      .when(Boolean(issue.branchName), (e) =>
-                        e.child(
-                          h_flex()
-                            .id("copy-branch")
-                            .gap(3.5)
-                            .items_center()
-                            .cursor_pointer()
-                            .text_color(p.muted)
-                            .hover((s) => s.text_color(p.fg))
-                            .tooltip("Click to copy git branch name")
-                            .on_click((_e, cx) => this.copyText(issue.branchName, "branch", cx))
-                            .child(icon(this.copiedTag === "branch" ? "check" : "git-branch", 10.5, this.copiedTag === "branch" ? p.success : p.dim))
-                            .child(div().truncate().max_w(180).child(this.copiedTag === "branch" ? "Copied branch" : issue.branchName)),
-                        ),
                       ),
                   ),
               )
@@ -2553,8 +2567,18 @@ export default class Linear extends View {
                   .gap(7)
                   .child(
                     h_flex()
+                      .id("detail-comments-toggle")
                       .gap(5)
                       .items_center()
+                      .rounded(4)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(p.hover))
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        this.toggleComments(cx);
+                      })
+                      .child(icon(this.commentsHidden ? "chevron-right" : "chevron-down", 10.5, p.dim))
                       .child(icon("message-square", 12, p.muted))
                       .child(
                         div()
@@ -2563,14 +2587,15 @@ export default class Linear extends View {
                           .text_color(p.muted)
                           .child(
                             `Comments (${this.detailComments.length})${
-                              this.detailComments.length > 100 ? " · latest 100 shown" : ""
+                              !this.commentsHidden && this.detailComments.length > 100 ? " · latest 100 shown" : ""
                             }${this.detailLoading ? " · loading…" : ""}`,
                           ),
                       ),
                   )
-                  .children(
-                    this.detailComments.slice(-100).map((c, idx) =>
-                      v_flex()
+                  .when(!this.commentsHidden, (el) => el.children(
+                    this.detailComments.slice(-100).map((c, idx) => {
+                      const collapsed = this.collapsedComments.has(c.id);
+                      return v_flex()
                         .p(8)
                         .gap(4)
                         .rounded(8)
@@ -2579,14 +2604,32 @@ export default class Linear extends View {
                         .bg(p.raised)
                         .child(
                           h_flex()
+                            .id(`detail-comment-toggle-${c.id}`)
                             .gap(4)
                             .items_center()
-                            .child(icon("user", 10.5, p.dim))
-                            .child(div().text_size(10.5).font_medium().text_color(p.fg).child(c.author))
-                            .child(div().flex_1())
-                            .child(div().text_size(10).text_color(p.dim).child(ago(c.createdAt))),
+                            .rounded(4)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(p.hover))
+                            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                            .on_click((_e, cx) => {
+                              cx.stop_propagation();
+                              if (this.collapsedComments.has(c.id)) this.collapsedComments.delete(c.id);
+                              else this.collapsedComments.add(c.id);
+                              cx.notify();
+                            })
+                            .child(icon(collapsed ? "chevron-right" : "chevron-down", 10.5, p.dim))
+                            .child(
+                              div().min_w(0).truncate().text_size(10.5).font_medium().text_color(p.fg)
+                                .when(collapsed, (author) => author.max_w(120))
+                                .child(c.author),
+                            )
+                            .child(
+                              div().flex_1().min_w(0).truncate().text_size(10.5).text_color(p.ink(p.dim, p.raised))
+                                .when(collapsed, (preview) => preview.child(commentPreview(c.body))),
+                            )
+                            .child(div().flex_none().text_size(10).text_color(p.dim).child(ago(c.createdAt))),
                         )
-                        .child(
+                        .when(!collapsed, (card) => card.child(
                           div()
                             .w_full()
                             .min_w(0)
@@ -2595,9 +2638,9 @@ export default class Linear extends View {
                                 .raw_html(false)
                                 .on_link_click((url, cx) => openUrl(url, cx)),
                             ),
-                        ),
-                    ),
-                  )
+                        ));
+                    }),
+                  ))
                   .child(
                     v_flex()
                       .gap(6)

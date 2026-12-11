@@ -93,6 +93,12 @@ function makeEl(tag, extra = {}) {
           return proxy;
         };
       }
+      if (prop === "on_link_click") {
+        return (fn) => {
+          target._onLinkClick = fn;
+          return proxy;
+        };
+      }
       if (prop === "on_mouse_down") {
         return (_btn, fn) => {
           target._onMouseDown = fn;
@@ -1808,4 +1814,96 @@ test("detail-back and Escape clear detail error and cancel late fetchIssueDetail
   await flushTasks(activeHarness);
   assert.equal(inst.error, null);
   assert.doesNotMatch(collectText(inst.render(cx)).join(" | "), /Late detail 500/);
+});
+
+test("detail branch action and comment toggles keep the composer and stable Markdown keys", async () => {
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const issue = {
+    id: "p-1", identifier: "P-1", ws: "personal", title: "Issue detail", team: "P",
+    state: "Todo", branchName: "shel/p-1", assigneeName: "Hidden Assignee",
+  };
+  inst.openDetail(issue, cx);
+  const comments = [
+    { id: "first", author: "Alice", body: "**First**\ncomment" },
+    { id: "second", author: "Bob", body: "[Second](https://example.com)" },
+  ];
+  inst.detailComments = comments;
+  const rev = inst.detailRev;
+  const sectionId = "detail-comments-toggle";
+  const firstId = "detail-comment-toggle-first";
+  const commentViews = (tree) => findAll(tree, (node) => node.tag === "TextView" && node._id.startsWith("cmt-"));
+
+  let tree = inst.render(cx);
+  const toolbar = findAll(tree, (node) => node._children?.some((child) => child?._id === "detail-open"))[0];
+  const openIndex = toolbar._children.findIndex((child) => child?._id === "detail-open");
+  const branchButton = toolbar._children[openIndex + 1];
+  assert.equal(branchButton._id, "detail-copy-branch");
+  assert.equal(branchButton._tooltip, "Copy branch: shel/p-1");
+  assert.doesNotMatch(collectText(tree).join(" "), /shel\/p-1|Hidden Assignee/);
+  clickNode(tree, "detail-copy-branch", cx);
+  assert.equal(activeHarness.clipboard, issue.branchName);
+  assert.match(findById(inst.render(cx), "detail-copy-branch")._children[0]._svg, /check\.svg$/);
+
+  const keys = commentViews(tree).map((node) => node._id);
+  assert.equal(keys.length, 2);
+  clickNode(tree, firstId, cx);
+  tree = inst.render(cx);
+  assert.deepEqual(commentViews(tree).map((node) => node._id), [keys[1]]);
+  assert.match(collectText(findById(tree, firstId)).join(" "), /Alice First comment/);
+  commentViews(tree)[0]._onLinkClick("https://example.com", cx);
+  assert.deepEqual(activeHarness.openedUrls, ["https://example.com/"]);
+
+  clickNode(tree, sectionId, cx);
+  tree = inst.render(cx);
+  assert.equal(findById(tree, firstId), null);
+  assert.deepEqual(collectText(findById(tree, sectionId)), ["Comments (2)"]);
+  assert.ok(findById(tree, "post-comment-btn"));
+  assert.ok(findAll(tree, (node) => node.tag === "Textarea").some((node) => node._inputState === inst.commentInput));
+
+  inst.commentInput.focus();
+  tree._onKeyDown({ keystroke: "c" }, cx);
+  assert.equal(inst.commentsHidden, true);
+  inst.commentInput.blur();
+  tree._onKeyDown({ keystroke: "c" }, cx);
+  assert.deepEqual(commentViews(inst.render(cx)).map((node) => node._id), [keys[1]]);
+  clickNode(inst.render(cx), firstId, cx);
+  assert.deepEqual(commentViews(inst.render(cx)).map((node) => node._id), keys);
+  assert.equal(inst.detailRev, rev);
+
+  clickNode(inst.render(cx), firstId, cx);
+  inst.openDetail(issue, cx);
+  assert.ok(inst.collapsedComments.has("first"));
+  inst.openDetail({ ...issue, id: "p-2", branchName: null }, cx);
+  assert.equal(inst.collapsedComments.size, 0);
+  assert.equal(findById(inst.render(cx), "detail-copy-branch"), null);
+});
+
+test("commentsHidden round-trips through existing preferences and c is detail-only", async () => {
+  activeHarness.localStorageMock.setItem(PREFS_KEY, JSON.stringify({ collapsedGroups: { todo: true } }));
+  const { inst, cx } = mountView(Linear);
+  const { inst: peer } = mountView(Linear);
+  await flushTasks(activeHarness);
+  assert.equal(inst.commentsHidden, false);
+  inst.render(cx)._onKeyDown({ keystroke: "c" }, cx);
+  assert.equal(inst.commentsHidden, false);
+
+  const issue = { id: "p-1", identifier: "P-1", ws: "personal", title: "Issue detail", team: "P", state: "Todo" };
+  inst.openDetail(issue, cx);
+  clickNode(inst.render(cx), "detail-comments-toggle", cx);
+  assert.equal(peer.commentsHidden, true);
+  peer.savePrefs();
+  const saved = JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY));
+  assert.equal(saved.commentsHidden, true);
+  assert.deepEqual(saved.collapsedGroups, { todo: true });
+
+  peer.close();
+  inst.close();
+  const { inst: remounted, cx: remountedCx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  assert.equal(remounted.commentsHidden, true);
+  remounted.openDetail({ ...issue, id: "p-2" }, remountedCx);
+  assert.equal(remounted.commentsHidden, true);
+  remounted.render(remountedCx)._onKeyDown({ keystroke: "c" }, remountedCx);
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).commentsHidden, false);
 });
