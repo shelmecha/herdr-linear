@@ -692,7 +692,9 @@ test("detail metadata, chips, and header keep project and due controls in place"
     await flushTasks(activeHarness);
     const tree = view.render();
     const meta = findById(tree, "detail-meta");
-    assert.deepEqual(collectText(meta), ["Personal · App", projectLabel]);
+    assert.deepEqual(collectText(meta), ["Personal · App", "·", projectLabel]);
+    assert.equal(findAll(meta, (node) => /folder\.svg$/.test(node._svg ?? "")).length, 0);
+    assert.equal(findAll(meta, (node) => /layers\.svg$/.test(node._svg ?? "")).length, 1);
     assert.equal(findAll(meta, (node) => typeof node._onClick === "function").length, 0);
     const chips = findById(tree, "detail-properties");
     assert.deepEqual(chips._children.map((child) => child._id), ["pick-state", "pick-prio", "pick-due"]);

@@ -3,6 +3,7 @@
 ## 0.3.3 — 2026-12-12
 
 - Open the project pane from the issue list using the folder button beside Refresh, the project filter, or `p`. Choose a project or milestone to filter the list. The panel remembers both filters.
+- The issue meta line reads `workspace · team · project` with a dot before the project in place of the folder icon.
 
 ## 0.3.2 — 2026-12-11
 

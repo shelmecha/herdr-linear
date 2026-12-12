@@ -2524,7 +2524,7 @@ export default class Linear extends View {
                     h_flex()
                       .id("detail-meta")
                       .flex_wrap()
-                      .gap(8)
+                      .gap(6)
                       .items_center()
                       .text_size(10.5)
                       .text_color(p.dim)
@@ -2536,8 +2536,8 @@ export default class Linear extends View {
                           .child(div().child(`${meta?.label ?? issue.ws} · ${issue.teamName || issue.team}`)),
                       )
                       .child(
-                        h_flex().min_w(0).max_w("100%").gap(4).items_center()
-                          .child(icon("folder", 10.5, p.dim))
+                        h_flex().min_w(0).max_w("100%").gap(6).items_center()
+                          .child(div().flex_none().child("·"))
                           .child(div().min_w(0).truncate().child(projectLabel)),
                       ),
                   ),
