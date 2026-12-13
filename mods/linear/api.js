@@ -1057,6 +1057,23 @@ export function serializeCache({ metas = {}, issues = [], savedAt = Date.now() }
   return JSON.stringify({ v: 1, savedAt, metas: safeMetas, issues: safeIssues });
 }
 
+function hydrateCachedProject(p) {
+  if (!p || typeof p !== "object" || !p.id) return null;
+  if (typeof p.statusType === "string" && Array.isArray(p.teams) && Array.isArray(p.milestones)) {
+    return p;
+  }
+  const base = normalizeProjectNode(p);
+  const teamKeys = Array.isArray(p.teamKeys) ? p.teamKeys.filter((k) => typeof k === "string" && k) : base.teamKeys;
+  const teamIds = Array.isArray(p.teamIds) ? p.teamIds.filter((id) => typeof id === "string" && id) : base.teamIds;
+  const teams = Array.isArray(p.teams) && p.teams.length
+    ? p.teams
+    : teamKeys.map((k, i) => ({ id: teamIds[i] ?? k, key: k, name: k }));
+  const milestones = Array.isArray(p.milestones)
+    ? p.milestones.filter((m) => Boolean(m && typeof m === "object" && m.id && m.name))
+    : base.milestones;
+  return { ...base, teamKeys, teamIds, teams, milestones };
+}
+
 export function hydrateCache(raw) {
   if (typeof raw !== "string" || !raw) return null;
   try {
@@ -1066,7 +1083,7 @@ export function hydrateCache(raw) {
     const safeMetas = {};
     for (const [k, m] of Object.entries(rawMetas)) {
       if (!m || typeof m !== "object" || Array.isArray(m) || RESERVED_OBJ_KEYS.has(k)) continue;
-      const safeProjects = Array.isArray(m.projects) ? m.projects.filter((p) => Boolean(p && typeof p === "object")) : [];
+      const safeProjects = Array.isArray(m.projects) ? m.projects.map(hydrateCachedProject).filter(Boolean) : [];
       safeMetas[k] = {
         ws: typeof m.ws === "string" ? m.ws : k,
         label: typeof m.label === "string" ? m.label : k,
@@ -1077,7 +1094,7 @@ export function hydrateCache(raw) {
         teams: Array.isArray(m.teams) ? m.teams.filter((t) => Boolean(t && typeof t === "object")) : [],
         projects: safeProjects,
         allProjects: Array.isArray(m.allProjects)
-          ? m.allProjects.filter((p) => Boolean(p && typeof p === "object"))
+          ? m.allProjects.map(hydrateCachedProject).filter(Boolean)
           : safeProjects,
         projectStatuses: Array.isArray(m.projectStatuses)
           ? m.projectStatuses.filter((x) => Boolean(x && typeof x === "object"))

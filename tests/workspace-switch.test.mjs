@@ -2666,6 +2666,13 @@ test("Project Detail: opens from row & Issue Detail meta, loads detail, edits st
   assert.ok(findById(tree, "issue-p-1"));
   assert.equal(findById(tree, "issue-p-3"), null);
 
+  // Stale projectDetailMilestone not in project's milestones falls back to "all"
+  inst.projectDetailMilestone = "missing-ms-id";
+  tree = inst.render(cx);
+  assert.ok(findById(tree, "issue-p-1"));
+  assert.ok(findById(tree, "issue-p-3"));
+  inst.projectDetailMilestone = "phase-1";
+
   clickNode(tree, "issue-p-1", cx);
   await flushTasks(activeHarness);
   assert.equal(inst.mode, "detail");
@@ -2712,4 +2719,11 @@ test("Project Detail: opens from row & Issue Detail meta, loads detail, edits st
   assert.equal(inst.error, null, "Healthy work must not receive personal's stale project detail or mutation errors");
   assert.match(inst.errorsByWs.personal ?? "", /Project mut failed/);
   assert.equal(inst.errorsByWs.work, undefined);
+
+  // 6. Status|Flat toggle is hidden on single-status tabs (Completed), and empty workspace shows "No projects"
+  clickNode(inst.render(cx), "proj-tab-completed", cx);
+  assert.equal(findById(inst.render(cx), "proj-group-control"), null);
+  inst.metas = { ...inst.metas, work: { ...inst.metas.work, allProjects: [], projects: [] } };
+  clickNode(inst.render(cx), "proj-tab-all", cx);
+  assert.ok(collectText(inst.render(cx)).includes("No projects"));
 });

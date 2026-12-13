@@ -1495,15 +1495,20 @@ test("parseWorkspaceMeta separates allProjects vs open projects, sorts projectSt
   assert.equal(hydrated.metas.work.allProjects[0].content, undefined);
   assert.equal(hydrated.metas.work.allProjects[0].updates, undefined);
 
-  // Legacy v1 cache without allProjects / projectStatuses hydrates cleanly
+  // Legacy v1 cache without allProjects / projectStatuses hydrates cleanly & normalizes legacy projects
   const legacyRaw = JSON.stringify({
     v: 1,
     savedAt: 100,
-    metas: { personal: { ws: "personal", label: "Personal", teams: [], projects: [{ id: "p1", name: "Alpha" }] } },
+    metas: { personal: { ws: "personal", label: "Personal", teams: [], projects: [{ id: "p1", name: "Alpha", state: "started", teamKeys: ["P"] }] } },
     issues: [],
   });
   const legacy = hydrateCache(legacyRaw);
-  assert.deepEqual(legacy.metas.personal.allProjects, [{ id: "p1", name: "Alpha" }]);
+  assert.equal(legacy.metas.personal.allProjects[0].id, "p1");
+  assert.equal(legacy.metas.personal.allProjects[0].name, "Alpha");
+  assert.equal(legacy.metas.personal.allProjects[0].statusType, "started");
+  assert.equal(legacy.metas.personal.allProjects[0].progress, 0);
+  assert.deepEqual(legacy.metas.personal.allProjects[0].teamKeys, ["P"]);
+  assert.deepEqual(legacy.metas.personal.allProjects[0].milestones, []);
   assert.deepEqual(legacy.metas.personal.projectStatuses, []);
 });
 

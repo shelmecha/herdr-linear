@@ -1486,6 +1486,10 @@ export default class Linear extends View {
           updates,
           milestones: merged.milestones ?? [],
         };
+        if (this.projectDetailMilestone !== "all" &&
+            !(this.projectDetailData.milestones ?? []).some((ms) => ms.id === this.projectDetailMilestone)) {
+          this.projectDetailMilestone = "all";
+        }
         this.lastDetailProject = merged;
         const existingMeta = this.metas?.[targetWs];
         if (existingMeta) {
@@ -4429,7 +4433,10 @@ export default class Linear extends View {
                     .hover((st) => st.bg(p.hover))
                     .tooltip(`Show ${tab.label} (${index + 1})`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => this.setProjectTab(tab.id, cx))
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      this.setProjectTab(tab.id, cx);
+                    })
                     .child(tab.label)
                     .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}`)));
                 }),
@@ -4478,36 +4485,41 @@ export default class Linear extends View {
                     ),
                   ),
               )
-              .child(
-                h_flex()
-                  .id("proj-group-control")
-                  .flex_none()
-                  .items_center()
-                  .rounded(5)
-                  .bg(p.raised)
-                  .p(1)
-                  .children(
-                    [
-                      { id: "status", label: "Status" },
-                      { id: "none", label: "Flat" },
-                    ].map((gm) =>
-                      h_flex()
-                        .id(`proj-group-${gm.id}`)
-                        .h(20)
-                        .px(6)
-                        .items_center()
-                        .rounded(4)
-                        .cursor_pointer()
-                        .text_size(10)
-                        .text_color(this.projectGroupBy === gm.id ? p.fg : p.muted)
-                        .when(this.projectGroupBy === gm.id, (el) => el.bg(p.selected))
-                        .hover((st) => st.bg(p.hover))
-                        .tooltip(`Group: ${gm.label} (g to toggle)`)
-                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                        .on_click((_e, cx) => this.setProjectGroupBy(gm.id, cx))
-                        .child(gm.label),
+              .when(this.projectTab === "all" || this.projectTab === "active", (el) =>
+                el.child(
+                  h_flex()
+                    .id("proj-group-control")
+                    .flex_none()
+                    .items_center()
+                    .rounded(5)
+                    .bg(p.raised)
+                    .p(1)
+                    .children(
+                      [
+                        { id: "status", label: "Status" },
+                        { id: "none", label: "Flat" },
+                      ].map((gm) =>
+                        h_flex()
+                          .id(`proj-group-${gm.id}`)
+                          .h(20)
+                          .px(6)
+                          .items_center()
+                          .rounded(4)
+                          .cursor_pointer()
+                          .text_size(10)
+                          .text_color(this.projectGroupBy === gm.id ? p.fg : p.muted)
+                          .when(this.projectGroupBy === gm.id, (el) => el.bg(p.selected))
+                          .hover((st) => st.bg(p.hover))
+                          .tooltip(`Group: ${gm.label} (g to toggle)`)
+                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                          .on_click((_e, cx) => {
+                            cx.stop_propagation();
+                            this.setProjectGroupBy(gm.id, cx);
+                          })
+                          .child(gm.label),
+                      ),
                     ),
-                  ),
+                ),
               ),
           ),
       )
@@ -4622,10 +4634,16 @@ export default class Linear extends View {
     const detailContent = this.projectDetailData?.content ?? "";
     const latestUpdate = detailUpdates[0] ?? null;
 
+    const effectiveDetailMilestone =
+      this.projectDetailMilestone !== "all" &&
+      detailMilestones.some((ms) => ms.id === this.projectDetailMilestone)
+        ? this.projectDetailMilestone
+        : "all";
+
     const shownIssues =
-      this.projectDetailMilestone === "all"
+      effectiveDetailMilestone === "all"
         ? projectIssues
-        : projectIssues.filter((i) => i.milestoneId === this.projectDetailMilestone);
+        : projectIssues.filter((i) => i.milestoneId === effectiveDetailMilestone);
 
     const teamLabel = project.teams?.length
       ? project.teams.map((tm) => (tm.key && tm.name && tm.name !== tm.key ? `${tm.key} · ${tm.name}` : (tm.name || tm.key))).join(", ")
@@ -5309,8 +5327,8 @@ export default class Linear extends View {
                             .rounded(5)
                             .cursor_pointer()
                             .text_size(10.5)
-                            .bg(this.projectDetailMilestone === "all" ? p.selected : p.raised)
-                            .text_color(this.projectDetailMilestone === "all" ? p.fg : p.muted)
+                            .bg(effectiveDetailMilestone === "all" ? p.selected : p.raised)
+                            .text_color(effectiveDetailMilestone === "all" ? p.fg : p.muted)
                             .hover((s) => s.bg(p.hover))
                             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                             .on_click((_e, cx) => {
@@ -5323,7 +5341,7 @@ export default class Linear extends View {
                         .children(
                           detailMilestones.map((ms) => {
                             const msCount = projectIssues.filter((i) => i.milestoneId === ms.id).length;
-                            const active = this.projectDetailMilestone === ms.id;
+                            const active = effectiveDetailMilestone === ms.id;
                             return h_flex()
                               .id(`proj-ms-filter-${ms.id}`)
                               .h(22)
@@ -5360,7 +5378,7 @@ export default class Linear extends View {
                         .text_size(11.5)
                         .text_color(p.dim)
                         .child(
-                          this.projectDetailMilestone !== "all"
+                          effectiveDetailMilestone !== "all"
                             ? "No open issues in this milestone."
                             : "No open issues in this project.",
                         ),
