@@ -23,6 +23,17 @@ const STATE_TYPE_RANK = {
   canceled: 5,
 };
 
+const PROJECT_FIELDS = `id name url state color
+      description progress
+      startDate targetDate completedAt
+      priority priorityLabel health
+      status { id name type color position }
+      lead { id name }
+      teams(first: 10) { nodes { id key name } }
+      projectMilestones(first: 10) {
+        nodes { id name targetDate sortOrder status progress }
+      }`;
+
 export const METADATA_QUERY = `query WorkspaceMeta($teamsAfter: String, $projectsAfter: String) {
   viewer { id name }
   organization { id name urlKey }
@@ -33,11 +44,11 @@ export const METADATA_QUERY = `query WorkspaceMeta($teamsAfter: String, $project
       states(first: 50) { nodes { id name type color position } }
     }
   }
-  projects(first: 100, after: $projectsAfter) {
+  projectStatuses { nodes { id name type color position } }
+  projects(first: 50, after: $projectsAfter) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id name state
-      teams(first: 15) { nodes { id key } }
+      ${PROJECT_FIELDS}
     }
   }
 }`;
@@ -53,11 +64,10 @@ export const TEAMS_PAGE_QUERY = `query TeamsPage($after: String!) {
 }`;
 
 export const PROJECTS_PAGE_QUERY = `query ProjectsPage($after: String!) {
-  projects(first: 100, after: $after) {
+  projects(first: 50, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id name state
-      teams(first: 15) { nodes { id key } }
+      ${PROJECT_FIELDS}
     }
   }
 }`;
@@ -104,7 +114,34 @@ export const PROJECT_MILESTONES_QUERY = `query ProjectMilestones($id: String!, $
   project(id: $id) {
     projectMilestones(first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
-      nodes { id name targetDate sortOrder }
+      nodes { id name description targetDate sortOrder status progress }
+    }
+  }
+}`;
+
+export const PROJECT_DETAIL_QUERY = `query ProjectDetail($id: String!) {
+  project(id: $id) {
+    id name url state color description content progress scope
+    startDate targetDate completedAt
+    priority priorityLabel health
+    status { id name type color position }
+    lead { id name }
+    teams(first: 15) { nodes { id key name } }
+    projectMilestones(first: 100) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id name description targetDate sortOrder status progress }
+    }
+    projectUpdates(first: 5) {
+      nodes { id body health createdAt user { id name } }
+    }
+  }
+}`;
+
+export const UPDATE_PROJECT_MUTATION = `mutation UpdateProject($id: String!, $input: ProjectUpdateInput!) {
+  projectUpdate(id: $id, input: $input) {
+    success
+    project {
+      ${PROJECT_FIELDS}
     }
   }
 }`;
@@ -375,21 +412,69 @@ function normalizeTeamNode(t) {
   };
 }
 
-function normalizeProjectNodes(nodes = []) {
-  const closedProjectStates = new Set(["canceled", "completed"]);
-  return nodes
-    .filter((p) => Boolean(p && typeof p === "object" && p.id && !closedProjectStates.has(String(p.state ?? "").toLowerCase())))
-    .map((p) => {
-      const teamNodes = (p.teams?.nodes ?? []).filter((t) => Boolean(t && typeof t === "object"));
-      return {
-        id: p.id,
-        name: p.name ?? "",
-        state: p.state ?? "",
-        teamKeys: teamNodes.map((t) => t.key).filter(Boolean),
-        teamIds: teamNodes.map((t) => t.id).filter(Boolean),
-      };
-    });
+export function sortProjectStatuses(statuses = []) {
+  return [...statuses]
+    .filter((s) => Boolean(s && typeof s === "object" && s.id))
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || String(a.name ?? "").localeCompare(String(b.name ?? "")))
+    .map((s) => ({
+      id: s.id,
+      name: s.name ?? "",
+      type: String(s.type ?? "").toLowerCase(),
+      color: s.color ?? null,
+      position: s.position ?? 0,
+    }));
 }
+
+const PROJECT_HEALTHS = new Set(["onTrack", "atRisk", "offTrack"]);
+
+function normalizeMilestoneNode(m) {
+  return {
+    id: m.id,
+    name: m.name ?? "",
+    targetDate: m.targetDate ?? null,
+    sortOrder: Number.isFinite(m.sortOrder) ? m.sortOrder : 0,
+    status: m.status ?? null,
+    progress: Number.isFinite(m.progress) ? m.progress : 0,
+    description: m.description ?? null,
+  };
+}
+
+export function normalizeProjectNode(p) {
+  if (!p || typeof p !== "object" || !p.id) return null;
+  const teamNodes = (p.teams?.nodes ?? []).filter((t) => Boolean(t && typeof t === "object"));
+  const progress = Number.isFinite(p.progress) ? Math.max(0, Math.min(1, p.progress)) : 0;
+  const milestones = (p.projectMilestones?.nodes ?? [])
+    .filter((m) => Boolean(m && typeof m === "object" && m.id && m.name))
+    .map(normalizeMilestoneNode)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+  return {
+    id: p.id,
+    name: p.name ?? "",
+    url: p.url ?? "",
+    color: p.color ?? null,
+    description: p.description ?? "",
+    progress,
+    startDate: p.startDate ?? null,
+    targetDate: p.targetDate ?? null,
+    completedAt: p.completedAt ?? null,
+    priority: Number.isFinite(p.priority) ? p.priority : 0,
+    priorityLabel: p.priorityLabel ?? "",
+    health: PROJECT_HEALTHS.has(p.health) ? p.health : null,
+    statusId: p.status?.id ?? null,
+    statusName: p.status?.name ?? (p.state ?? ""),
+    statusType: String(p.status?.type ?? p.state ?? "").toLowerCase(),
+    statusColor: p.status?.color ?? null,
+    state: p.status?.type ?? p.state ?? "",
+    leadId: p.lead?.id ?? null,
+    leadName: p.lead?.name ?? null,
+    teamKeys: teamNodes.map((t) => t.key).filter(Boolean),
+    teamIds: teamNodes.map((t) => t.id).filter(Boolean),
+    teams: teamNodes.map((t) => ({ id: t.id, key: t.key ?? "", name: t.name ?? t.key ?? "" })),
+    milestones,
+  };
+}
+
+const isClosedProject = (p) => p.statusType === "completed" || p.statusType === "canceled";
 
 export function parseWorkspaceMeta(json, wsKey = "personal", fallbackLabel = null, extraTeams = [], extraProjects = []) {
   const message = json?.errors?.[0]?.message;
@@ -402,10 +487,13 @@ export function parseWorkspaceMeta(json, wsKey = "personal", fallbackLabel = nul
   }
   const teams = [...teamById.values()];
   const projById = new Map();
-  for (const normP of normalizeProjectNodes([...(data.projects?.nodes ?? []), ...extraProjects])) {
+  for (const rawP of [...(data.projects?.nodes ?? []), ...extraProjects]) {
+    const normP = normalizeProjectNode(rawP);
     if (normP?.id) projById.set(normP.id, normP);
   }
-  const projects = [...projById.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const allProjects = [...projById.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const projects = allProjects.filter((p) => !isClosedProject(p));
+  const projectStatuses = sortProjectStatuses(data.projectStatuses?.nodes ?? []);
 
   return {
     ws: wsKey,
@@ -416,6 +504,8 @@ export function parseWorkspaceMeta(json, wsKey = "personal", fallbackLabel = nul
     viewerName: data.viewer?.name ?? "",
     teams,
     projects,
+    allProjects,
+    projectStatuses,
     issuesTruncated: false,
   };
 }
@@ -717,6 +807,53 @@ export async function fetchProjectMilestones(apiKey, projectId, fetchImpl = fetc
   return milestones;
 }
 
+export async function fetchProjectDetail(apiKey, projectId, fetchImpl = fetch, scheduleTimeout = null) {
+  const json = await graphqlRequest(
+    apiKey, PROJECT_DETAIL_QUERY, { id: projectId }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout,
+  );
+  const project = json?.data?.project;
+  if (!project || typeof project !== "object") throw new Error("Project unavailable");
+  const conn = project.projectMilestones;
+  const rawMilestones = [...(conn?.nodes ?? [])];
+  let after = conn?.pageInfo?.hasNextPage && conn.pageInfo.endCursor ? conn.pageInfo.endCursor : null;
+  for (let page = 0; page < 20 && after; page++) {
+    const next = await graphqlRequest(
+      apiKey, PROJECT_MILESTONES_QUERY, { id: projectId, after }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout,
+    );
+    const c = next?.data?.project?.projectMilestones;
+    rawMilestones.push(...(c?.nodes ?? []));
+    after = c?.pageInfo?.hasNextPage && c.pageInfo.endCursor ? c.pageInfo.endCursor : null;
+  }
+  const normalized = normalizeProjectNode({ ...project, projectMilestones: { nodes: rawMilestones } });
+  const updates = (project.projectUpdates?.nodes ?? [])
+    .filter((u) => Boolean(u && typeof u === "object" && u.id))
+    .map((u) => ({
+      id: u.id,
+      body: u.body ?? "",
+      health: PROJECT_HEALTHS.has(u.health) ? u.health : null,
+      createdAt: u.createdAt ?? "",
+      author: u.user?.name ?? "Unknown",
+    }))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return {
+    ...normalized,
+    content: typeof project.content === "string" ? project.content : "",
+    scope: Number.isFinite(project.scope) ? project.scope : null,
+    updates,
+  };
+}
+
+export async function updateProjectFields(apiKey, projectId, input, fetchImpl = fetch, scheduleTimeout = null) {
+  const json = await graphqlRequest(
+    apiKey, UPDATE_PROJECT_MUTATION, { id: projectId, input }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout,
+  );
+  const res = json?.data?.projectUpdate;
+  if (!res?.success || !res?.project) throw new Error("Linear rejected projectUpdate");
+  const normalized = normalizeProjectNode(res.project);
+  if (!normalized) throw new Error("Linear returned an invalid project payload");
+  return normalized;
+}
+
 export async function updateIssueFields(
   apiKey,
   issueId,
@@ -888,6 +1025,12 @@ function sanitizeCachedIssue(i) {
   };
 }
 
+function stripProjectForCache(p) {
+  if (!p || typeof p !== "object") return p;
+  const { content: _c, updates: _u, ...rest } = p;
+  return rest;
+}
+
 export function serializeCache({ metas = {}, issues = [], savedAt = Date.now() }) {
   const safeMetas = {};
   for (const [k, m] of Object.entries(metas ?? {})) {
@@ -900,7 +1043,13 @@ export function serializeCache({ metas = {}, issues = [], savedAt = Date.now() }
       viewerId: m.viewerId,
       viewerName: m.viewerName,
       teams: Array.isArray(m.teams) ? m.teams : [],
-      projects: Array.isArray(m.projects) ? m.projects : [],
+      projects: Array.isArray(m.projects) ? m.projects.map(stripProjectForCache) : [],
+      allProjects: Array.isArray(m.allProjects)
+        ? m.allProjects.map(stripProjectForCache)
+        : Array.isArray(m.projects)
+          ? m.projects.map(stripProjectForCache)
+          : [],
+      projectStatuses: Array.isArray(m.projectStatuses) ? m.projectStatuses : [],
       issuesTruncated: Boolean(m.issuesTruncated),
     };
   }
@@ -917,6 +1066,7 @@ export function hydrateCache(raw) {
     const safeMetas = {};
     for (const [k, m] of Object.entries(rawMetas)) {
       if (!m || typeof m !== "object" || Array.isArray(m) || RESERVED_OBJ_KEYS.has(k)) continue;
+      const safeProjects = Array.isArray(m.projects) ? m.projects.filter((p) => Boolean(p && typeof p === "object")) : [];
       safeMetas[k] = {
         ws: typeof m.ws === "string" ? m.ws : k,
         label: typeof m.label === "string" ? m.label : k,
@@ -925,7 +1075,13 @@ export function hydrateCache(raw) {
         viewerId: m.viewerId ?? null,
         viewerName: typeof m.viewerName === "string" ? m.viewerName : "",
         teams: Array.isArray(m.teams) ? m.teams.filter((t) => Boolean(t && typeof t === "object")) : [],
-        projects: Array.isArray(m.projects) ? m.projects.filter((p) => Boolean(p && typeof p === "object")) : [],
+        projects: safeProjects,
+        allProjects: Array.isArray(m.allProjects)
+          ? m.allProjects.filter((p) => Boolean(p && typeof p === "object"))
+          : safeProjects,
+        projectStatuses: Array.isArray(m.projectStatuses)
+          ? m.projectStatuses.filter((x) => Boolean(x && typeof x === "object"))
+          : [],
         issuesTruncated: Boolean(m.issuesTruncated),
       };
     }

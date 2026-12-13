@@ -1017,3 +1017,229 @@ export function formatTerminalBrief(issue, comments = []) {
   }
   return parts.join(" — ");
 }
+
+export const PROJECT_TABS = [
+  { id: "all", label: "All", types: null },
+  { id: "active", label: "Active", types: ["started", "planned", "paused"] },
+  { id: "backlog", label: "Backlog", types: ["backlog"] },
+  { id: "completed", label: "Completed", types: ["completed"] },
+  { id: "canceled", label: "Canceled", types: ["canceled"] },
+];
+
+export const PROJECT_TARGET_PRESETS = [
+  { id: "today", label: "Today" },
+  { id: "plus_7d", label: "+7d" },
+  { id: "plus_14d", label: "+14d" },
+  { id: "plus_30d", label: "+30d" },
+  { id: "clear", label: "Clear" },
+];
+
+const PROJECT_STATUS_RANK = {
+  started: 0,
+  planned: 1,
+  paused: 2,
+  backlog: 3,
+  completed: 4,
+  canceled: 5,
+};
+
+const PROJECT_STATUS_FALLBACK_LABEL = {
+  started: "In Progress",
+  planned: "Planned",
+  paused: "Paused",
+  backlog: "Backlog",
+  completed: "Completed",
+  canceled: "Canceled",
+};
+
+const PROJECT_LIST_ACTIONS = new Map([
+  ["enter", "detail"],
+  ["escape", "escape"],
+  ["/", "search"],
+  ["r", "refresh"],
+  ["o", "browser"],
+  ["g", "group"],
+  ["shift-p", "issues"],
+]);
+
+function projectStatusTypeOf(project) {
+  return String(project?.statusType ?? project?.state ?? "").toLowerCase();
+}
+
+export function presetProjectTargetDate(presetId, now = new Date()) {
+  if (presetId === "clear" || !presetId) return null;
+  if (presetId === "today") return todayIso(now);
+  if (presetId === "plus_7d") return addDaysIso(now, 7);
+  if (presetId === "plus_14d") return addDaysIso(now, 14);
+  if (presetId === "plus_30d") return addDaysIso(now, 30);
+  return null;
+}
+
+export function projectStatusIconName(statusType) {
+  const st = String(statusType ?? "").toLowerCase();
+  if (st === "backlog") return "proj-backlog";
+  if (st === "planned") return "proj-planned";
+  if (st === "started") return "proj-started";
+  if (st === "paused") return "proj-paused";
+  if (st === "completed") return "proj-completed";
+  if (st === "canceled") return "proj-canceled";
+  return "proj-planned";
+}
+
+export function projectHealthMeta(health) {
+  if (health === "onTrack") return { label: "On track", tone: "success" };
+  if (health === "atRisk") return { label: "At risk", tone: "warning" };
+  if (health === "offTrack") return { label: "Off track", tone: "danger" };
+  return null;
+}
+
+export function projectProgressPercent(progress) {
+  if (!Number.isFinite(progress)) return 0;
+  return Math.round(Math.max(0, Math.min(1, progress)) * 100);
+}
+
+export function milestoneProgressPercent(progress) {
+  if (!Number.isFinite(progress)) return 0;
+  return Math.round(Math.max(0, Math.min(100, progress)));
+}
+
+function matchesProjectTab(project, spec) {
+  return !spec?.types || spec.types.includes(projectStatusTypeOf(project));
+}
+
+export function projectTabCounts(projects = []) {
+  return Object.fromEntries(
+    PROJECT_TABS.map((spec) => [
+      spec.id,
+      projects.filter((project) => matchesProjectTab(project, spec)).length,
+    ]),
+  );
+}
+
+export function filterProjects(projects = [], { tab = "active", text = "" } = {}) {
+  const spec = PROJECT_TABS.find((t) => t.id === tab) ?? null;
+  const needle = String(text ?? "").trim().toLowerCase();
+
+  const filtered = projects.filter((p) => {
+    if (!p || typeof p !== "object") return false;
+    if (!matchesProjectTab(p, spec)) return false;
+    if (needle) {
+      const healthLabel = projectHealthMeta(p.health)?.label ?? "";
+      const msBlob = (p.milestones ?? []).map((m) => m?.name ?? "").join(" ");
+      const teamBlob = (p.teamKeys ?? []).join(" ");
+      const hay = `${p.name ?? ""} ${p.description ?? ""} ${p.statusName ?? ""} ${p.leadName ?? ""} ${teamBlob} ${p.health ?? ""} ${healthLabel} ${msBlob}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+
+  return filtered.sort((a, b) => {
+    const ra = PROJECT_STATUS_RANK[projectStatusTypeOf(a)] ?? 6;
+    const rb = PROJECT_STATUS_RANK[projectStatusTypeOf(b)] ?? 6;
+    if (ra !== rb) return ra - rb;
+    const pa = a.priority > 0 ? a.priority : 99;
+    const pb = b.priority > 0 ? b.priority : 99;
+    if (pa !== pb) return pa - pb;
+    if (a.targetDate && !b.targetDate) return -1;
+    if (!a.targetDate && b.targetDate) return 1;
+    if (a.targetDate && b.targetDate && a.targetDate !== b.targetDate) {
+      return String(a.targetDate).localeCompare(String(b.targetDate));
+    }
+    return String(a.name ?? "").localeCompare(String(b.name ?? ""));
+  });
+}
+
+export function groupProjectsByStatus(projects = [], groupBy = "status") {
+  if (!groupBy || groupBy === "none") {
+    return [{ key: "all", label: null, statusType: null, projects }];
+  }
+  const map = new Map();
+  for (const project of projects) {
+    const statusType = projectStatusTypeOf(project);
+    const label = project.statusName || PROJECT_STATUS_FALLBACK_LABEL[statusType] || "Other";
+    const key = `${statusType || "other"}:${label}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        label,
+        statusType: statusType || null,
+        rank: PROJECT_STATUS_RANK[statusType] ?? 6,
+        projects: [],
+      });
+    }
+    map.get(key).projects.push(project);
+  }
+  if (map.size <= 1) {
+    return [{ key: "all", label: null, statusType: null, projects }];
+  }
+  return [...map.values()]
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.label.localeCompare(b.label)))
+    .map(({ key, label, statusType, projects: list }) => ({ key, label, statusType, projects: list }));
+}
+
+export function projectDateRangeLabel(startDate, targetDate) {
+  const start = shortTargetDate(startDate);
+  const target = shortTargetDate(targetDate);
+  if (start && target) return `${start} → ${target}`;
+  if (target) return target;
+  if (start) return `Started ${start}`;
+  return "";
+}
+
+export function isProjectOverdue(project, today = todayIso()) {
+  if (!project?.targetDate || !isValidIsoDate(project.targetDate)) return false;
+  const st = projectStatusTypeOf(project);
+  if (st === "completed" || st === "canceled") return false;
+  return project.targetDate < today;
+}
+
+export function completedStatusForWorkspace(projectStatuses = []) {
+  return (projectStatuses ?? []).find((s) => s && String(s.type ?? "").toLowerCase() === "completed") ?? null;
+}
+
+export function reconcileRefreshedProjects(
+  fetchedProjects = [],
+  overridesMap = null,
+  nowTs = Date.now(),
+  refreshStartSeq = Number.MAX_SAFE_INTEGER,
+  wsKey = null,
+) {
+  if (!(overridesMap instanceof Map) || overridesMap.size === 0) return fetchedProjects;
+  for (const [id, entry] of overridesMap.entries()) {
+    if (!entry) {
+      overridesMap.delete(id);
+      continue;
+    }
+    if (wsKey && entry.ws && entry.ws !== wsKey) continue;
+    const seq = Number(entry.seq) || 0;
+    const caughtUp = refreshStartSeq >= seq;
+    if (caughtUp && !(entry.until > nowTs)) {
+      overridesMap.delete(id);
+    }
+  }
+  if (overridesMap.size === 0) return fetchedProjects;
+
+  return fetchedProjects.map((item) => {
+    const ov = overridesMap.get(item.id);
+    if (!ov || !ov.patch || (wsKey && ov.ws && ov.ws !== wsKey)) return item;
+    return {
+      ...item,
+      ...ov.patch,
+      milestones: ov.patch.milestones?.length ? ov.patch.milestones : (item.milestones ?? []),
+    };
+  });
+}
+
+export function projectListKeyAction(key, picker = null, workspaceCount = 0) {
+  if (picker) {
+    if (key === "enter") return { type: "pick" };
+    if (key === "escape") return { type: "close-picker" };
+    if (MOVE_KEYS.has(key)) return { type: "move-picker", delta: MOVE_KEYS.get(key) };
+  }
+  if (key === "w" && workspaceCount > 1) return { type: "toggle-picker", picker: "workspace" };
+  if (picker) return null;
+  if (MOVE_KEYS.has(key)) return { type: "move", delta: MOVE_KEYS.get(key) };
+  if (/^[1-5]$/.test(key)) return { type: "tab", tab: PROJECT_TABS[Number(key) - 1].id };
+  const type = PROJECT_LIST_ACTIONS.get(key);
+  return type ? { type } : null;
+}

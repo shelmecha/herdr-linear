@@ -549,6 +549,7 @@ function makeGraphqlResponder(fixturesByKey, overrides = {}) {
               viewer: fx.viewer,
               organization: fx.organization,
               teams: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fx.teams },
+              projectStatuses: { nodes: fx.projectStatuses ?? [] },
               projects: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fx.projects },
             },
           }),
@@ -695,7 +696,10 @@ test("detail metadata, chips, and header keep project and due controls in place"
     assert.deepEqual(collectText(meta), ["Personal · App", "·", projectLabel]);
     assert.equal(findAll(meta, (node) => /folder\.svg$/.test(node._svg ?? "")).length, 0);
     assert.equal(findAll(meta, (node) => /layers\.svg$/.test(node._svg ?? "")).length, 1);
-    assert.equal(findAll(meta, (node) => typeof node._onClick === "function").length, 0);
+    assert.deepEqual(
+      findAll(meta, (node) => typeof node._onClick === "function").map((node) => node._id),
+      projectLabel === "No project" ? [] : ["detail-meta-project"],
+    );
     const chips = findById(tree, "detail-properties");
     assert.deepEqual(chips._children.map((child) => child._id), ["pick-state", "pick-prio", "pick-due"]);
     assert.equal(findById(tree, "pick-proj"), null);
@@ -2276,4 +2280,436 @@ test("commentsHidden round-trips through existing preferences and c is detail-on
   assert.equal(remounted.commentsHidden, true);
   remounted.render(remountedCx)._onKeyDown({ keystroke: "c" }, remountedCx);
   assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).commentsHidden, false);
+});
+
+function makeProjectViewFixtures() {
+  const fx = makeWorkspaceFixtures();
+  const statuses = [
+    { id: "ps-back", name: "Backlog", type: "backlog", color: "#66686e", position: 0 },
+    { id: "ps-plan", name: "Planned", type: "planned", color: "#8692b9", position: 1 },
+    { id: "ps-start", name: "In Progress", type: "started", color: "#50fa7b", position: 2 },
+    { id: "ps-pause", name: "Paused", type: "paused", color: "#f1fa8c", position: 3 },
+    { id: "ps-done", name: "Completed", type: "completed", color: "#5e6ad2", position: 4 },
+    { id: "ps-can", name: "Canceled", type: "canceled", color: "#66686e", position: 5 },
+  ];
+  fx.personal.projectStatuses = statuses;
+  fx.work.projectStatuses = statuses;
+  fx.personal.projects = [
+    {
+      id: "pr-core",
+      name: "Core",
+      url: "https://linear.app/personal/project/core",
+      state: "started",
+      description: "Core runtime & sync",
+      progress: 0.65,
+      startDate: "2026-11-01",
+      targetDate: "2026-12-31",
+      priority: 2,
+      priorityLabel: "High",
+      health: "onTrack",
+      status: statuses[2],
+      lead: { id: "u-pers", name: "Alex" },
+      teams: { nodes: [{ id: "t-app", key: "APP", name: "App" }] },
+      projectMilestones: {
+        nodes: [
+          { id: "phase-1", name: "Phase 1", description: "Initial cut", targetDate: "2026-12-20", sortOrder: 1, status: "next", progress: 60 },
+          { id: "phase-2", name: "Phase 2", description: "Polish", targetDate: "2026-12-30", sortOrder: 2, status: "unstarted", progress: 10 },
+        ],
+      },
+    },
+    {
+      id: "pr-empty-pers",
+      name: "Empty Personal",
+      url: "https://linear.app/personal/project/empty-personal",
+      state: "planned",
+      description: "Upcoming work",
+      progress: 0,
+      priority: 3,
+      status: statuses[1],
+      teams: { nodes: [{ id: "t-app", key: "APP", name: "App" }] },
+      projectMilestones: { nodes: [] },
+    },
+    {
+      id: "pr-backlog",
+      name: "Backlog Lab",
+      url: "https://linear.app/personal/project/backlog-lab",
+      state: "backlog",
+      progress: 0,
+      status: statuses[0],
+      teams: { nodes: [{ id: "t-app", key: "APP", name: "App" }] },
+      projectMilestones: { nodes: [] },
+    },
+    {
+      id: "pr-shipped",
+      name: "Shipped v0",
+      url: "https://linear.app/personal/project/shipped-v0",
+      state: "completed",
+      progress: 1,
+      completedAt: "2026-11-15T12:00:00Z",
+      status: statuses[4],
+      teams: { nodes: [{ id: "t-app", key: "APP", name: "App" }] },
+      projectMilestones: { nodes: [] },
+    },
+  ];
+  fx.personal.issues[0].projectMilestone = { id: "phase-1", name: "Phase 1" };
+  fx.work.projects = [
+    {
+      id: "pr-lead",
+      name: "Acme Roadmap",
+      url: "https://linear.app/work/project/acme-roadmap",
+      state: "started",
+      progress: 0.4,
+      status: statuses[2],
+      teams: { nodes: [{ id: "t-acme", key: "ACME", name: "ACME" }] },
+      projectMilestones: { nodes: [] },
+    },
+    {
+      id: "pr-archived",
+      name: "Completed Work",
+      url: "https://linear.app/work/project/completed-work",
+      state: "completed",
+      progress: 1,
+      status: statuses[4],
+      teams: { nodes: [{ id: "t-acme", key: "ACME", name: "ACME" }] },
+      projectMilestones: { nodes: [] },
+    },
+  ];
+  return fx;
+}
+
+test("Projects view: Issues <-> Projects navigation, tabs, search, status grouping, 1-click completion, slow-refresh protection, and peer sync", async () => {
+  const fx = makeProjectViewFixtures();
+  const mutations = [];
+  let holdSlowRefresh = false;
+  let releaseSlowRefresh = null;
+  let signalSlowRefreshStarted = null;
+  const slowRefreshStarted = new Promise((r) => {
+    signalSlowRefreshStarted = r;
+  });
+
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    const query = body.query ?? "";
+    if (query.includes("UpdateProject")) {
+      mutations.push(body.variables);
+      const proj = fx.personal.projects.find((p) => p.id === body.variables.id);
+      const nextStatus = fx.personal.projectStatuses.find((s) => s.id === body.variables.input.statusId) ?? proj.status;
+      const updated = {
+        ...proj,
+        status: nextStatus,
+        state: nextStatus.type,
+        completedAt: nextStatus.type === "completed" ? "2026-12-13T10:00:00Z" : proj.completedAt,
+      };
+      return graphqlResponse({ data: { projectUpdate: { success: true, project: updated } } });
+    }
+    if (holdSlowRefresh && query.includes("WorkspaceMeta") && opts.headers.Authorization === "test_personal_key") {
+      holdSlowRefresh = false;
+      const staleSnapshot = await baseResponder(url, opts);
+      return new Promise((resolve) => {
+        releaseSlowRefresh = () => resolve(staleSnapshot);
+        signalSlowRefreshStarted();
+      });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst, cx } = mountView(Linear, { bare: true });
+  await flushTasks(activeHarness);
+  const { inst: peer } = mountView(Linear, { overlay: "ov-proj-peer" });
+  await flushTasks(activeHarness);
+
+  const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
+
+  // Switch Issues -> Projects via nav-projects and back via nav-issues and shift-p
+  clickNode(inst.render(cx), "nav-projects", cx);
+  assert.equal(inst.mode, "projects");
+  clickNode(inst.render(cx), "nav-issues", cx);
+  assert.equal(inst.mode, "list");
+  press("shift-p");
+  assert.equal(inst.mode, "projects");
+  press("shift-p");
+  assert.equal(inst.mode, "list");
+
+  // Bridge from list project pane footer ("Manage projects →")
+  clickNode(inst.render(cx), "btn-project", cx);
+  clickNode(inst.render(cx), "list-project-open-view", cx);
+  assert.equal(inst.mode, "projects");
+
+  // Active tab shows In Progress (Core) and Planned (Empty Personal) grouped by status
+  let tree = inst.render(cx);
+  assert.deepEqual(collectText(findById(tree, "proj-tab-active")), ["Active", "2"]);
+  assert.deepEqual(collectText(findById(tree, "proj-tab-backlog")), ["Backlog", "1"]);
+  assert.deepEqual(collectText(findById(tree, "proj-tab-completed")), ["Completed", "1"]);
+  assert.ok(findById(tree, "proj-grp-started:In Progress"));
+  assert.ok(findById(tree, "proj-grp-planned:Planned"));
+  assert.ok(findById(tree, "proj-row-pr-core"));
+  assert.ok(findById(tree, "proj-row-pr-empty-pers"));
+  assert.equal(findById(tree, "proj-row-pr-shipped"), null);
+
+  // Collapse Planned group and toggle Flat grouping via 'g'
+  clickNode(tree, "proj-grp-planned:Planned", cx);
+  assert.equal(findById(inst.render(cx), "proj-row-pr-empty-pers"), null);
+  press("g");
+  assert.equal(inst.projectGroupBy, "none");
+  assert.equal(findById(inst.render(cx), "proj-grp-started:In Progress"), null);
+  assert.ok(findById(inst.render(cx), "proj-row-pr-empty-pers"));
+  press("g");
+  assert.equal(inst.projectGroupBy, "status");
+
+  // Search projects & reset
+  inst.projectSearchInput.set_value("nonexistent-xyz");
+  inst.projectSearchInput.emit("change", null, cx);
+  tree = inst.render(cx);
+  assert.equal(findById(tree, "proj-row-pr-core"), null);
+  assert.ok(findById(tree, "reset-project-filters"));
+  clickNode(tree, "reset-project-filters", cx);
+  assert.equal(inst.projectTab, "all");
+  assert.equal(inst.projectSearchText, "");
+
+  // Switch back to Active tab via keyboard '2'
+  press("2");
+  assert.equal(inst.projectTab, "active");
+
+  // Start a slow refresh BEFORE completing pr-core so it returns stale "started" snapshot afterwards
+  holdSlowRefresh = true;
+  inst.refresh(cx);
+  await slowRefreshStarted;
+
+  // 1-click Complete on pr-core (selected first row -> proj-complete-pr-core is rendered)
+  clickNode(inst.render(cx), "proj-complete-pr-core", cx);
+  // Wait for UpdateProject spawn without waiting for the intentionally-held slow refresh spawn
+  for (let i = 0; i < 20 && inst.busyProjectIds.has("pr-core"); i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+
+  assert.deepEqual(mutations, [{ id: "pr-core", input: { statusId: "ps-done" } }]);
+  assert.equal(inst.metas.personal.projects.some((p) => p.id === "pr-core"), false, "Completed project removed from open meta.projects");
+  assert.equal(peer.metas.personal.projects.some((p) => p.id === "pr-core"), false, "Peer synced on project completion");
+  assert.equal(findById(inst.render(cx), "proj-row-pr-core"), null, "Completed project leaves Active tab");
+
+  // Now release the stale slow refresh -> projectOverrides MUST keep pr-core Completed!
+  releaseSlowRefresh();
+  await flushTasks(activeHarness);
+  assert.equal(inst.metas.personal.projects.some((p) => p.id === "pr-core"), false, "Slow refresh must not resurrect completed project");
+  assert.equal(inst.metas.personal.allProjects.find((p) => p.id === "pr-core")?.statusType, "completed");
+
+  // Switch to Completed tab -> pr-core is present and has NO proj-complete button
+  clickNode(inst.render(cx), "proj-tab-completed", cx);
+  tree = inst.render(cx);
+  assert.ok(findById(tree, "proj-row-pr-core"));
+  assert.equal(findById(tree, "proj-complete-pr-core"), null);
+});
+
+test("Project Detail: opens from row & Issue Detail meta, loads detail, edits status/priority/target, completes, links milestones to Issues tab, returns cleanly, and isolates workspace switch/errors", async () => {
+  const fx = makeProjectViewFixtures();
+  const projectMutations = [];
+  let holdDetailFetch = false;
+  let rejectStaleDetail = null;
+  let signalDetailStarted = null;
+  const detailStarted = new Promise((r) => {
+    signalDetailStarted = r;
+  });
+  let holdMutFail = false;
+  let rejectMutFail = null;
+  let signalMutFailStarted = null;
+  const mutFailStarted = new Promise((r) => {
+    signalMutFailStarted = r;
+  });
+
+  const baseResponder = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = async (url, opts) => {
+    const body = JSON.parse(opts?.body ?? "{}");
+    const query = body.query ?? "";
+    if (query.includes("ProjectDetail")) {
+      if (holdDetailFetch) {
+        holdDetailFetch = false;
+        return new Promise((resolve) => {
+          rejectStaleDetail = () =>
+            resolve({ ok: false, status: 500, text: async () => '{"errors":[{"message":"Stale project detail 500"}]}' });
+          signalDetailStarted();
+        });
+      }
+      const proj = fx.personal.projects.find((p) => p.id === body.variables.id) ?? fx.work.projects.find((p) => p.id === body.variables.id);
+      return graphqlResponse({
+        data: {
+          project: {
+            ...proj,
+            content: "## Project Spec\nShip native projects view.",
+            scope: 10,
+            projectMilestones: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: proj.projectMilestones?.nodes ?? [],
+            },
+            projectUpdates: {
+              nodes: [
+                {
+                  id: "upd-1",
+                  body: "Milestone 1 is **on track**.",
+                  health: "onTrack",
+                  createdAt: "2026-12-12T10:00:00Z",
+                  user: { id: "u-pers", name: "Alex Mercer" },
+                },
+              ],
+            },
+          },
+        },
+      });
+    }
+    if (query.includes("UpdateProject")) {
+      if (holdMutFail) {
+        holdMutFail = false;
+        return new Promise((resolve) => {
+          rejectMutFail = () =>
+            resolve({ ok: false, status: 500, text: async () => '{"errors":[{"message":"Project mut failed"}]}' });
+          signalMutFailStarted();
+        });
+      }
+      projectMutations.push(body.variables);
+      const proj = fx.personal.projects.find((p) => p.id === body.variables.id);
+      const nextStatus = body.variables.input.statusId
+        ? fx.personal.projectStatuses.find((s) => s.id === body.variables.input.statusId)
+        : proj.status;
+      Object.assign(proj, {
+        status: nextStatus,
+        state: nextStatus.type,
+        priority: body.variables.input.priority ?? proj.priority,
+        targetDate: Object.hasOwn(body.variables.input, "targetDate") ? body.variables.input.targetDate : proj.targetDate,
+        completedAt: nextStatus.type === "completed" ? "2026-12-13T11:00:00Z" : proj.completedAt,
+      });
+      return graphqlResponse({ data: { projectUpdate: { success: true, project: proj } } });
+    }
+    return baseResponder(url, opts);
+  };
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  // 1. Open Project Detail from Issue Detail meta project link and return back to Issue Detail
+  inst.openDetail(inst.issues.find((i) => i.id === "p-1"), cx);
+  await flushTasks(activeHarness);
+  clickNode(inst.render(cx), "detail-meta-project", cx);
+  await flushTasks(activeHarness);
+  assert.equal(inst.mode, "project-detail");
+  assert.equal(inst.detailProjectId, "pr-core");
+  assert.equal(inst.projectDetailReturnMode, "detail");
+
+  let tree = inst.render(cx);
+  const text = collectText(tree).join(" | ");
+  assert.match(text, /Core runtime & sync/);
+  assert.match(text, /Latest update/);
+  assert.match(text, /Milestones \(2\)/);
+  assert.ok(findAll(tree, (n) => n.tag === "TextView" && n._md?.includes("Ship native projects view")).length === 1);
+  assert.ok(findAll(tree, (n) => n.tag === "TextView" && n._md?.includes("on track")).length === 1);
+
+  clickNode(tree, "proj-detail-back", cx);
+  assert.equal(inst.mode, "detail");
+  assert.equal(inst.detailIssueId, "p-1");
+
+  // 2. Open Project Detail from Projects list row
+  inst.openProjectsView(cx);
+  clickNode(inst.render(cx), "proj-row-pr-core", cx);
+  await flushTasks(activeHarness);
+  assert.equal(inst.mode, "project-detail");
+  assert.equal(inst.projectDetailReturnMode, "projects");
+
+  // Edit status, priority, targetDate, and Complete via header button
+  clickNode(inst.render(cx), "proj-pick-status", cx);
+  clickNode(inst.render(cx), "proj-st-ps-pause", cx);
+  await flushTasks(activeHarness);
+  assert.equal(inst.currentDetailProject().statusType, "paused");
+
+  clickNode(inst.render(cx), "proj-pick-priority", cx);
+  clickNode(inst.render(cx), "proj-pr-1", cx);
+  await flushTasks(activeHarness);
+  assert.equal(inst.currentDetailProject().priority, 1);
+
+  clickNode(inst.render(cx), "proj-pick-target", cx);
+  inst.projectTargetInput.set_value("2027-01-15");
+  clickNode(inst.render(cx), "proj-due-apply-btn", cx);
+  await flushTasks(activeHarness);
+  assert.equal(inst.currentDetailProject().targetDate, "2027-01-15");
+
+  clickNode(inst.render(cx), "proj-detail-complete", cx);
+  await flushTasks(activeHarness);
+  assert.equal(inst.currentDetailProject().statusType, "completed");
+  // Clicking Completed pill toggles status picker
+  clickNode(inst.render(cx), "proj-detail-complete", cx);
+  assert.equal(inst.projectDetailPicker, "status");
+  // Escape closes picker before exiting Project Detail
+  inst.render(cx)._onKeyDown({ keystroke: "escape" }, cx);
+  assert.equal(inst.mode, "project-detail");
+  assert.equal(inst.projectDetailPicker, null);
+
+  assert.deepEqual(projectMutations, [
+    { id: "pr-core", input: { statusId: "ps-pause" } },
+    { id: "pr-core", input: { priority: 1 } },
+    { id: "pr-core", input: { targetDate: "2027-01-15" } },
+    { id: "pr-core", input: { statusId: "ps-done" } },
+  ]);
+
+  // 3. Click milestone -> switches to Issues tab filtered to phase-1; open issue -> Back/Esc returns to Project Detail
+  clickNode(inst.render(cx), "proj-ms-phase-1", cx);
+  assert.equal(inst.projectDetailTab, "issues");
+  assert.equal(inst.projectDetailMilestone, "phase-1");
+  tree = inst.render(cx);
+  assert.ok(findById(tree, "issue-p-1"));
+  assert.equal(findById(tree, "issue-p-3"), null);
+
+  clickNode(tree, "issue-p-1", cx);
+  await flushTasks(activeHarness);
+  assert.equal(inst.mode, "detail");
+  assert.equal(inst.detailReturnMode, "project-detail");
+  clickNode(inst.render(cx), "detail-back", cx);
+  assert.equal(inst.mode, "project-detail");
+  assert.equal(inst.detailReturnMode, "list");
+
+  // Also test Escape returning to project-detail
+  clickNode(inst.render(cx), "issue-p-1", cx);
+  await flushTasks(activeHarness);
+  inst.render(cx)._onKeyDown({ keystroke: "escape" }, cx);
+  assert.equal(inst.mode, "project-detail");
+
+  // 4. "+ Issue" pre-fills Create form with project's workspace, team, and projectId
+  clickNode(inst.render(cx), "proj-detail-new-issue", cx);
+  assert.equal(inst.mode, "create");
+  assert.equal(inst.createWs, "personal");
+  assert.equal(inst.createTeamId, "t-app");
+  assert.equal(inst.createProjectId, "pr-core");
+
+  // 5. Workspace switch exits mismatched Project Detail cleanly & cancels stale fetchProjectDetail + isolates mutation errors
+  inst.openProjectsView(cx);
+  holdDetailFetch = true;
+  inst.openProjectDetail(fx.personal.projects[1], cx, "projects", "personal");
+  await detailStarted;
+  assert.equal(inst.mode, "project-detail");
+  assert.equal(inst.projectDetailLoading, true);
+
+  holdMutFail = true;
+  inst.mutateProject(fx.personal.projects[1], { priority: 2 }, "Priority updated", cx, { wsKey: "personal" });
+  await mutFailStarted;
+
+  inst.selectWorkspace("work", cx);
+  assert.equal(inst.ws, "work");
+  assert.equal(inst.mode, "projects");
+  assert.equal(inst.detailProjectId, null);
+  assert.equal(inst.projectDetailLoading, false);
+
+  rejectStaleDetail();
+  rejectMutFail();
+  await flushTasks(activeHarness);
+
+  assert.equal(inst.error, null, "Healthy work must not receive personal's stale project detail or mutation errors");
+  assert.match(inst.errorsByWs.personal ?? "", /Project mut failed/);
+  assert.equal(inst.errorsByWs.work, undefined);
 });

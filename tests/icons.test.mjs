@@ -24,8 +24,8 @@ test("all Linear mod icons are self-contained SVGs with zero Nerd Font PUA depen
         assert.ok(fs.existsSync(svgPath), `${mod}/${file} references missing icon "${m[1]}"`);
       }
 
-      // Dynamic icon name tables (model/state/priority) must point to valid local SVGs as well.
-      for (const m of src.matchAll(/["'](state-[a-z-]+|prio-[a-z-]+)["']/g)) {
+      // Dynamic icon name tables (model/state/priority/project status) must point to valid local SVGs as well.
+      for (const m of src.matchAll(/["'](state-[a-z-]+|prio-[a-z-]+|proj-(?:backlog|planned|started|paused|completed|canceled))["']/g)) {
         const svgPath = path.join(iconsDir, `${m[1]}.svg`);
         assert.ok(fs.existsSync(svgPath), `${mod}/${file} missing icon ${m[1]}.svg`);
       }

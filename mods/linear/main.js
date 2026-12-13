@@ -48,6 +48,8 @@ import {
   fetchWorkspaceBundle,
   fetchIssueDetail,
   fetchProjectMilestones,
+  fetchProjectDetail,
+  updateProjectFields,
   updateIssueFields,
   setIssueDueAndReminder,
   createLinearIssue,
@@ -89,6 +91,21 @@ import {
   groupIssues,
   matchLiveHerdrTargets,
   formatTerminalBrief,
+  PROJECT_TABS,
+  PROJECT_TARGET_PRESETS,
+  presetProjectTargetDate,
+  projectStatusIconName,
+  projectHealthMeta,
+  projectProgressPercent,
+  milestoneProgressPercent,
+  projectTabCounts,
+  filterProjects,
+  groupProjectsByStatus,
+  projectDateRangeLabel,
+  isProjectOverdue,
+  completedStatusForWorkspace,
+  reconcileRefreshedProjects,
+  projectListKeyAction,
 } from "./model.js";
 import { themmeyPalette } from "./themmey.js";
 import { openUrl } from "./open.js";
@@ -274,7 +291,7 @@ export default class Linear extends View {
     this.config = { repos: {}, projects: {}, repoChoices: [] };
     this.remindersByIssue = {};
 
-    this.mode = "list"; // "list" | "detail" | "create"
+    this.mode = "list"; // "list" | "detail" | "create" | "projects" | "project-detail"
     this.ws = "personal";
     this.status = "todo";
     this.groupBy = "none";
@@ -288,6 +305,29 @@ export default class Linear extends View {
     this.text = "";
     this.selectedIdx = 0;
     this.rowLimit = 200;
+
+    // Projects view & Project Detail state
+    this.projectTab = "active";
+    this.projectGroupBy = "status"; // "status" | "none"
+    this.projectSearchText = "";
+    this.projectSelectedIdx = 0;
+    this.projectHoverId = null;
+    this.collapsedProjectGroups = {};
+    this.detailProjectId = null;
+    this.detailProjectWs = null;
+    this.lastDetailProject = null;
+    this.projectDetailTab = "overview"; // "overview" | "issues"
+    this.projectDetailMilestone = "all";
+    this.projectDetailPicker = null; // null | "status" | "priority" | "target"
+    this.projectDetailData = null; // { content, updates, milestones }
+    this.projectDetailLoading = false;
+    this.projectDetailReqSeq = 0;
+    this.projectDetailRev = 0;
+    this.projectDetailReturnMode = "projects";
+    this.detailReturnMode = "list";
+    this.projectOverrides = new Map();
+    this.busyProjectIds = new Set();
+    this.completingProjectIds = new Set();
 
     // Detail view state
     this.detailIssueId = null;
@@ -337,10 +377,14 @@ export default class Linear extends View {
     this.listScroll = ScrollHandle.new();
     this.detailScroll = ScrollHandle.new();
     this.projectScroll = ScrollHandle.new();
+    this.projectsScroll = ScrollHandle.new();
+    this.projectDetailScroll = ScrollHandle.new();
     this.createScroll = ScrollHandle.new();
     this.pickerScroll = ScrollHandle.new();
 
     this.searchInput = InputState.new({ placeholder: "Search (/)…" });
+    this.projectSearchInput = InputState.new({ placeholder: "Search projects (/)…" });
+    this.projectTargetInput = InputState.new({ placeholder: "YYYY-MM-DD" });
     this.customDueInput = InputState.new({ placeholder: "YYYY-MM-DD" });
     this.commentInput = TextareaState.new({ placeholder: "Add comment… (Cmd/Ctrl+Enter)", rows: 3 });
     this.commentInput.set_auto_grow(2, 6);
@@ -359,6 +403,8 @@ export default class Linear extends View {
       });
     };
     trackInput("search", this.searchInput);
+    trackInput("projectSearch", this.projectSearchInput);
+    trackInput("projectTarget", this.projectTargetInput);
     trackInput("customDue", this.customDueInput);
     trackInput("comment", this.commentInput);
     trackInput("newTitle", this.newTitleInput);
@@ -370,8 +416,16 @@ export default class Linear extends View {
         cx?.notify();
       }
     });
+    this.projectSearchInput.on("focus", (_e, cx) => {
+      if (this.listPicker || this.listProjectPaneOpen) {
+        this.closeListPickers();
+        cx?.notify();
+      }
+    });
     this.allInputStates = [
       this.searchInput,
+      this.projectSearchInput,
+      this.projectTargetInput,
       this.customDueInput,
       this.commentInput,
       this.newTitleInput,
@@ -385,6 +439,16 @@ export default class Linear extends View {
       this.listScroll.scroll_to_item(0);
       this.selectedIdx = 0;
       cx.notify();
+    });
+    this.projectSearchInput.on("change", (_e, cx) => {
+      this.projectSearchText = this.projectSearchInput.value();
+      this.projectHoverId = null;
+      this.projectsScroll.scroll_to_item(0);
+      this.projectSelectedIdx = 0;
+      cx.notify();
+    });
+    this.projectTargetInput.on("submit", (_e, cx) => {
+      this.applyCustomTargetInProjectDetail(cx);
     });
     this.customDueInput.on("submit", (_e, cx) => {
       this.applyCustomDueInDetail(cx);
@@ -446,6 +510,8 @@ export default class Linear extends View {
           this.openCreateForm(cx);
         } else if (command === "board") {
           this.openBoard();
+        } else if (command === "projects") {
+          this.openProjectsView(cx);
         }
         cx.notify();
       }
@@ -473,6 +539,8 @@ export default class Linear extends View {
       }
     }
     this.searchInput?.release();
+    this.projectSearchInput?.release();
+    this.projectTargetInput?.release();
     this.customDueInput?.release();
     this.commentInput?.release();
     this.newTitleInput?.release();
@@ -481,6 +549,8 @@ export default class Linear extends View {
     this.listScroll?.release();
     this.detailScroll?.release();
     this.projectScroll?.release();
+    this.projectsScroll?.release();
+    this.projectDetailScroll?.release();
     this.createScroll?.release();
     this.pickerScroll?.release();
     this.focusHandle?.release();
@@ -520,6 +590,15 @@ export default class Linear extends View {
         this.setProjectFilter(p.project ?? "all", p.milestone ?? "all");
         if (p.collapsedGroups && typeof p.collapsedGroups === "object") {
           this.collapsedGroups = p.collapsedGroups;
+        }
+        if (p.projectTab && PROJECT_TABS.some((t) => t.id === p.projectTab)) {
+          this.projectTab = p.projectTab;
+        }
+        if (p.projectGroupBy === "status" || p.projectGroupBy === "none") {
+          this.projectGroupBy = p.projectGroupBy;
+        }
+        if (p.collapsedProjectGroups && typeof p.collapsedProjectGroups === "object") {
+          this.collapsedProjectGroups = p.collapsedProjectGroups;
         }
         this.commentsHidden = p.commentsHidden === true;
       } catch {
@@ -562,6 +641,9 @@ export default class Linear extends View {
         project: this.project,
         milestone: this.milestone,
         collapsedGroups: this.collapsedGroups,
+        projectTab: this.projectTab,
+        projectGroupBy: this.projectGroupBy,
+        collapsedProjectGroups: this.collapsedProjectGroups,
         commentsHidden: this.commentsHidden,
       }),
     );
@@ -612,10 +694,14 @@ export default class Linear extends View {
         this.error = null;
         this.setProjectFilter("all");
         this.selectedIdx = 0;
+        this.projectSelectedIdx = 0;
+        this.projectHoverId = null;
         this.rowLimit = 200;
         this.closeListPickers();
         this.listScroll?.scroll_to_item?.(0);
+        this.projectsScroll?.scroll_to_item?.(0);
         this.exitMismatchedDetail(busWs);
+        this.exitMismatchedProjectDetail(busWs);
         if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
           this.applyCreateWorkspaceDefaults(busWs);
         }
@@ -664,9 +750,13 @@ export default class Linear extends View {
         this.closeListPickers();
         this.setProjectFilter("all");
         this.selectedIdx = 0;
+        this.projectSelectedIdx = 0;
+        this.projectHoverId = null;
         this.rowLimit = 200;
         this.listScroll?.scroll_to_item?.(0);
+        this.projectsScroll?.scroll_to_item?.(0);
         this.exitMismatchedDetail(nextWs);
+        this.exitMismatchedProjectDetail(nextWs);
         if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
           this.applyCreateWorkspaceDefaults(nextWs);
         }
@@ -713,7 +803,22 @@ export default class Linear extends View {
       peer.config = this.config;
       peer.labels = this.labels;
       peer.workspaceKeys = new Map(this.workspaceKeys);
-      peer.metas = this.metas;
+      const peerMetas = {};
+      for (const [wsId, m] of Object.entries(this.metas ?? {})) {
+        const recAll = reconcileRefreshedProjects(
+          m.allProjects ?? m.projects ?? [],
+          peer.projectOverrides,
+          Date.now(),
+          0,
+          wsId,
+        );
+        const recOpen = recAll.filter((pr) => pr.statusType !== "completed" && pr.statusType !== "canceled");
+        peerMetas[wsId] = { ...m, allProjects: recAll, projects: recOpen };
+      }
+      for (const [pid, entry] of peer.projectOverrides.entries()) {
+        if (entry?.ws && !activeWsSet.has(entry.ws)) peer.projectOverrides.delete(pid);
+      }
+      peer.metas = peerMetas;
       peer.issues = reconcileRefreshedIssues(this.issues, peer.localOverrides, Date.now(), 0, activeWsSet);
       peer.lastFetchedAt = this.lastFetchedAt;
       peer.lastAttemptAt = this.lastAttemptAt;
@@ -725,19 +830,27 @@ export default class Linear extends View {
           peer.ws = this.ws;
           peer.setProjectFilter("all");
           peer.selectedIdx = 0;
+          peer.projectSelectedIdx = 0;
+          peer.projectHoverId = null;
           peer.rowLimit = 200;
           peer.closeListPickers();
           peer.listScroll?.scroll_to_item?.(0);
+          peer.projectsScroll?.scroll_to_item?.(0);
         }
         peer.exitMismatchedDetail?.(null);
+        peer.exitMismatchedProjectDetail?.(null);
       } else if (resolvedPeerWs && resolvedPeerWs !== peer.ws) {
         peer.ws = resolvedPeerWs;
         peer.setProjectFilter("all");
         peer.selectedIdx = 0;
+        peer.projectSelectedIdx = 0;
+        peer.projectHoverId = null;
         peer.rowLimit = 200;
         peer.closeListPickers();
         peer.listScroll?.scroll_to_item?.(0);
+        peer.projectsScroll?.scroll_to_item?.(0);
         peer.exitMismatchedDetail?.(resolvedPeerWs);
+        peer.exitMismatchedProjectDetail?.(resolvedPeerWs);
         if (peer.mode === "create" && peer.creatingSeq !== peer.createSessionSeq) {
           peer.applyCreateWorkspaceDefaults?.(resolvedPeerWs);
         }
@@ -745,6 +858,7 @@ export default class Linear extends View {
       const peerBump = ++peer.mutationSeq;
       for (const item of peer.issues) peer.issueTouchSeq.set(item.id, peerBump);
       peer.detailRev++;
+      peer.projectDetailRev++;
       peer.notifySelf?.();
     }
   }
@@ -879,14 +993,19 @@ export default class Linear extends View {
           this.metas = {};
           this.issues = [];
           this.localOverrides.clear();
+          this.projectOverrides.clear();
           this.errorsByWs = {};
           this.ws = "personal";
           this.setProjectFilter("all");
           this.selectedIdx = 0;
+          this.projectSelectedIdx = 0;
+          this.projectHoverId = null;
           this.rowLimit = 200;
           this.closeListPickers();
           this.listScroll?.scroll_to_item?.(0);
+          this.projectsScroll?.scroll_to_item?.(0);
           this.exitMismatchedDetail(null);
+          this.exitMismatchedProjectDetail(null);
           if (hadCached) this.saveCache();
           throw new Error(NO_KEY);
         }
@@ -915,10 +1034,14 @@ export default class Linear extends View {
           this.ws = resolvedWs;
           this.setProjectFilter("all");
           this.selectedIdx = 0;
+          this.projectSelectedIdx = 0;
+          this.projectHoverId = null;
           this.rowLimit = 200;
           this.closeListPickers();
           this.listScroll?.scroll_to_item?.(0);
+          this.projectsScroll?.scroll_to_item?.(0);
           this.exitMismatchedDetail(resolvedWs);
+          this.exitMismatchedProjectDetail(resolvedWs);
           if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
             this.applyCreateWorkspaceDefaults(resolvedWs);
           }
@@ -976,13 +1099,30 @@ export default class Linear extends View {
         const activeWsSet = new Set();
         for (const res of fulfilled) {
           activeWsSet.add(res.meta.ws);
-          nextMetas[res.meta.ws] = res.meta;
+          const reconciledAll = reconcileRefreshedProjects(
+            res.meta.allProjects ?? res.meta.projects ?? [],
+            this.projectOverrides,
+            Date.now(),
+            refreshStartSeq,
+            res.meta.ws,
+          );
+          const openProjects = reconciledAll.filter(
+            (pr) => pr.statusType !== "completed" && pr.statusType !== "canceled",
+          );
+          nextMetas[res.meta.ws] = {
+            ...res.meta,
+            allProjects: reconciledAll,
+            projects: openProjects,
+          };
           for (const item of res.issues) {
             mergedIssues.push({
               ...item,
               reminderAt: this.remindersByIssue[item.id] ?? null,
             });
           }
+        }
+        for (const [pid, entry] of this.projectOverrides.entries()) {
+          if (entry?.ws && !validKeySet.has(entry.ws)) this.projectOverrides.delete(pid);
         }
         // Preserve previous cached issues/meta for any workspace that suffered a transient error
         for (const [wsId] of entries) {
@@ -1050,12 +1190,16 @@ export default class Linear extends View {
     return issue && edit ? { ...issue, ...edit } : issue;
   }
 
-  openDetail(issue, cx) {
+  openDetail(issue, cx, returnMode = "list") {
     this.closeListPickers();
     const reqSeq = ++this.detailReqSeq;
     const startTouch = this.issueTouchSeq.get(issue.id) ?? 0;
     this.clearInputFocus();
     this.error = null;
+    this.detailReturnMode = returnMode;
+    if (returnMode === "project-detail" && this.projectDetailReturnMode === "detail") {
+      this.projectDetailReturnMode = "projects";
+    }
     this.mode = "detail";
     this.hoverRowId = null;
     if (this.detailIssueId !== issue.id) this.collapsedComments.clear();
@@ -1218,6 +1362,7 @@ export default class Linear extends View {
     if (!mismatched) return;
     if (this.mode === "detail") {
       this.mode = "list";
+      this.detailReturnMode = "list";
       this.clearInputFocus();
     }
     if (this.detailIssueId || this.lastDetailIssue || this.detailLoading) {
@@ -1228,7 +1373,331 @@ export default class Linear extends View {
       this.detailComments = [];
       this.collapsedComments.clear();
       this.detailLoading = false;
+      this.detailReturnMode = "list";
     }
+  }
+
+  projectsForWorkspace(wsKey) {
+    const meta = this.metas?.[wsKey];
+    if (!meta) return [];
+    return Array.isArray(meta.allProjects) ? meta.allProjects : (meta.projects ?? []);
+  }
+
+  currentDetailProject() {
+    if (!this.detailProjectId) return null;
+    const wsKey = this.detailProjectWs ?? resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ?? this.ws;
+    const found = this.projectsForWorkspace(wsKey).find((pr) => pr.id === this.detailProjectId);
+    return found ?? this.lastDetailProject ?? null;
+  }
+
+  openProjectsView(cx) {
+    this.closeListPickers();
+    this.clearInputFocus();
+    this.error = null;
+    this.mode = "projects";
+    this.hoverRowId = null;
+    this.projectHoverId = null;
+    this.projectSelectedIdx = 0;
+    this.projectsScroll?.scroll_to_item?.(0);
+    cx.notify();
+  }
+
+  openIssuesView(cx) {
+    this.closeListPickers();
+    this.clearInputFocus();
+    this.error = null;
+    this.mode = "list";
+    this.projectHoverId = null;
+    cx.notify();
+  }
+
+  setProjectTab(tab, cx) {
+    this.projectTab = tab;
+    this.closeListPickers();
+    this.projectHoverId = null;
+    this.projectSelectedIdx = 0;
+    this.projectsScroll?.scroll_to_item?.(0);
+    this.savePrefs();
+    cx.notify();
+  }
+
+  setProjectGroupBy(groupBy, cx) {
+    this.projectGroupBy = groupBy === "none" ? "none" : "status";
+    this.closeListPickers();
+    this.projectHoverId = null;
+    this.savePrefs();
+    cx.notify();
+  }
+
+  openProjectDetail(project, cx, returnMode = "projects", wsOverride = null) {
+    if (!project?.id) return;
+    this.closeListPickers();
+    this.clearInputFocus();
+    const targetWs =
+      wsOverride ??
+      resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ??
+      this.ws;
+    const rich =
+      this.projectsForWorkspace(targetWs).find((pr) => pr.id === project.id) ?? project;
+    const reqSeq = ++this.projectDetailReqSeq;
+    this.error = null;
+    this.mode = "project-detail";
+    this.projectDetailReturnMode = returnMode;
+    this.projectHoverId = null;
+    this.detailProjectId = rich.id;
+    this.detailProjectWs = targetWs;
+    this.lastDetailProject = rich;
+    this.projectDetailTab = "overview";
+    this.projectDetailMilestone = "all";
+    this.projectDetailPicker = null;
+    this.projectDetailData = {
+      content: "",
+      updates: [],
+      milestones: rich.milestones ?? [],
+    };
+    this.projectDetailLoading = false;
+    this.projectDetailRev++;
+    this.projectTargetInput.set_value(rich.targetDate ?? "");
+    this.projectDetailScroll?.scroll_to_item?.(0);
+
+    if (checking()) return;
+    const apiKey = this.activeKeyFor(targetWs);
+    if (!apiKey) {
+      cx.notify();
+      return;
+    }
+    this.projectDetailLoading = true;
+    const targetId = rich.id;
+    cx.spawn(async (cx) => {
+      try {
+        const detail = await fetchProjectDetail(apiKey, targetId, fetch, makeScheduleTimeout(cx));
+        if (!this.alive || this.projectDetailReqSeq !== reqSeq || this.detailProjectId !== targetId) return;
+        const ov = this.projectOverrides.get(targetId);
+        const { content = "", updates = [], ...projFields } = detail;
+        const merged = ov?.patch && (!ov.ws || ov.ws === targetWs)
+          ? {
+              ...projFields,
+              ...ov.patch,
+              milestones: projFields.milestones?.length ? projFields.milestones : (ov.patch.milestones ?? []),
+            }
+          : projFields;
+        this.projectDetailData = {
+          content,
+          updates,
+          milestones: merged.milestones ?? [],
+        };
+        this.lastDetailProject = merged;
+        const existingMeta = this.metas?.[targetWs];
+        if (existingMeta) {
+          const prevAll = existingMeta.allProjects ?? existingMeta.projects ?? [];
+          const has = prevAll.some((pr) => pr.id === targetId);
+          if (has) {
+            const nextAll = prevAll.map((pr) => (pr.id === targetId ? { ...pr, ...merged } : pr));
+            const nextOpen = nextAll.filter((pr) => pr.statusType !== "completed" && pr.statusType !== "canceled");
+            this.metas = {
+              ...this.metas,
+              [targetWs]: { ...existingMeta, allProjects: nextAll, projects: nextOpen },
+            };
+          }
+        }
+        this.projectDetailRev++;
+        this.publishBus({ claim: true });
+      } catch (e) {
+        if (
+          this.alive &&
+          this.projectDetailReqSeq === reqSeq &&
+          this.detailProjectId === targetId &&
+          this.mode === "project-detail" &&
+          (!targetWs || this.ws === targetWs)
+        ) {
+          this.error = String(e.message ?? e);
+        }
+      } finally {
+        if (this.projectDetailReqSeq === reqSeq && this.detailProjectId === targetId) {
+          this.projectDetailLoading = false;
+        }
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  exitProjectDetail(cx) {
+    this.clearInputFocus();
+    this.projectDetailReqSeq++;
+    this.projectDetailLoading = false;
+    this.projectDetailPicker = null;
+    this.detailProjectId = null;
+    this.detailProjectWs = null;
+    this.lastDetailProject = null;
+    this.projectDetailData = null;
+    this.projectDetailMilestone = "all";
+    this.error = null;
+    const returnToDetail = this.projectDetailReturnMode === "detail" && Boolean(this.currentDetailIssue());
+    this.mode = returnToDetail ? "detail" : "projects";
+    this.projectDetailReturnMode = "projects";
+    cx.notify();
+  }
+
+  exitMismatchedProjectDetail(nextWs) {
+    const hasState = Boolean(
+      this.detailProjectId || this.lastDetailProject || this.projectDetailLoading || this.mode === "project-detail",
+    );
+    if (!hasState) return;
+    const mismatched =
+      nextWs === null ||
+      !this.detailProjectId ||
+      (nextWs && nextWs !== "all" && this.detailProjectWs && this.detailProjectWs !== nextWs);
+    if (!mismatched) return;
+    if (this.mode === "project-detail") {
+      this.mode = "projects";
+      this.clearInputFocus();
+    }
+    this.projectDetailReqSeq++;
+    this.detailProjectId = null;
+    this.detailProjectWs = null;
+    this.lastDetailProject = null;
+    this.projectDetailPicker = null;
+    this.projectDetailData = null;
+    this.projectDetailMilestone = "all";
+    this.projectDetailLoading = false;
+    this.projectDetailReturnMode = "projects";
+  }
+
+  syncPeersFromProjectPatch({ wsKey, merged, overrideEntry }) {
+    if (checking() || !wsKey || !merged?.id) return;
+    const bus = getBus();
+    for (const peer of bus.instances.keys()) {
+      if (peer === this || !peer?.alive) continue;
+      const pSeq = ++peer.mutationSeq;
+      peer.projectOverrides.set(merged.id, { ...overrideEntry, seq: pSeq });
+      const existingMeta = peer.metas?.[wsKey];
+      if (existingMeta) {
+        const prevAll = existingMeta.allProjects ?? existingMeta.projects ?? [];
+        const has = prevAll.some((pr) => pr.id === merged.id);
+        const nextAll = (has ? prevAll.map((pr) => (pr.id === merged.id ? merged : pr)) : [...prevAll, merged])
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const nextOpen = nextAll.filter((pr) => pr.statusType !== "completed" && pr.statusType !== "canceled");
+        peer.metas = {
+          ...peer.metas,
+          [wsKey]: { ...existingMeta, allProjects: nextAll, projects: nextOpen },
+        };
+      }
+      if (peer.detailProjectId === merged.id) {
+        peer.lastDetailProject = merged;
+        peer.projectDetailRev++;
+      }
+      peer.notifySelf?.();
+    }
+  }
+
+  patchProjectInMemory(wsKey, updated) {
+    if (!updated?.id || !wsKey) return;
+    const seq = ++this.mutationSeq;
+    const existingMeta = this.metas?.[wsKey];
+    const prevAll = existingMeta ? (existingMeta.allProjects ?? existingMeta.projects ?? []) : [];
+    const existing = prevAll.find((pr) => pr.id === updated.id) ?? (this.lastDetailProject?.id === updated.id ? this.lastDetailProject : null);
+    const merged = existing
+      ? {
+          ...existing,
+          ...updated,
+          milestones: updated.milestones?.length ? updated.milestones : (existing.milestones ?? []),
+        }
+      : updated;
+    const overrideEntry = { seq, until: Date.now() + 25_000, ws: wsKey, patch: merged };
+    this.projectOverrides.set(merged.id, overrideEntry);
+    if (existingMeta) {
+      const has = prevAll.some((pr) => pr.id === merged.id);
+      const nextAll = (has ? prevAll.map((pr) => (pr.id === merged.id ? merged : pr)) : [...prevAll, merged])
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const nextOpen = nextAll.filter((pr) => pr.statusType !== "completed" && pr.statusType !== "canceled");
+      this.metas = {
+        ...this.metas,
+        [wsKey]: { ...existingMeta, allProjects: nextAll, projects: nextOpen },
+      };
+    }
+    if (this.detailProjectId === merged.id) {
+      this.lastDetailProject = merged;
+      this.projectTargetInput.set_value(merged.targetDate ?? "");
+      this.projectDetailRev++;
+    }
+    this.saveCache();
+    this.syncPeersFromProjectPatch({ wsKey, merged, overrideEntry });
+    this.publishBus({ claim: true });
+  }
+
+  mutateProject(project, input, toastTitle, cx, { completing = false, wsKey = null } = {}) {
+    if (checking() || !project?.id || this.busyProjectIds.has(project.id)) return;
+    const targetWs =
+      wsKey ??
+      (this.mode === "project-detail" ? this.detailProjectWs : null) ??
+      resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ??
+      this.ws;
+    const apiKey = this.activeKeyFor(targetWs);
+    if (!apiKey) return;
+    const targetId = project.id;
+    this.busyProjectIds.add(targetId);
+    if (completing) this.completingProjectIds.add(targetId);
+    if (this.detailProjectId === targetId) this.projectDetailPicker = null;
+    cx.spawn(async (cx) => {
+      try {
+        const updated = await updateProjectFields(apiKey, targetId, input, fetch, makeScheduleTimeout(cx));
+        if (updated) {
+          this.patchProjectInMemory(targetWs, updated);
+          notify({
+            title: toastTitle,
+            body: updated.name,
+            level: "success",
+            timeout: 3500,
+          });
+        }
+      } catch (e) {
+        if (!this.alive) return;
+        const msg = String(e.message ?? e);
+        if (!targetWs || this.ws === targetWs) {
+          this.error = msg;
+        } else {
+          this.errorsByWs = { ...this.errorsByWs, [targetWs]: msg };
+          this.publishBus();
+        }
+      } finally {
+        this.busyProjectIds.delete(targetId);
+        this.completingProjectIds.delete(targetId);
+        if (this.alive) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  completeProject(project, cx, wsKey = null) {
+    if (!project?.id) return;
+    const targetWs =
+      wsKey ??
+      (this.mode === "project-detail" ? this.detailProjectWs : null) ??
+      resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ??
+      this.ws;
+    const completed = completedStatusForWorkspace(this.metas?.[targetWs]?.projectStatuses);
+    if (!completed) return;
+    this.mutateProject(project, { statusId: completed.id }, "Project completed", cx, {
+      completing: true,
+      wsKey: targetWs,
+    });
+  }
+
+  applyCustomTargetInProjectDetail(cx) {
+    const project = this.currentDetailProject();
+    if (!project) return;
+    const raw = this.projectTargetInput.value().trim();
+    if (!raw) {
+      this.mutateProject(project, { targetDate: null }, "Target date cleared", cx);
+      return;
+    }
+    if (!isValidIsoDate(raw)) {
+      this.error = "Enter a valid YYYY-MM-DD date";
+      cx.notify();
+      return;
+    }
+    this.mutateProject(project, { targetDate: raw }, "Target date updated", cx);
   }
 
   applyCreateWorkspaceDefaults(wsKey) {
@@ -1251,12 +1720,22 @@ export default class Linear extends View {
     this.createProjectId = matchedProj?.id ?? null;
   }
 
-  openCreateForm(cx) {
+  openCreateForm(cx, preset = null) {
     this.closeListPickers();
     this.createSessionSeq++;
     const wsOrder = this.knownWorkspaceKeys();
-    const defaultWs = resolveActiveWorkspace(this.ws, wsOrder) ?? "personal";
+    const defaultWs = preset?.ws ?? resolveActiveWorkspace(this.ws, wsOrder) ?? "personal";
     this.applyCreateWorkspaceDefaults(defaultWs);
+    if (preset?.project?.id) {
+      const teams = this.metas?.[defaultWs]?.teams ?? [];
+      const projTeam =
+        (preset.project.teamIds?.length ? teams.find((tm) => preset.project.teamIds.includes(tm.id)) : null) ??
+        teams[0] ??
+        null;
+      this.createTeamId = projTeam?.id ?? this.createTeamId;
+      this.createStateId = projTeam?.defaultTodoStateId ?? this.createStateId;
+      this.createProjectId = preset.project.id;
+    }
     this.createPriority = 0;
     this.createDueDate = null;
     this.createDuePreset = null;
@@ -1295,7 +1774,10 @@ export default class Linear extends View {
       if (this.detailIssueId === patched.id) {
         this.detailIssueId = null;
         this.lastDetailIssue = null;
-        if (this.mode === "detail") this.mode = "list";
+        if (this.mode === "detail") {
+          this.mode = this.detailReturnMode === "project-detail" && this.currentDetailProject() ? "project-detail" : "list";
+          this.detailReturnMode = "list";
+        }
       }
     } else {
       const existing = this.issues.find((i) => i.id === patched.id);
@@ -1800,13 +2282,17 @@ export default class Linear extends View {
     if (!nextWs || nextWs === "all") return;
     this.ws = nextWs;
     this.hoverRowId = null;
+    this.projectHoverId = null;
     this.error = null;
     this.setProjectFilter("all");
     this.closeListPickers();
     this.selectedIdx = 0;
+    this.projectSelectedIdx = 0;
     this.rowLimit = 200;
     this.listScroll?.scroll_to_item?.(0);
+    this.projectsScroll?.scroll_to_item?.(0);
     this.exitMismatchedDetail(nextWs);
+    this.exitMismatchedProjectDetail(nextWs);
     if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
       this.applyCreateWorkspaceDefaults(nextWs);
     }
@@ -1898,7 +2384,7 @@ export default class Linear extends View {
     cx.notify();
   }
 
-  handleKeyDown(e, visibleFlat, pickerOptions, cx) {
+  handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat = []) {
     if (this.mode === "list" && this.listProjectPaneOpen) {
       if (e.keystroke === "escape" || e.keystroke === "p") {
         cx.stop_propagation();
@@ -1922,12 +2408,89 @@ export default class Linear extends View {
       this.toggleProjectPane(cx);
       return;
     }
+    if (this.mode === "list" && !this.listPicker && e.keystroke === "shift-p") {
+      this.openProjectsView(cx);
+      return;
+    }
+    if (this.mode === "projects") {
+      const pAction = projectListKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length);
+      if (!pAction) return;
+      const options = pickerOptions[this.listPicker] ?? [];
+      const pickerIdx = Math.min(this.pickerIdx, options.length - 1);
+      const curPIdx = Math.min(Math.max(0, this.projectSelectedIdx), visibleProjectsFlat.length - 1);
+      const project = visibleProjectsFlat[curPIdx]?.project;
+      switch (pAction.type) {
+        case "toggle-picker":
+          this.toggleListPicker(pAction.picker, pickerOptions[pAction.picker], cx);
+          break;
+        case "close-picker":
+          this.listPicker = null;
+          cx.notify();
+          break;
+        case "move-picker":
+          if (options.length > 0) {
+            this.pickerIdx = Math.max(0, Math.min(options.length - 1, pickerIdx + pAction.delta));
+            this.pickerScroll.scroll_to_item(this.pickerIdx);
+            cx.notify();
+          }
+          break;
+        case "pick":
+          if (options[pickerIdx]) this.selectWorkspace(options[pickerIdx].value, cx);
+          break;
+        case "move":
+          if (project) {
+            this.projectSelectedIdx = Math.max(0, Math.min(visibleProjectsFlat.length - 1, curPIdx + pAction.delta));
+            this.projectsScroll.scroll_to_item(visibleProjectsFlat[this.projectSelectedIdx].childIndex);
+            cx.notify();
+          }
+          break;
+        case "detail":
+          if (project) {
+            this.projectSelectedIdx = curPIdx;
+            this.openProjectDetail(project, cx, "projects");
+          }
+          break;
+        case "tab":
+          this.setProjectTab(pAction.tab, cx);
+          break;
+        case "search":
+          cx.stop_propagation();
+          this.projectSearchInput.focus();
+          break;
+        case "refresh":
+          this.refresh(cx);
+          break;
+        case "browser":
+          if (project) openUrl(project.url, cx);
+          break;
+        case "group":
+          this.setProjectGroupBy(this.projectGroupBy === "status" ? "none" : "status", cx);
+          break;
+        case "issues":
+          this.openIssuesView(cx);
+          break;
+        case "escape":
+          if (props()?.overlay) closeOverlay(props()?.overlay);
+          break;
+      }
+      return;
+    }
+
     const action = this.mode === "list"
       ? listKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length)
       : e.keystroke === "escape" ? { type: "escape" } : null;
     if (!action) return;
 
     if (action.type === "escape") {
+      if (this.mode === "project-detail") {
+        if (this.projectDetailPicker) {
+          this.projectDetailPicker = null;
+          cx.notify();
+        } else {
+          this.exitProjectDetail(cx);
+        }
+        return;
+      }
       if (this.detailPicker) {
         this.detailPicker = null;
         cx.notify();
@@ -1935,6 +2498,7 @@ export default class Linear extends View {
         this.createPicker = null;
         cx.notify();
       } else if (this.mode !== "list") {
+        let nextMode = "list";
         if (this.mode === "create") {
           this.createSessionSeq++;
         } else if (this.mode === "detail") {
@@ -1945,9 +2509,13 @@ export default class Linear extends View {
           this.lastDetailIssue = null;
           this.detailComments = [];
           this.collapsedComments.clear();
+          if (this.detailReturnMode === "project-detail" && this.currentDetailProject()) {
+            nextMode = "project-detail";
+          }
+          this.detailReturnMode = "list";
         }
         this.error = null;
-        this.mode = "list";
+        this.mode = nextMode;
         cx.notify();
       } else if (props()?.overlay) {
         closeOverlay(props()?.overlay);
@@ -2193,7 +2761,7 @@ export default class Linear extends View {
       );
   }
 
-  renderRow(issue, isSelected, match, p) {
+  renderRow(issue, isSelected, match, p, detailReturnMode = "list") {
     const isHovered = this.hoverRowId === issue.id;
     const rowSurface = isHovered ? p.hover : isSelected ? p.selected : p.bg;
     const stateColor = p.stateColor(issue.stateType, issue.state, rowSurface);
@@ -2220,7 +2788,7 @@ export default class Linear extends View {
           cx.notify();
         }
       })
-      .on_click((_e, cx) => this.openDetail(issue, cx))
+      .on_click((_e, cx) => this.openDetail(issue, cx, detailReturnMode))
       .child(
         h_flex()
           .h(16)
@@ -2370,6 +2938,41 @@ export default class Linear extends View {
                   })),
               )
               .child(Scrollbar.vertical(scrollId).absolute().inset_0()),
+          )
+          .when(list, (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .p(6)
+                .border_t(1)
+                .border_color(p.border)
+                .child(
+                  h_flex()
+                    .id("list-project-open-view")
+                    .h(26)
+                    .px(7)
+                    .gap(5)
+                    .items_center()
+                    .justify_between()
+                    .rounded(5)
+                    .cursor_pointer()
+                    .text_size(10.5)
+                    .text_color(p.muted)
+                    .hover((s) => s.bg(p.hover).text_color(p.fg))
+                    .on_mouse_down("left", stopMouseDown)
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      this.openProjectsView(cx);
+                    })
+                    .child(
+                      h_flex()
+                        .gap(5)
+                        .items_center()
+                        .child(icon("cube", 11, p.accent))
+                        .child("Manage projects →"),
+                    ),
+                ),
+            ),
           ),
       );
   }
@@ -2384,6 +2987,12 @@ export default class Linear extends View {
     const projectLabel = issue.project
       ? `${issue.project}${issue.milestone ? ` › ${issue.milestone}` : ""}`
       : "No project";
+    const linkedProject = issue.projectId
+      ? (meta?.allProjects ?? meta?.projects ?? []).find((pr) => pr.id === issue.projectId) ?? {
+          id: issue.projectId,
+          name: issue.project ?? "",
+        }
+      : null;
     const prioObj = PRIORITIES.find((pr) => pr.value === (issue.priority ?? 0)) ?? PRIORITIES[0];
     const prioColor = p.priorityColor(issue.priority, p.raised);
     const stateColor = p.stateColor(issue.stateType, issue.state, p.raised);
@@ -2430,7 +3039,7 @@ export default class Linear extends View {
             this.headerIconBtn(
               "detail-back",
               icon("back", 13.5, p.muted),
-              "Back to issues (Esc)",
+              this.detailReturnMode === "project-detail" ? "Back to project (Esc)" : "Back to issues (Esc)",
               (cx) => {
                 this.clearInputFocus();
                 this.detailReqSeq++;
@@ -2441,7 +3050,9 @@ export default class Linear extends View {
                 this.detailComments = [];
                 this.collapsedComments.clear();
                 this.error = null;
-                this.mode = "list";
+                const returnToProj = this.detailReturnMode === "project-detail" && Boolean(this.currentDetailProject());
+                this.detailReturnMode = "list";
+                this.mode = returnToProj ? "project-detail" : "list";
                 cx.notify();
               },
               p,
@@ -2536,9 +3147,32 @@ export default class Linear extends View {
                           .child(div().child(`${meta?.label ?? issue.ws} · ${issue.teamName || issue.team}`)),
                       )
                       .child(
-                        h_flex().min_w(0).max_w("100%").gap(6).items_center()
+                        h_flex()
+                          .min_w(0)
+                          .max_w("100%")
+                          .gap(6)
+                          .items_center()
                           .child(div().flex_none().child("·"))
-                          .child(div().min_w(0).truncate().child(projectLabel)),
+                          .child(
+                            linkedProject
+                              ? div()
+                                  .id("detail-meta-project")
+                                  .min_w(0)
+                                  .truncate()
+                                  .rounded(4)
+                                  .px(3)
+                                  .cursor_pointer()
+                                  .text_color(p.muted)
+                                  .hover((s) => s.bg(p.hover).text_color(p.fg))
+                                  .tooltip(`Open project: ${issue.project}`)
+                                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                                  .on_click((_e, cx) => {
+                                    cx.stop_propagation();
+                                    this.openProjectDetail(linkedProject, cx, "detail", issue.ws);
+                                  })
+                                  .child(projectLabel)
+                              : div().min_w(0).truncate().child(projectLabel),
+                          ),
                       ),
                   ),
               )
@@ -3437,6 +4071,1307 @@ export default class Linear extends View {
     return wsIssueCount ? "No issues match this filter" : "No open issues";
   }
 
+  renderNavSwitcher(p) {
+    const isProjects = this.mode === "projects" || this.mode === "project-detail";
+    const tabBtn = (id, label, active, tooltip, onClick) =>
+      h_flex()
+        .id(id)
+        .h(20)
+        .px(7)
+        .items_center()
+        .rounded(4)
+        .cursor_pointer()
+        .text_size(10.5)
+        .font_medium()
+        .when(active, (el) => el.bg(p.selected))
+        .text_color(active ? p.fg : p.muted)
+        .hover((s) => s.bg(p.hover).text_color(p.fg))
+        .tooltip(tooltip)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          onClick(cx);
+        })
+        .child(label);
+
+    return h_flex()
+      .id("nav-mode")
+      .flex_none()
+      .items_center()
+      .rounded(5)
+      .bg(p.raised)
+      .p(1)
+      .child(tabBtn("nav-issues", "Issues", !isProjects, "Switch to Issues (Shift+P)", (cx) => this.openIssuesView(cx)))
+      .child(tabBtn("nav-projects", "Projects", isProjects, "Switch to Projects (Shift+P)", (cx) => this.openProjectsView(cx)));
+  }
+
+  renderWorkspacePill(hasWs, wsKeys, wsLabel, pickerOptions, p) {
+    if (!hasWs) return null;
+    const menuOn = this.listPicker === "workspace" && wsKeys.length > 1;
+    const wsBg = menuOn ? p.selected : p.tintBg(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
+    const wsInk = menuOn ? p.ink(p.fg, p.selected) : p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
+    const pill = h_flex()
+      .id(wsKeys.length > 1 ? "ws-toggle" : "ws-badge")
+      .h(21)
+      .px(6.5)
+      .gap(4)
+      .min_w(0)
+      .items_center()
+      .rounded(5)
+      .bg(wsBg)
+      .text_size(10)
+      .text_color(wsInk)
+      .child(icon("layers", 10.5, wsInk))
+      .child(div().min_w(0).max_w(110).truncate().child(wsLabel));
+    return wsKeys.length > 1
+      ? pill
+          .cursor_pointer()
+          .hover((s) => s.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
+          .tooltip("Switch Linear workspace (w)")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.toggleListPicker("workspace", pickerOptions.workspace, cx))
+          .child(icon("chevron-down", 10, wsInk))
+      : pill.tooltip(`Linear workspace: ${wsLabel}`);
+  }
+
+  renderProjectRow(project, isSelected, openIssueCount, completedStatus, targetWs, p) {
+    const isHovered = this.projectHoverId === project.id;
+    const rowSurface = isHovered ? p.hover : isSelected ? p.selected : p.bg;
+    const stColor = p.projectStatusColor(project.statusType, rowSurface);
+    const stIcon = projectStatusIconName(project.statusType);
+    const pct = projectProgressPercent(project.progress);
+    const fillW = Math.round(32 * Math.max(0, Math.min(1, project.progress ?? 0)));
+    const barColor = project.statusType === "completed" ? p.info : p.accent;
+    const healthMeta = projectHealthMeta(project.health);
+    const msCount = project.milestones?.length ?? 0;
+    const targetLabel = shortTargetDate(project.targetDate);
+    const overdue = isProjectOverdue(project);
+    const canComplete = project.statusType !== "completed" && Boolean(completedStatus);
+    const completing = this.completingProjectIds.has(project.id);
+
+    return v_flex()
+      .id(`proj-row-${project.id}`)
+      .flex_none()
+      .h(54)
+      .px(9)
+      .justify_center()
+      .gap(3)
+      .rounded(8)
+      .cursor_pointer()
+      .when(isSelected, (el) => el.bg(p.selected))
+      .hover((s) => s.bg(p.hover))
+      .on_hover((hovered, cx) => {
+        const next = hovered ? project.id : this.projectHoverId === project.id ? null : this.projectHoverId;
+        if (next !== this.projectHoverId) {
+          this.projectHoverId = next;
+          cx.notify();
+        }
+      })
+      .on_click((_e, cx) => this.openProjectDetail(project, cx, "projects", targetWs))
+      .child(
+        h_flex()
+          .h(18)
+          .gap(6)
+          .items_center()
+          .child(
+            div()
+              .id(`proj-st-ico-${project.id}`)
+              .size(13.5)
+              .flex_none()
+              .tooltip(project.statusName || project.statusType || "Project")
+              .child(icon(stIcon, 13.5, stColor)),
+          )
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(p.fg).child(project.name))
+          .child(
+            h_flex()
+              .flex_none()
+              .gap(5)
+              .items_center()
+              .child(
+                h_flex()
+                  .w(32)
+                  .h(4)
+                  .rounded(2)
+                  .bg(p.border)
+                  .overflow_hidden()
+                  .when(fillW > 0, (tr) => tr.child(div().w(fillW).h_full().rounded(2).bg(barColor))),
+              )
+              .child(div().w(26).text_right().text_size(10).text_color(p.muted).child(`${pct}%`)),
+          ),
+      )
+      .child(
+        h_flex()
+          .h(20)
+          .pl(19.5)
+          .gap(5)
+          .items_center()
+          .text_size(10.5)
+          .when(Boolean(healthMeta), (el) => {
+            const hColor = p.projectHealthColor(project.health, rowSurface);
+            return el.child(
+              h_flex()
+                .flex_none()
+                .gap(3)
+                .items_center()
+                .text_color(hColor)
+                .child(icon("activity", 10, hColor))
+                .child(healthMeta.label),
+            );
+          })
+          .when(project.priority === 1 || project.priority === 2, (el) =>
+            el.child(icon(priorityIconName(project.priority), 10.5, p.priorityColor(project.priority, rowSurface))),
+          )
+          .child(div().flex_none().text_color(p.muted).child(`${openIssueCount} open`))
+          .when(msCount > 0, (el) =>
+            el.child(
+              h_flex()
+                .flex_none()
+                .gap(2.5)
+                .items_center()
+                .text_color(p.dim)
+                .child(icon("diamond", 9.5, p.dim))
+                .child(`${msCount}`),
+            ),
+          )
+          .when(Boolean(targetLabel), (el) =>
+            el.child(div().flex_none().text_color(overdue ? p.danger : p.dim).child(targetLabel)),
+          )
+          .child(div().flex_1().min_w(0))
+          .child(
+            h_flex()
+              .w(44)
+              .h(20)
+              .flex_none()
+              .gap(2)
+              .items_center()
+              .justify_end()
+              .when(isHovered || isSelected, (el) =>
+                el
+                  .child(
+                    this.rowIconBtn(
+                      `proj-ext-${project.id}`,
+                      icon("external", 10.5, p.muted),
+                      "Open project in Linear browser",
+                      (cx) => openUrl(project.url, cx),
+                      p,
+                    ),
+                  )
+                  .when(canComplete, (actions) =>
+                    actions.child(
+                      this.rowIconBtn(
+                        `proj-complete-${project.id}`,
+                        completing ? icon("refresh", 10.5, p.warning).spin(900) : icon("check", 11, p.muted),
+                        "Mark Completed",
+                        (cx) => this.completeProject(project, cx, targetWs),
+                        p,
+                      ),
+                    ),
+                  )
+                  .when(!canComplete, (actions) => actions.child(div().size(20).flex_none())),
+              ),
+          ),
+      );
+  }
+
+  renderProjectsList(p, bare, ctx) {
+    const {
+      wsKeys,
+      effectiveWs,
+      wsLabel,
+      hasWs,
+      wsError,
+      listBannerError,
+      pickerOptions,
+      allProjects,
+      tabCounts,
+      projGroups,
+      clampedProjIdx,
+    } = ctx;
+    const completedStatus = completedStatusForWorkspace(this.metas?.[effectiveWs]?.projectStatuses);
+    const openCountByProjId = new Map();
+    const openCountByProjName = new Map();
+    for (const issue of this.issues) {
+      if (hasWs && issue.ws !== effectiveWs) continue;
+      if (issue.projectId) openCountByProjId.set(issue.projectId, (openCountByProjId.get(issue.projectId) ?? 0) + 1);
+      else if (issue.project) openCountByProjName.set(issue.project, (openCountByProjName.get(issue.project) ?? 0) + 1);
+    }
+
+    const projectListChildren = [];
+    let flatCursor = 0;
+    for (const grp of projGroups) {
+      if (this.listPicker) break;
+      const collapsed = Boolean(grp.label && this.collapsedProjectGroups[grp.key]);
+      if (grp.label) {
+        projectListChildren.push(
+          h_flex()
+            .id(`proj-grp-${grp.key}`)
+            .h(26)
+            .px(7)
+            .gap(5)
+            .flex_none()
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .hover((s) => s.bg(p.hover))
+            .on_click((_e, cx) => {
+              this.collapsedProjectGroups = { ...this.collapsedProjectGroups, [grp.key]: !collapsed };
+              this.projectHoverId = null;
+              this.savePrefs();
+              cx.notify();
+            })
+            .child(icon(collapsed ? "chevron-right" : "chevron-down", 11.5, p.dim))
+            .child(icon(projectStatusIconName(grp.statusType), 12, p.projectStatusColor(grp.statusType)))
+            .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(p.muted).child(grp.label))
+            .child(div().text_size(10).text_color(p.dim).child(`${grp.projects.length}`)),
+        );
+      }
+      if (!collapsed) {
+        for (const project of grp.projects) {
+          const idx = flatCursor++;
+          const openCount = (openCountByProjId.get(project.id) ?? 0) + (openCountByProjName.get(project.name) ?? 0);
+          projectListChildren.push(
+            this.renderProjectRow(project, idx === clampedProjIdx, openCount, completedStatus, effectiveWs, p),
+          );
+        }
+      }
+    }
+
+    const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
+    const wsPill = this.renderWorkspacePill(hasWs, wsKeys, wsLabel, pickerOptions, p);
+    const emptyMsg = this.error || wsError
+      ? (this.error || wsError)
+      : this.loading
+        ? "Loading Linear…"
+        : allProjects.length
+          ? "No projects match this filter"
+          : "No projects";
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .child(
+        h_flex()
+          .h(bare ? 34 : 40)
+          .flex_none()
+          .px(12)
+          .gap(6)
+          .items_center()
+          .bg(p.chrome)
+          .border_b(1)
+          .border_color(p.border)
+          .child(icon("linear", 14, p.accent))
+          .child(this.renderNavSwitcher(p))
+          .when(Boolean(wsPill), (el) => el.child(wsPill))
+          .child(
+            div()
+              .px(5.5)
+              .py(0.5)
+              .rounded(4)
+              .border_1()
+              .border_color(p.border)
+              .bg(p.raised)
+              .text_size(10)
+              .text_color(p.ink(p.muted, p.raised))
+              .tooltip(wsLabel ? `Projects in ${wsLabel}` : "Projects")
+              .child(`${allProjects.length}`),
+          )
+          .child(div().flex_1())
+          .child(
+            this.headerIconBtn(
+              "btn-refresh",
+              this.loading ? refreshIcon.spin(900) : refreshIcon,
+              "Refresh workspace (r)",
+              (cx) => this.refresh(cx),
+              p,
+            ),
+          )
+          .when(Boolean(props()?.overlay), (el) =>
+            el.child(
+              this.headerIconBtn(
+                "overlay-close",
+                icon("x", 13.5, p.muted),
+                "Close Linear (Esc)",
+                () => closeOverlay(props()?.overlay),
+                p,
+              ),
+            ),
+          ),
+      )
+      .child(
+        v_flex()
+          .flex_none()
+          .px(10)
+          .py(8)
+          .gap(6)
+          .border_b(1)
+          .border_color(p.border)
+          .child(
+            h_flex()
+              .flex_wrap()
+              .gap(4)
+              .items_center()
+              .children(
+                PROJECT_TABS.map((tab, index) => {
+                  const active = this.projectTab === tab.id;
+                  const count = tabCounts[tab.id] ?? 0;
+                  return h_flex()
+                    .id(`proj-tab-${tab.id}`)
+                    .h(22)
+                    .px(7)
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .rounded(5)
+                    .cursor_pointer()
+                    .text_size(10.5)
+                    .when(active, (el) => el.bg(p.selected))
+                    .text_color(active ? p.fg : p.muted)
+                    .hover((st) => st.bg(p.hover))
+                    .tooltip(`Show ${tab.label} (${index + 1})`)
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                    .on_click((_e, cx) => this.setProjectTab(tab.id, cx))
+                    .child(tab.label)
+                    .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}`)));
+                }),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(5)
+              .items_center()
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .h(27)
+                  .px(8.5)
+                  .gap(6)
+                  .items_center()
+                  .rounded(7)
+                  .border_1()
+                  .border_color(p.border)
+                  .bg(p.input)
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .child(icon("search", 12.5, this.projectSearchText.trim() ? p.accent : p.dim))
+                  .child(div().flex_1().min_w(0).h_full().child(Input.new(this.projectSearchInput).h_full().text_size(11.5).text_color(p.fg)))
+                  .when(Boolean(this.projectSearchText), (el) =>
+                    el.child(
+                      div()
+                        .id("clear-project-search")
+                        .size(18)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(4)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(p.hover))
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                        .on_click((_e, cx) => {
+                          this.projectSearchInput.set_value("");
+                          this.projectSearchText = "";
+                          this.projectSelectedIdx = 0;
+                          this.closeListPickers();
+                          cx.notify();
+                        })
+                        .child(icon("x", 11, p.muted)),
+                    ),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .id("proj-group-control")
+                  .flex_none()
+                  .items_center()
+                  .rounded(5)
+                  .bg(p.raised)
+                  .p(1)
+                  .children(
+                    [
+                      { id: "status", label: "Status" },
+                      { id: "none", label: "Flat" },
+                    ].map((gm) =>
+                      h_flex()
+                        .id(`proj-group-${gm.id}`)
+                        .h(20)
+                        .px(6)
+                        .items_center()
+                        .rounded(4)
+                        .cursor_pointer()
+                        .text_size(10)
+                        .text_color(this.projectGroupBy === gm.id ? p.fg : p.muted)
+                        .when(this.projectGroupBy === gm.id, (el) => el.bg(p.selected))
+                        .hover((st) => st.bg(p.hover))
+                        .tooltip(`Group: ${gm.label} (g to toggle)`)
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                        .on_click((_e, cx) => this.setProjectGroupBy(gm.id, cx))
+                        .child(gm.label),
+                    ),
+                  ),
+              ),
+          ),
+      )
+      .when(Boolean(listBannerError), (el) =>
+        el.child(
+          h_flex()
+            .id("linear-ws-error-banner")
+            .flex_none()
+            .px(10)
+            .py(6)
+            .gap(6)
+            .items_center()
+            .border_b(1)
+            .border_color(p.border)
+            .bg(p.tintBg(p.danger, p.isDark ? 0.14 : 0.1))
+            .text_size(10.5)
+            .text_color(p.tintInk(p.danger, p.isDark ? 0.14 : 0.1))
+            .child(icon("x", 11, p.tintInk(p.danger, p.isDark ? 0.14 : 0.1)))
+            .child(div().flex_1().min_w(0).truncate().child(listBannerError)),
+        ),
+      )
+      .child(
+        this.listPicker
+          ? this.renderListPicker(pickerOptions.workspace, p)
+          : div()
+              .flex_1()
+              .min_h(0)
+              .relative()
+              .child(
+                v_flex()
+                  .id("linear-projects-list")
+                  .absolute()
+                  .inset_0()
+                  .overflow_y_scroll()
+                  .track_scroll(this.projectsScroll)
+                  .px(10)
+                  .py(12)
+                  .gap(3)
+                  .children(projectListChildren)
+                  .when(!projectListChildren.length, (e) =>
+                    e.child(
+                      v_flex()
+                        .p(12)
+                        .gap(8)
+                        .items_start()
+                        .when(!listBannerError, (tEl) =>
+                          tEl.child(div().text_size(11.5).text_color(p.dim).child(emptyMsg)),
+                        )
+                        .when(
+                          allProjects.length > 0 && (this.projectTab !== "all" || Boolean(this.projectSearchText.trim())),
+                          (btnEl) =>
+                            btnEl.child(
+                              h_flex()
+                                .id("reset-project-filters")
+                                .h(24)
+                                .px(9)
+                                .gap(5)
+                                .items_center()
+                                .rounded(6)
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.raised)
+                                .text_size(10.5)
+                                .text_color(p.fg)
+                                .hover((s) => s.bg(p.hover))
+                                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                                .on_click((_e, cx) => {
+                                  this.projectTab = "all";
+                                  this.projectSearchText = "";
+                                  this.projectSearchInput.set_value("");
+                                  this.projectSelectedIdx = 0;
+                                  this.closeListPickers();
+                                  this.savePrefs();
+                                  cx.notify();
+                                })
+                                .child(icon("cube", 11, p.accent))
+                                .child("Show all projects"),
+                            ),
+                        ),
+                    ),
+                  ),
+              )
+              .child(Scrollbar.vertical("linear-projects-list").absolute().inset_0()),
+      );
+  }
+
+  renderProjectDetail(project, liveMatches, p, bare) {
+    const targetWs = this.detailProjectWs ?? resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ?? this.ws;
+    const meta = this.metas?.[targetWs];
+    const projectStatuses = meta?.projectStatuses ?? [];
+    const completedStatus = completedStatusForWorkspace(projectStatuses);
+    const isCompleted = project.statusType === "completed";
+    const isBusy = this.busyProjectIds.has(project.id);
+    const pct = projectProgressPercent(project.progress);
+    const stColor = p.projectStatusColor(project.statusType, p.raised);
+    const prioObj = PRIORITIES.find((pr) => pr.value === (project.priority ?? 0)) ?? PRIORITIES[0];
+    const prioColor = p.priorityColor(project.priority, p.raised);
+    const overdue = isProjectOverdue(project);
+    const targetLabel = project.targetDate ? shortDate(project.targetDate) : "Target date";
+    const healthMeta = projectHealthMeta(project.health);
+    const rangeLabel = projectDateRangeLabel(project.startDate, project.targetDate);
+    const completedDate = project.completedAt ? shortTargetDate(String(project.completedAt).slice(0, 10)) : "";
+
+    const projectIssues = this.issues.filter(
+      (i) => i.ws === targetWs && (i.projectId === project.id || (!i.projectId && i.project === project.name)),
+    );
+    const detailMilestones = this.projectDetailData?.milestones?.length
+      ? this.projectDetailData.milestones
+      : (project.milestones ?? []);
+    const detailUpdates = this.projectDetailData?.updates ?? [];
+    const detailContent = this.projectDetailData?.content ?? "";
+    const latestUpdate = detailUpdates[0] ?? null;
+
+    const shownIssues =
+      this.projectDetailMilestone === "all"
+        ? projectIssues
+        : projectIssues.filter((i) => i.milestoneId === this.projectDetailMilestone);
+
+    const teamLabel = project.teams?.length
+      ? project.teams.map((tm) => (tm.key && tm.name && tm.name !== tm.key ? `${tm.key} · ${tm.name}` : (tm.name || tm.key))).join(", ")
+      : (project.teamKeys ?? []).join(", ");
+
+    const propChip = (id, iconName, iconColor, val, active, onClick, textColor = null) =>
+      h_flex()
+        .id(id)
+        .h(25)
+        .px(8)
+        .gap(5)
+        .flex_none()
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .border_1()
+        .border_color(p.border)
+        .bg(active ? p.selected : p.raised)
+        .hover((s) => s.bg(p.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          onClick(cx);
+          cx.notify();
+        })
+        .child(icon(iconName, 12, iconColor))
+        .child(div().min_w(0).truncate().text_size(10.5).text_color(textColor ?? p.fg).child(val));
+
+    const completeToneHex = isCompleted ? p.info : p.success;
+    const completeBg = p.tintBg(completeToneHex, p.isDark ? 0.16 : 0.11, p.chrome);
+    const completeInk = p.tintInk(completeToneHex, p.isDark ? 0.16 : 0.11, p.chrome);
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .child(
+        h_flex()
+          .h(bare ? 34 : 40)
+          .flex_none()
+          .px(10)
+          .gap(6)
+          .items_center()
+          .bg(p.chrome)
+          .border_b(1)
+          .border_color(p.border)
+          .child(
+            this.headerIconBtn(
+              "proj-detail-back",
+              icon("back", 13.5, p.muted),
+              this.projectDetailReturnMode === "detail" ? "Back to issue (Esc)" : "Back to projects (Esc)",
+              (cx) => this.exitProjectDetail(cx),
+              p,
+            ),
+          )
+          .child(icon(projectStatusIconName(project.statusType), 13.5, p.projectStatusColor(project.statusType, p.chrome)))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(p.fg).child(project.name))
+          .when(!isCompleted && Boolean(completedStatus), (el) =>
+            el.child(
+              h_flex()
+                .id("proj-detail-complete")
+                .flex_none()
+                .h(22)
+                .px(8)
+                .gap(4.5)
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .border_1()
+                .border_color(p.border)
+                .bg(completeBg)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(completeInk)
+                .hover((s) => s.bg(p.hover))
+                .tooltip("Mark project Completed")
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.completeProject(project, cx, targetWs);
+                })
+                .child(isBusy ? icon("refresh", 11, completeInk).spin(900) : icon("check", 11, completeInk))
+                .child(isBusy ? "Saving…" : "Complete"),
+            ),
+          )
+          .when(isCompleted, (el) =>
+            el.child(
+              h_flex()
+                .id("proj-detail-complete")
+                .flex_none()
+                .h(22)
+                .px(8)
+                .gap(4.5)
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .border_1()
+                .border_color(p.border)
+                .bg(completeBg)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(completeInk)
+                .hover((s) => s.bg(p.hover))
+                .tooltip("Change project status")
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.projectDetailTab = "overview";
+                  this.projectDetailPicker = this.projectDetailPicker === "status" ? null : "status";
+                  cx.notify();
+                })
+                .child(icon("proj-completed", 11, completeInk))
+                .child("Completed"),
+            ),
+          )
+          .child(
+            this.headerIconBtn(
+              "proj-detail-open",
+              icon("external", 12.5, p.muted),
+              "Open project in Linear browser",
+              (cx) => openUrl(project.url, cx),
+              p,
+            ),
+          )
+          .when(Boolean(props()?.overlay), (el) =>
+            el.child(
+              this.headerIconBtn(
+                "proj-detail-overlay-close",
+                icon("x", 13.5, p.muted),
+                "Close Linear overlay",
+                () => closeOverlay(props()?.overlay),
+                p,
+              ),
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .h(30)
+          .flex_none()
+          .px(12)
+          .gap(6)
+          .items_center()
+          .border_b(1)
+          .border_color(p.border)
+          .child(
+            h_flex()
+              .id("proj-detail-tab-overview")
+              .h(22)
+              .px(8)
+              .items_center()
+              .rounded(5)
+              .cursor_pointer()
+              .text_size(10.5)
+              .font_medium()
+              .when(this.projectDetailTab === "overview", (el) => el.bg(p.selected))
+              .text_color(this.projectDetailTab === "overview" ? p.fg : p.muted)
+              .hover((s) => s.bg(p.hover))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.projectDetailTab = "overview";
+                this.projectDetailScroll?.scroll_to_item?.(0);
+                cx.notify();
+              })
+              .child("Overview"),
+          )
+          .child(
+            h_flex()
+              .id("proj-detail-tab-issues")
+              .h(22)
+              .px(8)
+              .items_center()
+              .rounded(5)
+              .cursor_pointer()
+              .text_size(10.5)
+              .font_medium()
+              .when(this.projectDetailTab === "issues", (el) => el.bg(p.selected))
+              .text_color(this.projectDetailTab === "issues" ? p.fg : p.muted)
+              .hover((s) => s.bg(p.hover))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.projectDetailTab = "issues";
+                this.projectDetailScroll?.scroll_to_item?.(0);
+                cx.notify();
+              })
+              .child(`Issues (${projectIssues.length})`),
+          )
+          .child(div().flex_1())
+          .child(
+            this.pillActionBtn(
+              "proj-detail-new-issue",
+              "plus",
+              "Issue",
+              `New issue in ${project.name}`,
+              (cx) => this.openCreateForm(cx, { ws: targetWs, project }),
+              p,
+            ),
+          ),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_h(0)
+          .relative()
+          .child(
+            v_flex()
+              .id("linear-project-detail-scroll")
+              .absolute()
+              .inset_0()
+              .overflow_y_scroll()
+              .track_scroll(this.projectDetailScroll)
+              .px(12)
+              .py(12)
+              .gap(11)
+              .when(Boolean(this.error), (el) =>
+                el.child(
+                  h_flex()
+                    .px(8)
+                    .py(6)
+                    .gap(6)
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.tintBg(p.danger, p.isDark ? 0.14 : 0.1))
+                    .text_size(10.5)
+                    .text_color(p.tintInk(p.danger, p.isDark ? 0.14 : 0.1))
+                    .child(icon("x", 11, p.tintInk(p.danger, p.isDark ? 0.14 : 0.1)))
+                    .child(div().flex_1().min_w(0).truncate().child(this.error)),
+                ),
+              )
+              .when(this.projectDetailTab === "overview", (ov) =>
+                ov
+                  .child(
+                    v_flex()
+                      .gap(5)
+                      .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(p.fg).child(project.name))
+                      .when(Boolean(project.description?.trim()), (el) =>
+                        el.child(div().w_full().min_w(0).text_size(11.5).text_color(p.muted).child(project.description.trim())),
+                      ),
+                  )
+                  .child(
+                    h_flex()
+                      .id("proj-detail-properties")
+                      .flex_wrap()
+                      .gap(5)
+                      .child(
+                        propChip(
+                          "proj-pick-status",
+                          projectStatusIconName(project.statusType),
+                          stColor,
+                          project.statusName || project.statusType || "Status",
+                          this.projectDetailPicker === "status",
+                          () => {
+                            this.projectDetailPicker = this.projectDetailPicker === "status" ? null : "status";
+                          },
+                        ),
+                      )
+                      .child(
+                        propChip(
+                          "proj-pick-priority",
+                          priorityIconName(project.priority),
+                          prioColor,
+                          prioObj.short,
+                          this.projectDetailPicker === "priority",
+                          () => {
+                            this.projectDetailPicker = this.projectDetailPicker === "priority" ? null : "priority";
+                          },
+                        ),
+                      )
+                      .child(
+                        propChip(
+                          "proj-pick-target",
+                          "calendar",
+                          overdue ? p.danger : project.targetDate ? p.accent : p.muted,
+                          targetLabel,
+                          this.projectDetailPicker === "target",
+                          () => {
+                            this.projectDetailPicker = this.projectDetailPicker === "target" ? null : "target";
+                          },
+                          overdue ? p.danger : null,
+                        ),
+                      ),
+                  )
+                  .when(this.projectDetailPicker === "status" && projectStatuses.length > 0, (el) =>
+                    el.child(
+                      h_flex()
+                        .flex_wrap()
+                        .p(8)
+                        .gap(4)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.raised)
+                        .children(
+                          projectStatuses.map((st) =>
+                            h_flex()
+                              .id(`proj-st-${st.id}`)
+                              .h(23)
+                              .px(7.5)
+                              .gap(4.5)
+                              .items_center()
+                              .rounded(5)
+                              .cursor_pointer()
+                              .bg(st.id === project.statusId ? p.selected : p.bg)
+                              .hover((s) => s.bg(p.hover))
+                              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
+                                this.mutateProject(project, { statusId: st.id }, "Project status updated", cx, { wsKey: targetWs });
+                              })
+                              .child(icon(projectStatusIconName(st.type), 11.5, p.projectStatusColor(st.type, p.bg)))
+                              .child(div().text_size(10.5).child(st.name)),
+                          ),
+                        ),
+                    ),
+                  )
+                  .when(this.projectDetailPicker === "priority", (el) =>
+                    el.child(
+                      h_flex()
+                        .flex_wrap()
+                        .p(8)
+                        .gap(4)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.raised)
+                        .children(
+                          PRIORITIES.map((pr) =>
+                            h_flex()
+                              .id(`proj-pr-${pr.value}`)
+                              .h(23)
+                              .px(8)
+                              .gap(5)
+                              .items_center()
+                              .rounded(5)
+                              .cursor_pointer()
+                              .text_size(10.5)
+                              .bg(pr.value === project.priority ? p.selected : p.bg)
+                              .hover((s) => s.bg(p.hover))
+                              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
+                                this.mutateProject(project, { priority: pr.value }, "Project priority updated", cx, { wsKey: targetWs });
+                              })
+                              .child(icon(priorityIconName(pr.value), 11.5, p.priorityColor(pr.value, p.bg)))
+                              .child(pr.label),
+                          ),
+                        ),
+                    ),
+                  )
+                  .when(this.projectDetailPicker === "target", (el) =>
+                    el.child(
+                      v_flex()
+                        .p(9)
+                        .gap(7)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.raised)
+                        .child(
+                          h_flex()
+                            .flex_wrap()
+                            .gap(4)
+                            .children(
+                              PROJECT_TARGET_PRESETS.map((pr) =>
+                                h_flex()
+                                  .id(`proj-due-${pr.id}`)
+                                  .h(23)
+                                  .px(7.5)
+                                  .gap(4)
+                                  .items_center()
+                                  .rounded(5)
+                                  .cursor_pointer()
+                                  .text_size(10.5)
+                                  .bg(p.bg)
+                                  .hover((s) => s.bg(p.hover))
+                                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                                  .on_click((_e, cx) => {
+                                    cx.stop_propagation();
+                                    const nextDate = presetProjectTargetDate(pr.id);
+                                    this.mutateProject(
+                                      project,
+                                      { targetDate: nextDate },
+                                      nextDate ? "Target date updated" : "Target date cleared",
+                                      cx,
+                                      { wsKey: targetWs },
+                                    );
+                                  })
+                                  .child(icon(pr.id === "clear" ? "x" : "calendar", 10.5, p.muted))
+                                  .child(pr.label),
+                              ),
+                            ),
+                        )
+                        .child(
+                          h_flex()
+                            .gap(5)
+                            .items_center()
+                            .child(
+                              h_flex()
+                                .flex_1()
+                                .h(26)
+                                .px(8)
+                                .gap(5)
+                                .items_center()
+                                .rounded(5)
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.input)
+                                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                                .child(icon("calendar", 11.5, p.dim))
+                                .child(div().flex_1().h_full().child(Input.new(this.projectTargetInput).h_full().text_size(11).text_color(p.fg))),
+                            )
+                            .child(
+                              h_flex()
+                                .id("proj-due-apply-btn")
+                                .h(26)
+                                .px(10)
+                                .gap(4)
+                                .flex_none()
+                                .items_center()
+                                .rounded(5)
+                                .cursor_pointer()
+                                .bg(p.ctaBg)
+                                .text_color(p.ctaFg)
+                                .text_size(10.5)
+                                .font_medium()
+                                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                                .on_click((_e, cx) => {
+                                  cx.stop_propagation();
+                                  this.applyCustomTargetInProjectDetail(cx);
+                                })
+                                .child("Set"),
+                            ),
+                        ),
+                    ),
+                  )
+                  .when(
+                    Boolean(healthMeta || project.leadName || teamLabel || rangeLabel || completedDate),
+                    (el) =>
+                      el.child(
+                        h_flex()
+                          .flex_wrap()
+                          .gap(8)
+                          .items_center()
+                          .text_size(10.5)
+                          .text_color(p.dim)
+                          .when(Boolean(healthMeta), (mEl) => {
+                            const hColor = p.projectHealthColor(project.health);
+                            return mEl.child(
+                              h_flex()
+                                .gap(3.5)
+                                .items_center()
+                                .text_color(hColor)
+                                .child(icon("activity", 10.5, hColor))
+                                .child(healthMeta.label),
+                            );
+                          })
+                          .when(Boolean(project.leadName), (mEl) =>
+                            mEl.child(
+                              h_flex()
+                                .gap(3.5)
+                                .items_center()
+                                .child(icon("user", 10.5, p.dim))
+                                .child(project.leadName),
+                            ),
+                          )
+                          .when(Boolean(teamLabel), (mEl) =>
+                            mEl.child(
+                              h_flex()
+                                .gap(3.5)
+                                .items_center()
+                                .child(icon("layers", 10.5, p.dim))
+                                .child(teamLabel),
+                            ),
+                          )
+                          .when(Boolean(completedDate), (mEl) =>
+                            mEl.child(
+                              h_flex()
+                                .gap(3.5)
+                                .items_center()
+                                .text_color(p.info)
+                                .child(icon("check", 10.5, p.info))
+                                .child(`Completed ${completedDate}`),
+                            ),
+                          )
+                          .when(!completedDate && Boolean(rangeLabel), (mEl) =>
+                            mEl.child(
+                              h_flex()
+                                .gap(3.5)
+                                .items_center()
+                                .text_color(overdue ? p.danger : p.dim)
+                                .child(icon("calendar", 10.5, overdue ? p.danger : p.dim))
+                                .child(rangeLabel),
+                            ),
+                          ),
+                      ),
+                  )
+                  .child(
+                    v_flex()
+                      .p(9)
+                      .gap(6)
+                      .rounded(8)
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.raised)
+                      .child(
+                        h_flex()
+                          .items_center()
+                          .justify_between()
+                          .child(div().text_size(10.5).font_medium().text_color(p.ink(p.dim, p.raised)).child("Progress"))
+                          .child(div().text_size(10.5).text_color(p.ink(p.muted, p.raised)).child(`${pct}% · ${projectIssues.length} open`)),
+                      )
+                      .child(
+                        h_flex()
+                          .w_full()
+                          .h(5)
+                          .rounded(3)
+                          .bg(p.border)
+                          .overflow_hidden()
+                          .when(pct > 0, (tr) =>
+                            tr.child(div().w(`${pct}%`).h_full().rounded(3).bg(isCompleted ? p.info : p.accent)),
+                          ),
+                      ),
+                  )
+                  .when(Boolean(latestUpdate), (el) => {
+                    const updHealth = projectHealthMeta(latestUpdate.health);
+                    const updAuthor = String(latestUpdate.author ?? "").trim().split(/\s+/)[0] || "Update";
+                    return el.child(
+                      v_flex()
+                        .p(9)
+                        .gap(6)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.raised)
+                        .child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .text_size(10.5)
+                            .child(div().font_medium().text_color(p.ink(p.dim, p.raised)).child("Latest update"))
+                            .when(Boolean(updHealth), (hEl) => {
+                              const hc = p.projectHealthColor(latestUpdate.health, p.raised);
+                              return hEl.child(
+                                h_flex()
+                                  .gap(3)
+                                  .items_center()
+                                  .text_color(hc)
+                                  .child(icon("activity", 10, hc))
+                                  .child(updHealth.label),
+                              );
+                            })
+                            .child(div().flex_1())
+                            .child(div().text_color(p.fg).child(updAuthor))
+                            .child(div().text_size(10).text_color(p.dim).child(ago(latestUpdate.createdAt))),
+                        )
+                        .child(
+                          div()
+                            .w_full()
+                            .min_w(0)
+                            .child(
+                              TextView.markdown(`proj-upd-${latestUpdate.id}-${this.projectDetailRev}-${p.key}`, latestUpdate.body)
+                                .raw_html(false)
+                                .on_link_click((url, cx) => openUrl(url, cx)),
+                            ),
+                        ),
+                    );
+                  })
+                  .when(detailMilestones.length > 0, (el) =>
+                    el.child(
+                      v_flex()
+                        .gap(6)
+                        .child(
+                          div()
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(p.muted)
+                            .child(`Milestones (${detailMilestones.length})`),
+                        )
+                        .children(
+                          detailMilestones.map((ms) => {
+                            const msColor =
+                              ms.status === "done"
+                                ? p.info
+                                : ms.status === "next"
+                                  ? p.warning
+                                  : ms.status === "overdue"
+                                    ? p.danger
+                                    : p.dim;
+                            const msPct = milestoneProgressPercent(ms.progress);
+                            const msDate = shortTargetDate(ms.targetDate);
+                            return v_flex()
+                              .id(`proj-ms-${ms.id}`)
+                              .p(8)
+                              .gap(3)
+                              .rounded(8)
+                              .border_1()
+                              .border_color(p.border)
+                              .bg(p.raised)
+                              .cursor_pointer()
+                              .hover((s) => s.bg(p.hover))
+                              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
+                                this.projectDetailMilestone = ms.id;
+                                this.projectDetailTab = "issues";
+                                this.projectDetailScroll?.scroll_to_item?.(0);
+                                cx.notify();
+                              })
+                              .child(
+                                h_flex()
+                                  .gap(6)
+                                  .items_center()
+                                  .child(icon("diamond", 11, msColor))
+                                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(p.fg).child(ms.name))
+                                  .when(Boolean(msDate), (dEl) => dEl.child(div().flex_none().text_size(10).text_color(p.dim).child(msDate)))
+                                  .child(div().flex_none().text_size(10).text_color(p.muted).child(`${msPct}%`)),
+                              )
+                              .when(Boolean(ms.description?.trim()), (dEl) =>
+                                dEl.child(
+                                  div()
+                                    .pl(17)
+                                    .text_size(10.5)
+                                    .text_color(p.ink(p.muted, p.raised))
+                                    .truncate()
+                                    .child(ms.description.trim()),
+                                ),
+                              );
+                          }),
+                        ),
+                    ),
+                  )
+                  .child(
+                    v_flex()
+                      .p(9)
+                      .gap(6)
+                      .rounded(8)
+                      .border_1()
+                      .border_color(p.border)
+                      .bg(p.raised)
+                      .child(div().text_size(10.5).font_medium().text_color(p.ink(p.dim, p.raised)).child("Overview"))
+                      .when(Boolean(detailContent.trim()), (el) =>
+                        el.child(
+                          div()
+                            .w_full()
+                            .min_w(0)
+                            .child(
+                              TextView.markdown(`proj-content-${project.id}-${this.projectDetailRev}-${p.key}`, detailContent)
+                                .raw_html(false)
+                                .on_link_click((url, cx) => openUrl(url, cx)),
+                            ),
+                        ),
+                      )
+                      .when(!detailContent.trim(), (el) =>
+                        el.child(
+                          div()
+                            .text_size(11)
+                            .text_color(p.ink(p.dim, p.raised))
+                            .child(this.projectDetailLoading ? "Loading overview…" : "No overview yet."),
+                        ),
+                      ),
+                  ),
+              )
+              .when(this.projectDetailTab === "issues", (issTab) =>
+                issTab
+                  .when(detailMilestones.length > 0, (el) =>
+                    el.child(
+                      h_flex()
+                        .flex_wrap()
+                        .gap(4)
+                        .items_center()
+                        .child(
+                          h_flex()
+                            .id("proj-ms-filter-all")
+                            .h(22)
+                            .px(7)
+                            .gap(4)
+                            .items_center()
+                            .rounded(5)
+                            .cursor_pointer()
+                            .text_size(10.5)
+                            .bg(this.projectDetailMilestone === "all" ? p.selected : p.raised)
+                            .text_color(this.projectDetailMilestone === "all" ? p.fg : p.muted)
+                            .hover((s) => s.bg(p.hover))
+                            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                            .on_click((_e, cx) => {
+                              cx.stop_propagation();
+                              this.projectDetailMilestone = "all";
+                              cx.notify();
+                            })
+                            .child(`All (${projectIssues.length})`),
+                        )
+                        .children(
+                          detailMilestones.map((ms) => {
+                            const msCount = projectIssues.filter((i) => i.milestoneId === ms.id).length;
+                            const active = this.projectDetailMilestone === ms.id;
+                            return h_flex()
+                              .id(`proj-ms-filter-${ms.id}`)
+                              .h(22)
+                              .px(7)
+                              .gap(4)
+                              .items_center()
+                              .rounded(5)
+                              .cursor_pointer()
+                              .text_size(10.5)
+                              .bg(active ? p.selected : p.raised)
+                              .text_color(active ? p.fg : p.muted)
+                              .hover((s) => s.bg(p.hover))
+                              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
+                                this.projectDetailMilestone = ms.id;
+                                cx.notify();
+                              })
+                              .child(icon("diamond", 10, active ? p.accent : p.dim))
+                              .child(`${ms.name} (${msCount})`);
+                          }),
+                        ),
+                    ),
+                  )
+                  .children(
+                    shownIssues.map((issue) =>
+                      this.renderRow(issue, false, liveMatches.get(issue.id) ?? null, p, "project-detail"),
+                    ),
+                  )
+                  .when(!shownIssues.length, (el) =>
+                    el.child(
+                      div()
+                        .p(12)
+                        .text_size(11.5)
+                        .text_color(p.dim)
+                        .child(
+                          this.projectDetailMilestone !== "all"
+                            ? "No open issues in this milestone."
+                            : "No open issues in this project.",
+                        ),
+                    ),
+                  ),
+              ),
+          )
+          .child(Scrollbar.vertical("linear-project-detail-scroll").absolute().inset_0()),
+      );
+  }
+
   render(_cx) {
     const p = themmeyPalette(theme());
     const bare = Boolean(props()?.bare);
@@ -3461,6 +5396,7 @@ export default class Linear extends View {
     const liveMatches = matchLiveHerdrTargets(this.issues, allSpaces, allPanes, liveCfg);
 
     const detailIssue = this.currentDetailIssue();
+    const detailProject = this.currentDetailProject();
     const scope = {
       ws: effectiveWs,
       repoScope: effectiveRepoScope,
@@ -3506,6 +5442,32 @@ export default class Linear extends View {
     const clampedSelectedIdx =
       visibleFlat.length > 0 ? Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1) : 0;
 
+    // Projects list data (computed for keyboard nav & projects mode)
+    const allProjects = hasWs ? this.projectsForWorkspace(effectiveWs) : [];
+    const tabCounts = projectTabCounts(allProjects);
+    const filteredProjects = filterProjects(allProjects, {
+      tab: this.projectTab,
+      text: this.projectSearchText,
+    });
+    const effectiveProjGroupBy =
+      this.projectGroupBy === "status" && (this.projectTab === "all" || this.projectTab === "active")
+        ? "status"
+        : "none";
+    const projGroups = groupProjectsByStatus(filteredProjects, effectiveProjGroupBy);
+    const visibleProjectsFlat = [];
+    let projChildCount = 0;
+    for (const grp of projGroups) {
+      const collapsed = Boolean(grp.label && this.collapsedProjectGroups[grp.key]);
+      if (grp.label) projChildCount++;
+      if (!collapsed) {
+        for (const project of grp.projects) {
+          visibleProjectsFlat.push({ project, childIndex: projChildCount++ });
+        }
+      }
+    }
+    const clampedProjIdx =
+      visibleProjectsFlat.length > 0 ? Math.min(Math.max(0, this.projectSelectedIdx), visibleProjectsFlat.length - 1) : 0;
+
     const pickerOptions = {
       workspace: workspaceOptions,
       project: projectPickerOptions(projects, ungroupedCount,
@@ -3526,7 +5488,7 @@ export default class Linear extends View {
       .size_full()
       .min_h(0)
       .track_focus(this.focusHandle)
-      .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, pickerOptions, cx))
+      .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat))
       .when(!bare, (el) => el.rounded(10).overflow_hidden().border_1().border_color(p.border))
       .bg(p.bg)
       .text_color(p.fg)
@@ -3535,8 +5497,28 @@ export default class Linear extends View {
     if (this.mode === "detail" && detailIssue) {
       return root.child(this.renderDetail(detailIssue, liveMatches.get(detailIssue.id) ?? null, p, bare));
     }
+    if (this.mode === "project-detail" && detailProject) {
+      return root.child(this.renderProjectDetail(detailProject, liveMatches, p, bare));
+    }
     if (this.mode === "create") {
       return root.child(this.renderCreateForm(p, bare));
+    }
+    if (this.mode === "projects") {
+      return root.child(
+        this.renderProjectsList(p, bare, {
+          wsKeys,
+          effectiveWs,
+          wsLabel,
+          hasWs,
+          wsError,
+          listBannerError,
+          pickerOptions,
+          allProjects,
+          tabCounts,
+          projGroups,
+          clampedProjIdx,
+        }),
+      );
     }
 
     const listChildren = [];
@@ -3608,6 +5590,7 @@ export default class Linear extends View {
     }
 
     const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
+    const wsPill = this.renderWorkspacePill(hasWs, wsKeys, wsLabel, pickerOptions, p);
 
     return root
       .child(
@@ -3621,36 +5604,8 @@ export default class Linear extends View {
           .border_b(1)
           .border_color(p.border)
           .child(icon("linear", 14, p.accent))
-          .child((bare ? div().font_medium() : div().font_semibold()).child("Linear"))
-          .when(hasWs, (el) => {
-            const menuOn = this.listPicker === "workspace" && wsKeys.length > 1;
-            const wsBg = menuOn ? p.selected : p.tintBg(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
-            const wsInk = menuOn ? p.ink(p.fg, p.selected) : p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
-            const pill = h_flex()
-              .id(wsKeys.length > 1 ? "ws-toggle" : "ws-badge")
-              .h(21)
-              .px(6.5)
-              .gap(4)
-              .min_w(0)
-              .items_center()
-              .rounded(5)
-              .bg(wsBg)
-              .text_size(10)
-              .text_color(wsInk)
-              .child(icon("layers", 10.5, wsInk))
-              .child(div().min_w(0).max_w(125).truncate().child(wsLabel));
-            return el.child(
-              wsKeys.length > 1
-                ? pill
-                    .cursor_pointer()
-                    .hover((s) => s.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
-                    .tooltip("Switch Linear workspace (w)")
-                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => this.toggleListPicker("workspace", pickerOptions.workspace, cx))
-                    .child(icon("chevron-down", 10, wsInk))
-                : pill.tooltip(`Linear workspace: ${wsLabel}`),
-            );
-          })
+          .child(this.renderNavSwitcher(p))
+          .when(Boolean(wsPill), (el) => el.child(wsPill))
           .child(
             div()
               .px(5.5)

@@ -16,6 +16,8 @@ import {
   graphqlRequest,
   fetchWorkspaceBundle,
   fetchIssueDetail,
+  fetchProjectDetail,
+  updateProjectFields,
   normPath,
   updateIssueFields,
   setIssueDueAndReminder,
@@ -54,6 +56,21 @@ import {
   groupIssues,
   matchLiveHerdrTargets,
   formatTerminalBrief,
+  PROJECT_TABS,
+  PROJECT_TARGET_PRESETS,
+  presetProjectTargetDate,
+  projectStatusIconName,
+  projectHealthMeta,
+  projectProgressPercent,
+  milestoneProgressPercent,
+  projectTabCounts,
+  filterProjects,
+  groupProjectsByStatus,
+  projectDateRangeLabel,
+  isProjectOverdue,
+  completedStatusForWorkspace,
+  reconcileRefreshedProjects,
+  projectListKeyAction,
 } from "../mods/linear/model.js";
 
 test("sortMilestones follows Linear sort order without mutating the result from the API", () => {
@@ -1391,4 +1408,310 @@ test("scopeForFolder isolates explicit repos and projects per workspace while pr
     projects: [],
     label: null,
   });
+});
+
+test("parseWorkspaceMeta separates allProjects vs open projects, sorts projectStatuses, and cache stays v1 compatible", () => {
+  const meta = parseWorkspaceMeta(
+    {
+      data: {
+        viewer: { id: "u1", name: "Dev" },
+        organization: { name: "Acme", urlKey: "acme" },
+        teams: { nodes: [{ id: "t1", key: "ENG", name: "Engineering", states: { nodes: [] } }] },
+        projectStatuses: {
+          nodes: [
+            { id: "ps-done", name: "Completed", type: "completed", color: "#5e6ad2", position: 4 },
+            { id: "ps-start", name: "In Progress", type: "started", color: "#50fa7b", position: 1 },
+            { id: "ps-plan", name: "Planned", type: "planned", color: "#8692b9", position: 2 },
+            { id: "ps-can", name: "Canceled", type: "canceled", color: "#66686e", position: 5 },
+          ],
+        },
+        projects: {
+          nodes: [
+            {
+              id: "p-open",
+              name: "Core Platform",
+              url: "https://linear.app/acme/project/core",
+              state: "started",
+              description: "Main API",
+              progress: 0.64,
+              startDate: "2026-11-01",
+              targetDate: "2026-12-31",
+              priority: 2,
+              priorityLabel: "High",
+              health: "onTrack",
+              status: { id: "ps-start", name: "In Progress", type: "started", color: "#50fa7b", position: 1 },
+              lead: { id: "u1", name: "Dev Lead" },
+              teams: { nodes: [{ id: "t1", key: "ENG", name: "Engineering" }] },
+              projectMilestones: {
+                nodes: [
+                  { id: "m2", name: "Beta", sortOrder: 2, status: "next", progress: 25 },
+                  { id: "m1", name: "Alpha", sortOrder: 1, status: "done", progress: 100 },
+                ],
+              },
+            },
+            {
+              id: "p-done",
+              name: "Completed Legacy",
+              state: "completed",
+              status: { id: "ps-done", name: "Completed", type: "completed", position: 4 },
+              completedAt: "2026-12-01T10:00:00Z",
+              progress: 1,
+            },
+            {
+              id: "p-can",
+              name: "Canceled Spike",
+              state: "canceled",
+              status: { id: "ps-can", name: "Canceled", type: "canceled", position: 5 },
+            },
+          ],
+        },
+      },
+    },
+    "work",
+    "Work",
+  );
+
+  assert.deepEqual(meta.projectStatuses.map((s) => s.id), ["ps-start", "ps-plan", "ps-done", "ps-can"]);
+  assert.deepEqual(meta.allProjects.map((p) => p.id), ["p-can", "p-done", "p-open"]);
+  assert.deepEqual(meta.projects.map((p) => p.id), ["p-open"]);
+  assert.equal(meta.projects[0].leadName, "Dev Lead");
+  assert.deepEqual(meta.projects[0].milestones.map((m) => m.id), ["m1", "m2"]);
+  assert.equal(completedStatusForWorkspace(meta.projectStatuses)?.id, "ps-done");
+  assert.equal(completedStatusForWorkspace([]), null);
+
+  // serializeCache strips heavy content/updates while keeping allProjects & projectStatuses
+  const serialized = serializeCache({
+    metas: {
+      work: {
+        ...meta,
+        allProjects: meta.allProjects.map((p) => ({ ...p, content: "# Big doc", updates: [{ id: "u1", body: "hi" }] })),
+      },
+    },
+    issues: [],
+  });
+  const hydrated = hydrateCache(serialized);
+  assert.equal(hydrated.metas.work.allProjects.length, 3);
+  assert.equal(hydrated.metas.work.projectStatuses.length, 4);
+  assert.equal(hydrated.metas.work.allProjects[0].content, undefined);
+  assert.equal(hydrated.metas.work.allProjects[0].updates, undefined);
+
+  // Legacy v1 cache without allProjects / projectStatuses hydrates cleanly
+  const legacyRaw = JSON.stringify({
+    v: 1,
+    savedAt: 100,
+    metas: { personal: { ws: "personal", label: "Personal", teams: [], projects: [{ id: "p1", name: "Alpha" }] } },
+    issues: [],
+  });
+  const legacy = hydrateCache(legacyRaw);
+  assert.deepEqual(legacy.metas.personal.allProjects, [{ id: "p1", name: "Alpha" }]);
+  assert.deepEqual(legacy.metas.personal.projectStatuses, []);
+});
+
+test("fetchProjectDetail paginates milestones, sorts updates newest-first, and updateProjectFields validates response", async () => {
+  let calls = 0;
+  const mockFetch = async (_url, opts) => {
+    calls++;
+    const { query, variables } = JSON.parse(opts.body);
+    if (query.includes("ProjectDetail")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              project: {
+                id: variables.id,
+                name: "Roadmap",
+                url: "https://linear.app/acme/project/roadmap",
+                state: "started",
+                description: "Short desc",
+                content: "## Long Markdown Overview",
+                progress: 0.42,
+                scope: 12,
+                health: "atRisk",
+                status: { id: "ps-start", name: "In Progress", type: "started", position: 1 },
+                projectMilestones: {
+                  pageInfo: { hasNextPage: true, endCursor: "ms-c1" },
+                  nodes: [{ id: "m2", name: "Phase 2", description: "Later", sortOrder: 2, status: "next", progress: 15 }],
+                },
+                projectUpdates: {
+                  nodes: [
+                    { id: "u1", body: "Older update", health: "onTrack", createdAt: "2026-12-01T10:00:00Z", user: { name: "Alex" } },
+                    { id: "u2", body: "Newest update", health: "atRisk", createdAt: "2026-12-10T10:00:00Z", user: { name: "Sam" } },
+                  ],
+                },
+              },
+            },
+          }),
+      };
+    }
+    if (query.includes("ProjectMilestones")) {
+      assert.equal(variables.after, "ms-c1");
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              project: {
+                projectMilestones: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [{ id: "m1", name: "Phase 1", description: "First", sortOrder: 1, status: "done", progress: 100 }],
+                },
+              },
+            },
+          }),
+      };
+    }
+    if (query.includes("UpdateProject")) {
+      if (variables.id === "bad") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: { projectUpdate: { success: false, project: null } } }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: {
+              projectUpdate: {
+                success: true,
+                project: {
+                  id: variables.id,
+                  name: "Roadmap",
+                  state: "completed",
+                  status: { id: variables.input.statusId, name: "Completed", type: "completed", position: 4 },
+                  completedAt: "2026-12-13T09:00:00Z",
+                  progress: 1,
+                },
+              },
+            },
+          }),
+      };
+    }
+    throw new Error(`Unexpected query: ${query}`);
+  };
+
+  const detail = await fetchProjectDetail("tok", "pr-1", mockFetch);
+  assert.equal(calls, 2);
+  assert.equal(detail.content, "## Long Markdown Overview");
+  assert.equal(detail.scope, 12);
+  assert.deepEqual(detail.milestones.map((m) => m.id), ["m1", "m2"]);
+  assert.equal(detail.milestones[0].description, "First");
+  assert.deepEqual(detail.updates.map((u) => u.id), ["u2", "u1"]);
+  assert.equal(detail.updates[0].author, "Sam");
+
+  const updated = await updateProjectFields("tok", "pr-1", { statusId: "ps-done" }, mockFetch);
+  assert.equal(updated.statusType, "completed");
+  assert.equal(updated.statusId, "ps-done");
+
+  await assert.rejects(() => updateProjectFields("tok", "bad", { statusId: "ps-done" }, mockFetch), /rejected projectUpdate/);
+});
+
+test("project model helpers: tabs, filtering, sorting, grouping, progress, dates, overrides, and keys", () => {
+  assert.equal(PROJECT_TABS.length, 5);
+  assert.equal(PROJECT_TARGET_PRESETS.length, 5);
+
+  const refNow = new Date(2026, 11, 13, 10, 0, 0);
+  assert.equal(presetProjectTargetDate("today", refNow), "2026-12-13");
+  assert.equal(presetProjectTargetDate("plus_7d", refNow), "2026-12-20");
+  assert.equal(presetProjectTargetDate("plus_14d", refNow), "2026-12-27");
+  assert.equal(presetProjectTargetDate("plus_30d", refNow), "2027-01-12");
+  assert.equal(presetProjectTargetDate("clear", refNow), null);
+
+  assert.equal(projectStatusIconName("started"), "proj-started");
+  assert.equal(projectStatusIconName("paused"), "proj-paused");
+  assert.equal(projectStatusIconName("completed"), "proj-completed");
+  assert.equal(projectStatusIconName("canceled"), "proj-canceled");
+  assert.equal(projectStatusIconName("backlog"), "proj-backlog");
+  assert.equal(projectStatusIconName("planned"), "proj-planned");
+  assert.equal(projectHealthMeta("onTrack")?.label, "On track");
+  assert.equal(projectHealthMeta("atRisk")?.tone, "warning");
+  assert.equal(projectHealthMeta("offTrack")?.tone, "danger");
+  assert.equal(projectHealthMeta(null), null);
+
+  // Project.progress is 0..1 while ProjectMilestone.progress is 0..100
+  assert.equal(projectProgressPercent(0.676), 68);
+  assert.equal(projectProgressPercent(1.5), 100);
+  assert.equal(projectProgressPercent(-0.2), 0);
+  assert.equal(milestoneProgressPercent(42.4), 42);
+  assert.equal(milestoneProgressPercent(120), 100);
+  assert.equal(milestoneProgressPercent(null), 0);
+
+  assert.equal(projectDateRangeLabel("2026-12-01", "2026-12-20"), "Dec 1 → Dec 20");
+  assert.equal(projectDateRangeLabel(null, "2026-12-20"), "Dec 20");
+  assert.equal(projectDateRangeLabel("2026-12-01", null), "Started Dec 1");
+  assert.equal(projectDateRangeLabel(null, null), "");
+
+  assert.equal(isProjectOverdue({ targetDate: "2026-12-10", statusType: "started" }, "2026-12-13"), true);
+  assert.equal(isProjectOverdue({ targetDate: "2026-12-10", statusType: "completed" }, "2026-12-13"), false);
+  assert.equal(isProjectOverdue({ targetDate: "2026-12-10", statusType: "canceled" }, "2026-12-13"), false);
+  assert.equal(isProjectOverdue({ targetDate: "2026-12-20", statusType: "started" }, "2026-12-13"), false);
+
+  const sample = [
+    { id: "p-back", name: "Backlog Idea", statusType: "backlog", statusName: "Backlog", priority: 0, targetDate: null },
+    { id: "p-plan", name: "Planned Q1", statusType: "planned", statusName: "Planned", priority: 2, targetDate: "2027-01-15", leadName: "Sam", milestones: [{ name: "Kickoff" }] },
+    { id: "p-start-late", name: "Started Late", statusType: "started", statusName: "In Progress", priority: 1, targetDate: "2026-12-25", teamKeys: ["ENG"], health: "onTrack" },
+    { id: "p-start-early", name: "Started Early", statusType: "started", statusName: "In Progress", priority: 1, targetDate: "2026-12-18", teamKeys: ["WEB"] },
+    { id: "p-pause", name: "Paused Beta", statusType: "paused", statusName: "Paused", priority: 3, targetDate: null },
+    { id: "p-done", name: "Shipped v1", statusType: "completed", statusName: "Completed", priority: 0, targetDate: "2026-11-01" },
+    { id: "p-can", name: "Dropped", statusType: "canceled", statusName: "Canceled", priority: 0, targetDate: null },
+  ];
+
+  assert.deepEqual(projectTabCounts(sample), { all: 7, active: 4, backlog: 1, completed: 1, canceled: 1 });
+
+  // Active tab sorts started (priority 1, earlier targetDate first) -> planned -> paused
+  const active = filterProjects(sample, { tab: "active" });
+  assert.deepEqual(active.map((p) => p.id), ["p-start-early", "p-start-late", "p-plan", "p-pause"]);
+
+  // Search matches milestone names, leadName, teamKeys, and health label
+  assert.deepEqual(filterProjects(sample, { tab: "all", text: "kickoff" }).map((p) => p.id), ["p-plan"]);
+  assert.deepEqual(filterProjects(sample, { tab: "all", text: "on track" }).map((p) => p.id), ["p-start-late"]);
+  assert.deepEqual(filterProjects(sample, { tab: "all", text: "web" }).map((p) => p.id), ["p-start-early"]);
+
+  // Grouping by status preserves native Linear order and collapses single-status lists to flat
+  const grouped = groupProjectsByStatus(active, "status");
+  assert.deepEqual(grouped.map((g) => g.label), ["In Progress", "Planned", "Paused"]);
+  assert.deepEqual(groupProjectsByStatus(active, "none")[0].label, null);
+  assert.deepEqual(groupProjectsByStatus([sample[2], sample[3]], "status")[0].label, null);
+
+  // reconcileRefreshedProjects protects slow pre-mutation refreshes and isolates workspaces
+  const nowTs = Date.parse("2026-12-13T10:00:00Z");
+  const projOverrides = new Map([
+    ["p-start-late", { seq: 5, until: nowTs + 20_000, ws: "personal", patch: { id: "p-start-late", statusType: "completed", statusName: "Completed" } }],
+    ["p-other-ws", { seq: 1, until: nowTs - 1_000, ws: "work", patch: { id: "p-other-ws", statusType: "completed" } }],
+  ]);
+  const slowRec = reconcileRefreshedProjects(
+    [{ id: "p-start-late", name: "Started Late", statusType: "started", statusName: "In Progress" }],
+    projOverrides,
+    nowTs + 60_000,
+    4,
+    "personal",
+  );
+  assert.equal(slowRec[0].statusType, "completed");
+  assert.equal(projOverrides.has("p-other-ws"), true, "Reconciling personal must not prune work overrides");
+
+  // Once caught up after TTL, personal override cleans up
+  const caughtUp = reconcileRefreshedProjects(
+    [{ id: "p-start-late", name: "Started Late", statusType: "completed", statusName: "Completed" }],
+    projOverrides,
+    nowTs + 60_000,
+    5,
+    "personal",
+  );
+  assert.equal(caughtUp[0].statusType, "completed");
+  assert.equal(projOverrides.has("p-start-late"), false);
+
+  // projectListKeyAction
+  assert.deepEqual(projectListKeyAction("j", null, 2), { type: "move", delta: 1 });
+  assert.deepEqual(projectListKeyAction("k", null, 2), { type: "move", delta: -1 });
+  assert.deepEqual(projectListKeyAction("1", null, 2), { type: "tab", tab: "all" });
+  assert.deepEqual(projectListKeyAction("4", null, 2), { type: "tab", tab: "completed" });
+  assert.deepEqual(projectListKeyAction("g", null, 2), { type: "group" });
+  assert.deepEqual(projectListKeyAction("shift-p", null, 2), { type: "issues" });
+  assert.deepEqual(projectListKeyAction("w", null, 2), { type: "toggle-picker", picker: "workspace" });
+  assert.equal(projectListKeyAction("w", null, 1), null);
+  assert.deepEqual(projectListKeyAction("down", "workspace", 2), { type: "move-picker", delta: 1 });
+  assert.deepEqual(projectListKeyAction("enter", "workspace", 2), { type: "pick" });
+  assert.deepEqual(projectListKeyAction("escape", "workspace", 2), { type: "close-picker" });
+  assert.equal(projectListKeyAction("g", "workspace", 2), null);
 });

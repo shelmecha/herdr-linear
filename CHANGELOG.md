@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 — 2026-12-13
+
+- Added a native-Linear **Projects** view (`Issues | Projects` header switch or `Shift+P`) with `All`, `Active`, `Backlog`, `Completed`, and `Canceled` tabs, search, collapsible status grouping (`Status | Flat`), progress bars, health/priority/milestone/target-date metadata, and 1-click project completion.
+- Added an in-app **Project Detail** view (`Overview` and `Issues` tabs) accessible from the Projects list or an issue's project meta link, featuring inline status, priority, and target-date pickers, 1-click **Complete**, progress summary, latest project update, clickable milestones that filter the project's `Issues` tab, Markdown overview, and pre-filled `+ Issue` creation.
+- Added `projectStatuses`, enriched project metadata (`allProjects`), `fetchProjectDetail`, `updateProjectFields`, `projectOverrides` refresh reconciliation, and WCAG >= 4.5:1 `projectStatusColor` / `projectHealthColor` Themmey tokens.
+
 ## 0.3.3 — 2026-12-12
 
 - Open the project pane from the issue list using the folder button beside Refresh, the project filter, or `p`. Choose a project or milestone to filter the list. The panel remembers both filters.

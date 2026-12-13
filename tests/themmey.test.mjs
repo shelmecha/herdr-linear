@@ -244,3 +244,41 @@ test("themmeyPalette updates cache-busting key whenever Themmey palette changes"
     }
   }
 });
+
+test("projectStatusColor and projectHealthColor enforce WCAG >= 4.5:1 across dark, light, and custom surfaces", () => {
+  const statusTypes = ["backlog", "planned", "started", "paused", "completed", "canceled", "unknown"];
+  const healths = ["onTrack", "atRisk", "offTrack", null, "unknown"];
+
+  for (const [name, rawTheme] of [
+    ["dracula-dark", DRACULA_THEMMEY],
+    ["sakura-light", SAKURA_LIGHT_THEMMEY],
+  ]) {
+    const p = themmeyPalette(rawTheme);
+    for (const surface of [p.bg, p.chrome, p.raised, p.hover, p.selected, "#767676"]) {
+      for (const st of statusTypes) {
+        const col = p.projectStatusColor(st, surface);
+        assert.notEqual(col, "#000000");
+        assert.notEqual(col, "#ffffff");
+        assert.ok(
+          contrast(surface, col) >= ROLE_CONTRAST,
+          `${name} projectStatusColor(${st}) on ${surface} = ${contrast(surface, col).toFixed(2)}`,
+        );
+      }
+      for (const h of healths) {
+        const col = p.projectHealthColor(h, surface);
+        assert.notEqual(col, "#000000");
+        assert.notEqual(col, "#ffffff");
+        assert.ok(
+          contrast(surface, col) >= ROLE_CONTRAST,
+          `${name} projectHealthColor(${h}) on ${surface} = ${contrast(surface, col).toFixed(2)}`,
+        );
+      }
+    }
+    assert.equal(p.projectStatusColor("started", p.bg), p.success);
+    assert.equal(p.projectStatusColor("paused", p.bg), p.warning);
+    assert.equal(p.projectStatusColor("completed", p.bg), p.info);
+    assert.equal(p.projectHealthColor("onTrack", p.bg), p.success);
+    assert.equal(p.projectHealthColor("atRisk", p.bg), p.warning);
+    assert.equal(p.projectHealthColor("offTrack", p.bg), p.danger);
+  }
+});

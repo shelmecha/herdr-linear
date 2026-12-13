@@ -375,6 +375,26 @@ export function themmeyPalette(rawTheme = {}) {
     return onKnown ? muted : readableOn(surface, muted, ROLE_CONTRAST);
   };
 
+  const projectStatusColor = (statusType, surface = bg) => {
+    const onKnown = knownSurfaces.has(surface);
+    if (statusType === "backlog" || statusType === "canceled") {
+      return onKnown ? stateBacklog : readableOn(surface, t.dim || muted, SUBTLE_CONTRAST);
+    }
+    if (statusType === "planned") return onKnown ? stateUnstarted : readableOn(surface, t.muted || fg, ROLE_CONTRAST);
+    if (statusType === "started") return onKnown ? success : readableOn(surface, greenRaw, ROLE_CONTRAST);
+    if (statusType === "paused") return onKnown ? warning : readableOn(surface, yellowRaw, ROLE_CONTRAST);
+    if (statusType === "completed") return onKnown ? info : readableOn(surface, blueRaw, ROLE_CONTRAST);
+    return onKnown ? muted : readableOn(surface, muted, ROLE_CONTRAST);
+  };
+
+  const projectHealthColor = (health, surface = bg) => {
+    const onKnown = knownSurfaces.has(surface);
+    if (health === "onTrack") return onKnown ? success : readableOn(surface, greenRaw, ROLE_CONTRAST);
+    if (health === "atRisk") return onKnown ? warning : readableOn(surface, yellowRaw, ROLE_CONTRAST);
+    if (health === "offTrack") return onKnown ? danger : readableOn(surface, redRaw, ROLE_CONTRAST);
+    return onKnown ? dim : readableOn(surface, dim, SUBTLE_CONTRAST);
+  };
+
   const priorityColor = (priority = 0, surface = bg) => {
     const onKnown = knownSurfaces.has(surface);
     if (priority === 1) return onKnown ? danger : readableOn(surface, redRaw, ROLE_CONTRAST);
@@ -424,6 +444,8 @@ export function themmeyPalette(rawTheme = {}) {
     tintBg,
     tintInk,
     stateColor,
+    projectStatusColor,
+    projectHealthColor,
     priorityColor,
     labelColor,
   };
