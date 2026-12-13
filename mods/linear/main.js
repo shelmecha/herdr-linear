@@ -815,8 +815,10 @@ export default class Linear extends View {
         const recOpen = recAll.filter((pr) => pr.statusType !== "completed" && pr.statusType !== "canceled");
         peerMetas[wsId] = { ...m, allProjects: recAll, projects: recOpen };
       }
-      for (const [pid, entry] of peer.projectOverrides.entries()) {
-        if (entry?.ws && !activeWsSet.has(entry.ws)) peer.projectOverrides.delete(pid);
+      if (peer.projectOverrides instanceof Map) {
+        for (const [pid, entry] of peer.projectOverrides.entries()) {
+          if (entry?.ws && !activeWsSet.has(entry.ws)) peer.projectOverrides.delete(pid);
+        }
       }
       peer.metas = peerMetas;
       peer.issues = reconcileRefreshedIssues(this.issues, peer.localOverrides, Date.now(), 0, activeWsSet);
@@ -1574,7 +1576,7 @@ export default class Linear extends View {
     for (const peer of bus.instances.keys()) {
       if (peer === this || !peer?.alive) continue;
       const pSeq = ++peer.mutationSeq;
-      peer.projectOverrides.set(merged.id, { ...overrideEntry, seq: pSeq });
+      peer.projectOverrides?.set(merged.id, { ...overrideEntry, seq: pSeq });
       const existingMeta = peer.metas?.[wsKey];
       if (existingMeta) {
         const prevAll = existingMeta.allProjects ?? existingMeta.projects ?? [];
