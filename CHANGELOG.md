@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0 — 2026-12-15
+
+- Open issue search with the magnifier after Backlog or press `/`. Click the magnifier again or press `Esc` to clear the search and restore the filtered list.
+- Choose a project with the folder button or `p`. A removable chip shows the active project and milestone. Grouping now sits beside the outlined status filters when space permits.
+- Switch between Issues and Projects with a short highlight fade. Selected tabs and grouping controls keep their color under the pointer.
+- Browse large issue lists in pages of 20 to reduce rendering interruptions. Search covers every page, and `j` and `k` cross page boundaries in the main list.
+
 ## 0.5.0 — 2026-12-15
 
 - Issue lists now show the local creation date beside each issue ID, including in project views. Hover over the date to see the year.

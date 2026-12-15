@@ -6,6 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import {
   v_flex,
   h_flex,
+  Button,
   InputState,
   Input,
   TextareaState,
@@ -111,6 +112,7 @@ import {
 import { themmeyPalette } from "./themmey.js";
 import { openUrl } from "./open.js";
 
+const ISSUE_PAGE_SIZE = 20;
 const REFRESH_MS = 90_000;
 const MILESTONE_TTL_MS = 60_000;
 const CACHE_KEY = "herdr.linear.cache.v1";
@@ -150,6 +152,18 @@ const icon = (name, size = 12, color = null) => {
   const el = svg(`mods/linear/icons/${name}.svg`).size(size).flex_none();
   return color ? el.text_color(color) : el;
 };
+
+// Button border contrast, cached per palette object (identity) and surface; a new palette gets a fresh cache.
+const BORDER_INK_CACHE = new WeakMap();
+function borderInk(p, surface) {
+  let bySurface = BORDER_INK_CACHE.get(p);
+  if (!bySurface) {
+    bySurface = new Map();
+    BORDER_INK_CACHE.set(p, bySurface);
+  }
+  if (!bySurface.has(surface)) bySurface.set(surface, p.ink(p.border, surface, 1.75));
+  return bySurface.get(surface);
+}
 
 function getBus() {
   const b = (globalThis[BUS_SYM] ??= {
@@ -304,8 +318,9 @@ export default class Linear extends View {
     this.hoverRowId = null;
     this.collapsedGroups = {};
     this.text = "";
+    this.issueSearchOpen = false;
+    this.issueSearchNeedsFocus = false;
     this.selectedIdx = 0;
-    this.rowLimit = 200;
 
     // Projects view & Project Detail state
     this.projectTab = "active";
@@ -697,7 +712,6 @@ export default class Linear extends View {
         this.selectedIdx = 0;
         this.projectSelectedIdx = 0;
         this.projectHoverId = null;
-        this.rowLimit = 200;
         this.closeListPickers();
         this.listScroll?.scroll_to_item?.(0);
         this.projectsScroll?.scroll_to_item?.(0);
@@ -735,7 +749,6 @@ export default class Linear extends View {
           this.error = null;
           this.setProjectFilter("all");
           this.selectedIdx = 0;
-          this.rowLimit = 200;
           this.listScroll?.scroll_to_item?.(0);
           this.savePrefs();
           this.publishBus({ claim: true });
@@ -753,7 +766,6 @@ export default class Linear extends View {
         this.selectedIdx = 0;
         this.projectSelectedIdx = 0;
         this.projectHoverId = null;
-        this.rowLimit = 200;
         this.listScroll?.scroll_to_item?.(0);
         this.projectsScroll?.scroll_to_item?.(0);
         this.exitMismatchedDetail(nextWs);
@@ -835,7 +847,6 @@ export default class Linear extends View {
           peer.selectedIdx = 0;
           peer.projectSelectedIdx = 0;
           peer.projectHoverId = null;
-          peer.rowLimit = 200;
           peer.closeListPickers();
           peer.listScroll?.scroll_to_item?.(0);
           peer.projectsScroll?.scroll_to_item?.(0);
@@ -848,7 +859,6 @@ export default class Linear extends View {
         peer.selectedIdx = 0;
         peer.projectSelectedIdx = 0;
         peer.projectHoverId = null;
-        peer.rowLimit = 200;
         peer.closeListPickers();
         peer.listScroll?.scroll_to_item?.(0);
         peer.projectsScroll?.scroll_to_item?.(0);
@@ -1003,7 +1013,6 @@ export default class Linear extends View {
           this.selectedIdx = 0;
           this.projectSelectedIdx = 0;
           this.projectHoverId = null;
-          this.rowLimit = 200;
           this.closeListPickers();
           this.listScroll?.scroll_to_item?.(0);
           this.projectsScroll?.scroll_to_item?.(0);
@@ -1039,7 +1048,6 @@ export default class Linear extends View {
           this.selectedIdx = 0;
           this.projectSelectedIdx = 0;
           this.projectHoverId = null;
-          this.rowLimit = 200;
           this.closeListPickers();
           this.listScroll?.scroll_to_item?.(0);
           this.projectsScroll?.scroll_to_item?.(0);
@@ -1452,6 +1460,7 @@ export default class Linear extends View {
     this.lastDetailProject = rich;
     this.projectDetailTab = "overview";
     this.projectDetailMilestone = "all";
+    this.projectDetailPage = 0;
     this.projectDetailPicker = null;
     this.projectDetailData = {
       content: "",
@@ -2131,7 +2140,6 @@ export default class Linear extends View {
             this.ws = createdWs;
             this.setProjectFilter("all");
             this.selectedIdx = 0;
-            this.rowLimit = 200;
             this.listScroll?.scroll_to_item?.(0);
             this.savePrefs();
             this.publishBus({ claim: true });
@@ -2295,7 +2303,6 @@ export default class Linear extends View {
     this.closeListPickers();
     this.selectedIdx = 0;
     this.projectSelectedIdx = 0;
-    this.rowLimit = 200;
     this.listScroll?.scroll_to_item?.(0);
     this.projectsScroll?.scroll_to_item?.(0);
     this.exitMismatchedDetail(nextWs);
@@ -2391,7 +2398,36 @@ export default class Linear extends View {
     cx.notify();
   }
 
+  openIssueSearch(cx) {
+    this.closeListPickers();
+    if (this.issueSearchOpen) {
+      this.searchInput.focus();
+    } else {
+      this.issueSearchOpen = true;
+      this.issueSearchNeedsFocus = true;
+    }
+    cx.notify();
+  }
+
+  closeIssueSearch(cx) {
+    this.issueSearchOpen = false;
+    this.issueSearchNeedsFocus = false;
+    this.searchInput.set_value("");
+    this.text = "";
+    this.searchInput.blur();
+    this.focusedInputs.delete("search");
+    this.focusHandle.focus();
+    this.resetListSelection();
+    cx.notify();
+  }
+
   handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat = []) {
+    if (this.mode === "list" && !this.listProjectPaneOpen && !this.listPicker &&
+        this.issueSearchOpen && e.keystroke === "escape") {
+      cx.stop_propagation();
+      this.closeIssueSearch(cx);
+      return;
+    }
     if (this.mode === "list" && this.listProjectPaneOpen) {
       if (e.keystroke === "escape" || e.keystroke === "p") {
         cx.stop_propagation();
@@ -2575,7 +2611,7 @@ export default class Linear extends View {
       case "refresh": this.refresh(cx); break;
       case "search":
         cx.stop_propagation();
-        this.searchInput.focus();
+        this.openIssueSearch(cx);
         break;
       case "browser": if (issue) openUrl(issue.url, cx); break;
       case "agent": if (issue) this.startAgent(issue); break;
@@ -2766,6 +2802,51 @@ export default class Linear extends View {
           )
           .child(Scrollbar.vertical("linear-list-picker").absolute().inset_0()),
       );
+  }
+
+  renderPager(idPrefix, page, total, p, onPage) {
+    const pageCount = Math.max(1, Math.ceil(total / ISSUE_PAGE_SIZE));
+    const from = page * ISSUE_PAGE_SIZE + 1;
+    const to = Math.min(total, (page + 1) * ISSUE_PAGE_SIZE);
+    const button = (id, label, enabled, target) =>
+      h_flex()
+        .id(`${idPrefix}-pager-${id}`)
+        .h(26)
+        .px(10)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(6)
+        .border_1()
+        .border_color(p.border)
+        .text_size(11)
+        .text_color(enabled ? p.fg : p.dim)
+        .when(enabled, (el) =>
+          el
+            .cursor_pointer()
+            .hover((s) => s.bg(p.hover))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              onPage(target, cx);
+            }),
+        )
+        .child(label);
+    return h_flex()
+      .id(`${idPrefix}-pager`)
+      .h(36)
+      .px(8)
+      .gap(8)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .child(button("prev", "Previous", page > 0, page - 1))
+      .child(
+        div()
+          .text_size(11)
+          .text_color(p.muted)
+          .child(`${from}–${to} of ${total} · Page ${page + 1}/${pageCount}`),
+      )
+      .child(button("next", "Next", page < pageCount - 1, page + 1));
   }
 
   renderRow(issue, isSelected, match, p, detailReturnMode = "list") {
@@ -4088,6 +4169,7 @@ export default class Linear extends View {
     const tabBtn = (id, label, active, tooltip, onClick) =>
       h_flex()
         .id(id)
+        .relative()
         .h(20)
         .px(7)
         .items_center()
@@ -4095,7 +4177,6 @@ export default class Linear extends View {
         .cursor_pointer()
         .text_size(10.5)
         .font_medium()
-        .when(active, (el) => el.bg(p.selected))
         .text_color(active ? p.fg : p.muted)
         .hover((s) => s.bg(p.hover).text_color(p.fg))
         .tooltip(tooltip)
@@ -4104,6 +4185,16 @@ export default class Linear extends View {
           cx.stop_propagation();
           onClick(cx);
         })
+        .child(
+          div()
+            .id(`${id}-selection`)
+            .absolute()
+            .inset_0()
+            .rounded(4)
+            .bg(p.selected)
+            .opacity(active ? 1 : 0)
+            .transition("opacity", { duration: 140, easing: "ease-out" }),
+        )
         .child(label);
 
     return h_flex()
@@ -4438,7 +4529,7 @@ export default class Linear extends View {
                     .text_size(10.5)
                     .when(active, (el) => el.bg(p.selected))
                     .text_color(active ? p.fg : p.muted)
-                    .hover((st) => st.bg(p.hover))
+                    .hover((st) => st.bg(active ? p.selected : p.hover))
                     .tooltip(`Show ${tab.label} (${index + 1})`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                     .on_click((_e, cx) => {
@@ -4517,7 +4608,7 @@ export default class Linear extends View {
                           .text_size(10)
                           .text_color(this.projectGroupBy === gm.id ? p.fg : p.muted)
                           .when(this.projectGroupBy === gm.id, (el) => el.bg(p.selected))
-                          .hover((st) => st.bg(p.hover))
+                          .hover((st) => st.bg(this.projectGroupBy === gm.id ? p.selected : p.hover))
                           .tooltip(`Group: ${gm.label} (g to toggle)`)
                           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                           .on_click((_e, cx) => {
@@ -4652,6 +4743,9 @@ export default class Linear extends View {
       effectiveDetailMilestone === "all"
         ? projectIssues
         : projectIssues.filter((i) => i.milestoneId === effectiveDetailMilestone);
+    const detailPageCount = Math.max(1, Math.ceil(shownIssues.length / ISSUE_PAGE_SIZE));
+    const detailPage = Math.min(Math.max(0, this.projectDetailPage || 0), detailPageCount - 1);
+    const detailPageIssues = shownIssues.slice(detailPage * ISSUE_PAGE_SIZE, (detailPage + 1) * ISSUE_PAGE_SIZE);
 
     const teamLabel = project.teams?.length
       ? project.teams.map((tm) => (tm.key && tm.name && tm.name !== tm.key ? `${tm.key} · ${tm.name}` : (tm.name || tm.key))).join(", ")
@@ -5259,6 +5353,7 @@ export default class Linear extends View {
                               .on_click((_e, cx) => {
                                 cx.stop_propagation();
                                 this.projectDetailMilestone = ms.id;
+                                this.projectDetailPage = 0;
                                 this.projectDetailTab = "issues";
                                 this.projectDetailScroll?.scroll_to_item?.(0);
                                 cx.notify();
@@ -5342,6 +5437,7 @@ export default class Linear extends View {
                             .on_click((_e, cx) => {
                               cx.stop_propagation();
                               this.projectDetailMilestone = "all";
+                              this.projectDetailPage = 0;
                               cx.notify();
                             })
                             .child(`All (${projectIssues.length})`),
@@ -5366,6 +5462,7 @@ export default class Linear extends View {
                               .on_click((_e, cx) => {
                                 cx.stop_propagation();
                                 this.projectDetailMilestone = ms.id;
+                                this.projectDetailPage = 0;
                                 cx.notify();
                               })
                               .child(icon("diamond", 10, active ? p.accent : p.dim))
@@ -5375,8 +5472,17 @@ export default class Linear extends View {
                     ),
                   )
                   .children(
-                    shownIssues.map((issue) =>
+                    detailPageIssues.map((issue) =>
                       this.renderRow(issue, false, liveMatches.get(issue.id) ?? null, p, "project-detail"),
+                    ),
+                  )
+                  .when(shownIssues.length > ISSUE_PAGE_SIZE, (el) =>
+                    el.child(
+                      this.renderPager("project-detail", detailPage, shownIssues.length, p, (next, cx) => {
+                        this.projectDetailPage = next;
+                        this.projectDetailScroll?.scroll_to_item?.(0);
+                        cx.notify();
+                      }),
                     ),
                   )
                   .when(!shownIssues.length, (el) =>
@@ -5448,25 +5554,43 @@ export default class Linear extends View {
     const filtered = filterIssues(this.issues, { ...listFilters, status: this.status, text: this.text });
     const groups = groupIssues(filtered, this.groupBy);
 
-    // Cap rendered issue rows per frame so GPUI QuickJS never hits instruction budget on huge orgs.
-    const maxRows = Math.max(this.rowLimit || 200, (this.selectedIdx || 0) + 20);
+    // Bounded pagination: render at most ISSUE_PAGE_SIZE issue rows per frame (plus headers).
+    // visibleFlat is the global ordered list of expanded issues; childIndex is relative to its own page.
     const visibleFlat = [];
-    let previewChildCount = 0;
-    let totalUncappedRows = 0;
-    for (const grp of groups) {
-      const collapsed = Boolean(grp.label && this.collapsedGroups[grp.key]);
-      if (!collapsed) totalUncappedRows += grp.issues.length;
-      if (visibleFlat.length >= maxRows) continue;
-      if (grp.label) previewChildCount++;
-      if (!collapsed) {
+    const pages = [[]];
+    {
+      let pageNo = 0;
+      const pageFor = (g) => Math.floor(g / ISSUE_PAGE_SIZE);
+      const ensurePage = (n) => {
+        while (pages.length <= n) pages.push([]);
+      };
+      for (const grp of groups) {
+        const collapsed = Boolean(grp.label && this.collapsedGroups[grp.key]);
+        if (collapsed) {
+          // Anchor to an existing page even at an exact page boundary.
+          pageNo = pageFor(Math.max(0, visibleFlat.length - 1));
+          ensurePage(pageNo);
+          pages[pageNo].push({ type: "hdr", grp, collapsed: true });
+          continue;
+        }
         for (const issue of grp.issues) {
-          if (visibleFlat.length >= maxRows) break;
-          visibleFlat.push({ issue, childIndex: previewChildCount++ });
+          const g = visibleFlat.length;
+          pageNo = pageFor(g);
+          ensurePage(pageNo);
+          if (grp.label && !pages[pageNo].some((en) => en.type === "hdr" && en.grp === grp)) {
+            pages[pageNo].push({ type: "hdr", grp, collapsed: false });
+          }
+          visibleFlat.push({ issue, childIndex: pages[pageNo].length, page: pageNo });
+          pages[pageNo].push({ type: "row", issue, g });
         }
       }
     }
     const clampedSelectedIdx =
       visibleFlat.length > 0 ? Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1) : 0;
+    const listPage = Math.min(
+      visibleFlat.length > 0 ? Math.floor(clampedSelectedIdx / ISSUE_PAGE_SIZE) : 0,
+      pages.length - 1,
+    );
 
     // Projects list data (computed for keyboard nav & projects mode)
     const allProjects = hasWs ? this.projectsForWorkspace(effectiveWs) : [];
@@ -5508,6 +5632,7 @@ export default class Linear extends View {
         ?? this.issues.find((issue) => issue.ws === milestoneTarget.ws && issue.milestoneId === this.milestone)?.milestone
       : null;
     const projLabel = milestoneName ? `${projectName} › ${milestoneName}` : projectName;
+    const issueSearchActive = Boolean(this.text.trim());
 
     const root = v_flex()
       .id("linear")
@@ -5548,11 +5673,15 @@ export default class Linear extends View {
     }
 
     const listChildren = [];
-    let flatCursor = 0;
-    for (const grp of groups) {
-      if (this.listPicker || flatCursor >= maxRows) break;
-      const collapsed = Boolean(grp.label && this.collapsedGroups[grp.key]);
-      if (grp.label) {
+    for (const entry of this.listPicker ? [] : pages[listPage]) {
+      if (entry.type === "row") {
+        listChildren.push(
+          this.renderRow(entry.issue, entry.g === clampedSelectedIdx, liveMatches.get(entry.issue.id) ?? null, p),
+        );
+        continue;
+      }
+      const { grp, collapsed } = entry;
+      {
         const isStateGrp = grp.key.startsWith("state:");
         const grpIconName = isStateGrp ? stateIconName(grp.stateType, grp.label) : "folder";
         const grpIconColor = isStateGrp ? p.stateColor(grp.stateType, grp.label) : p.muted;
@@ -5579,39 +5708,15 @@ export default class Linear extends View {
             .child(div().text_size(10).text_color(p.dim).child(`${grp.issues.length}`)),
         );
       }
-      if (!collapsed) {
-        for (const issue of grp.issues) {
-          if (flatCursor >= maxRows) break;
-          const idx = flatCursor++;
-          listChildren.push(
-            this.renderRow(issue, idx === clampedSelectedIdx, liveMatches.get(issue.id) ?? null, p),
-          );
-        }
-      }
     }
-    if (!this.listPicker && totalUncappedRows > flatCursor) {
+    if (!this.listPicker && visibleFlat.length > ISSUE_PAGE_SIZE) {
       listChildren.push(
-        h_flex()
-          .id("linear-load-more")
-          .h(28)
-          .px(10)
-          .gap(6)
-          .flex_none()
-          .items_center()
-          .justify_center()
-          .rounded(6)
-          .cursor_pointer()
-          .border_1()
-          .border_color(p.border)
-          .bg(p.raised)
-          .text_size(11)
-          .text_color(p.accent)
-          .hover((s) => s.bg(p.hover))
-          .on_click((_e, cx) => {
-            this.rowLimit = maxRows + 200;
-            cx.notify();
-          })
-          .child(`Showing ${flatCursor} of ${totalUncappedRows} issues — Load 200 more`),
+        this.renderPager("list", listPage, visibleFlat.length, p, (next, cx) => {
+          this.selectedIdx = next * ISSUE_PAGE_SIZE;
+          this.hoverRowId = null;
+          this.listScroll?.scroll_to_item?.(0);
+          cx.notify();
+        }),
       );
     }
 
@@ -5701,55 +5806,51 @@ export default class Linear extends View {
                   return h_flex()
                     .id(`status-${status.id}`)
                     .h(22)
-                    .px(7)
+                    .px(5)
                     .gap(4)
                     .flex_none()
                     .items_center()
                     .rounded(5)
                     .cursor_pointer()
+                    .border_1()
+                    .border_color(borderInk(p, active ? p.selected : p.bg))
                     .text_size(10.5)
                     .when(active, (el) => el.bg(p.selected))
                     .text_color(active ? p.fg : p.muted)
-                    .hover((st) => st.bg(p.hover))
+                    .hover((st) => st.bg(active ? p.selected : p.hover))
                     .tooltip(`Show ${status.label} (${index + 1})`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                     .on_click((_e, cx) => this.setListStatus(status.id, cx))
                     .child(status.label)
                     .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}`)));
                 }),
-              ),
-          )
-          .child(
-            h_flex()
-              .gap(5)
-              .items_center()
-              .child(
-                h_flex()
-                  .id("project-filter-btn")
-                  .h(22)
-                  .px(7)
-                  .gap(4.5)
-                  .flex_1()
-                  .min_w(0)
-                  .items_center()
-                  .rounded(5)
-                  .cursor_pointer()
-                  .bg(effectiveProject !== "all" || this.listProjectPaneOpen ? p.selected : p.raised)
-                  .text_size(10)
-                  .text_color(effectiveProject !== "all" ? p.fg : p.muted)
-                  .hover((s) => s.bg(p.hover))
-                  .tooltip(wsLabel ? `Filter by Linear Project in ${wsLabel} (p)` : "Filter by Linear Project (p)")
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.toggleListProjectPane(cx);
-                  })
-                  .child(icon("folder", 11, effectiveProject !== "all" ? p.accent : p.dim))
-                  .child(div().flex_1().min_w(0).truncate().child(projLabel))
-                  .child(icon("chevron-down", 11, p.dim)),
               )
               .child(
-                h_flex().id("group-control").flex_none().items_center().rounded(5).bg(p.raised).p(1)
+                Button.new("btn-search")
+                  .size(22)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(5)
+                  .cursor_pointer()
+                  .tab_stop(true)
+                  .bg(issueSearchActive ? p.selected : p.bg)
+                  .hover((s) => s.bg(p.hover))
+                  .accessibility_label(this.issueSearchOpen ? "Hide search" : "Search issues")
+                  .tooltip(this.issueSearchOpen ? "Hide search" : "Search issues (/)")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    if (this.issueSearchOpen) {
+                      this.closeIssueSearch(cx);
+                    } else {
+                      this.openIssueSearch(cx);
+                    }
+                  })
+                  .child(icon("search", 12.5, issueSearchActive ? p.accent : p.muted)),
+              )
+              .child(
+                h_flex().id("group-control").flex_none().ml_auto().items_center().rounded(5).bg(p.raised).p(1)
                   .children(GROUP_MODES.map((group) =>
                     h_flex()
                       .id(`group-${group.id}`)
@@ -5761,7 +5862,7 @@ export default class Linear extends View {
                       .text_size(10)
                       .text_color(this.groupBy === group.id ? p.fg : p.muted)
                       .when(this.groupBy === group.id, (el) => el.bg(p.selected))
-                      .hover((st) => st.bg(p.hover))
+                      .hover((st) => st.bg(this.groupBy === group.id ? p.selected : p.hover))
                       .tooltip(`Group: ${group.label} (g to cycle)`)
                       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                       .on_click((_e, cx) => this.setGroupBy(group.id, cx))
@@ -5769,12 +5870,57 @@ export default class Linear extends View {
                   )),
               ),
           )
-          .child(
+          .when(effectiveProject !== "all", (el) =>
+            el.child(
+              h_flex()
+                .items_center()
+                .child(
+                  h_flex()
+                    .h(22)
+                    .min_w(0)
+                    .max_w(220)
+                    .pr(2)
+                    .items_center()
+                    .rounded(5)
+                    .bg(p.selected)
+                    .child(
+                      h_flex()
+                        .id("project-filter-btn")
+                        .h_full()
+                        .min_w(0)
+                        .px(7)
+                        .gap(4.5)
+                        .items_center()
+                        .rounded(5)
+                        .cursor_pointer()
+                        .text_size(10)
+                        .text_color(p.fg)
+                        .hover((s) => s.bg(p.hover))
+                        .role("button")
+                        .accessibility_label(`Change project filter: ${projLabel}`)
+                        .tooltip(`Change project filter: ${projLabel} (p)`)
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                        .on_click((_e, cx) => {
+                          cx.stop_propagation();
+                          this.toggleListProjectPane(cx);
+                        })
+                        .child(div().flex_none().child(icon("folder", 11, p.accent)))
+                        .child(div().min_w(0).truncate().child(projLabel)),
+                    )
+                    .child(
+                      this.rowIconBtn("project-filter-clear", icon("x", 11, p.muted), "Clear project filter", (cx) =>
+                        this.pickListProject("all", "all", false, cx), p).role("button"),
+                    ),
+                ),
+            ),
+          )
+          .when(this.issueSearchOpen || hasSpaceMatch, (header) => header.child(
             h_flex()
               .gap(5)
               .items_center()
-              .child(
+              .when(this.issueSearchOpen, (row) => row.child(
                 h_flex()
+                  .id("issue-search-field")
                   .flex_1()
                   .min_w(0)
                   .h(27)
@@ -5785,8 +5931,14 @@ export default class Linear extends View {
                   .border_1()
                   .border_color(p.border)
                   .bg(p.input)
+                  // The first layout mounts the retained InputState in this window.
+                  .on_size_change(() => {
+                    if (!this.issueSearchNeedsFocus) return;
+                    this.issueSearchNeedsFocus = false;
+                    this.searchInput.focus();
+                  })
                   .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .child(icon("search", 12.5, this.text.trim() ? p.accent : p.dim))
+                  .child(icon("search", 12.5, issueSearchActive ? p.accent : p.dim))
                   .child(div().flex_1().min_w(0).h_full().child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(p.fg)))
                   .when(Boolean(this.text), (el) =>
                     el.child(
@@ -5810,7 +5962,7 @@ export default class Linear extends View {
                         .child(icon("x", 11, p.muted)),
                     ),
                   ),
-              )
+              ))
               .when(hasSpaceMatch, (el) => {
                 const spaceOn = effectiveRepoScope === "space";
                 const spBg = spaceOn ? p.tintBg(p.accentRaw) : p.raised;
@@ -5851,7 +6003,7 @@ export default class Linear extends View {
                     .child(div().min_w(0).truncate().child(spaceOn ? `This space · ${spaceScope.label}` : "This space")),
                 );
               }),
-          ),
+          )),
       )
       .when(Boolean(listBannerError), (el) =>
         el.child(
@@ -5930,7 +6082,6 @@ export default class Linear extends View {
                               this.setProjectFilter("all");
                               this.repoScope = "all";
                               this.text = "";
-                              this.rowLimit = 200;
                               this.closeListPickers();
                               this.searchInput.set_value("");
                               this.selectedIdx = 0;

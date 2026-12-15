@@ -132,10 +132,10 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 
 | Feature | What it does |
 |---|---|
-| **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, local creation date (hover for the year), urgent or high priority, due date, live agent, and project when applicable. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
+| **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, local creation date (hover for the year), urgent or high priority, due date, live agent, and project when applicable. Lists show 20 issues per page. Use Previous and Next, or j/k in the main list. Click the magnifier after Backlog or press `/` to search across all pages within the current filters. Results update as you type. Click the magnifier again or press `Esc` to clear and close issue search. All, Due, Todo, Active and Backlog have thin outlines. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
 | **Projects view and project completion** | Switch between **Issues** and **Projects** in the header (or press `Shift+P`) to browse `All`, `Active`, `Backlog`, `Completed`, and `Canceled` projects with search, collapsible status grouping, progress bars, health/milestone/target-date metadata, and 1-click **Mark Completed**. |
 | **Project detail (`Overview` and `Issues`)** | Open any project from the Projects view or an issue's meta line to read its Markdown overview, latest status update, progress summary, and milestones; update **Status**, **Priority**, or **Target Date** inline; mark the project **Completed**; click a milestone to filter its **Issues** tab; or create a pre-filled `+ Issue`. |
-| **List filters and grouping** | Status tabs show counts for the current workspace, space, project, and milestone filters. Select Flat, Project, or State directly. Open the project pane beside Refresh with the folder button, the project filter, or `p`. The list stays in place underneath. |
+| **List filters and grouping** | Status tabs show counts for the current workspace, space, project, and milestone filters. Select Flat, Project, or State directly. Open the project pane with the folder button beside Refresh or press `p`. The selected project and milestone appear in a chip. Click the chip to change the filter or × to clear both. |
 | **Issue inspector and threaded comments** | Read Markdown descriptions, related issues, and comments. Click a comment header for a one-line preview or click **Comments** to hide all cards and reach the composer. Herdr remembers the section setting. The title metadata shows workspace, team, project, and milestone. Update **State**, **Priority**, and **Due Date** in one row. The header folder icon opens the project and milestone pane. `↗` opens Linear Web, and the branch icon copies the branch name. |
 | **Due presets, 9:00 AM reminders, and toasts** | One click on `Today`, `Tomorrow`, `Next Mon`, `+7d`, or `YYYY-MM-DD` updates the Linear `dueDate`, schedules an `issueReminder` for `09:00` local time on that date (only when that time is more than one minute ahead), updates `shared("linear.dueToday")`, and posts a daily Herdr `notify()` toast. `Clear` removes the due date. Linear has no API to cancel a reminder that is already scheduled. |
 | **`+ New Issue` composer (`n`)** | Create issues with Markdown descriptions, team / state / priority / project pickers, due reminders, and `Assign to me`. |
@@ -152,7 +152,7 @@ Linear has **no concept of git repositories**. It organizes cloud issues by **Wo
 
 | Control | Scope | When to use it |
 |---|---|---|
-| **`All projects ▾`** (picker) | Cloud Linear Project | Choose a project to filter the list, then optionally choose one of its milestones. The pane shows issue counts for each project in the current workspace and space scope. |
+| **Folder button** (`p`) | Cloud Linear Project | Choose a project to filter the list, then optionally choose one of its milestones. The pane shows issue counts for each project in the current workspace and space scope. |
 | **`This space`** (git-branch toggle) | Active Herdr folder ↔ Linear | Filter the panel or board to the Linear Project or Team linked to the **git repo open in your current Herdr space**. It matches main checkouts and `worktrees/<repo>/<branch>`. Click again to view everything. |
 | **`projects` / `repos`** (`linear.json`) | Local git checkout path | Link Linear Project names (`1 Project = 1 Repo`) or Team keys (`1 Team = 1 Repo`) to local folders, so that **Start Linear Agent** selects the right repo for you. |
 
@@ -171,7 +171,7 @@ List shortcuts and the detail `p` and `c` shortcuts work when no text input has 
 | `Shift+P` | Switch between the Issues list and the Projects view |
 | `p` | Toggle the project pane. Select a row to filter the list or assign the project or milestone in issue detail. |
 | `w` | Toggle the workspace picker in the list when multiple workspaces are available. |
-| `/` | Focus search |
+| `/` | Open and focus search |
 | `o` | Open the highlighted issue in the browser |
 | `a` | Start an agent for the highlighted issue |
 | `n` | Open the `+ New Issue` composer |

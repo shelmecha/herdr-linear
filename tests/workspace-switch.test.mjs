@@ -1,6 +1,7 @@
 import test, { after, afterEach, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import module from "node:module";
+import { contrast } from "../mods/linear/themmey.js";
 
 const BUS_SYM = Symbol.for("herdr.linear.bus.v2");
 const HARNESS_SYM = Symbol.for("herdr.linear.test.harness.v1");
@@ -45,6 +46,9 @@ function makeEl(tag, extra = {}) {
     _tooltip: null,
     _textColor: null,
     _bg: null,
+    _hoverStyle: null,
+    _opacity: null,
+    _transition: null,
     ...extra,
   };
   const proxy = new Proxy(state, {
@@ -111,15 +115,49 @@ function makeEl(tag, extra = {}) {
           return proxy;
         };
       }
+      if (prop === "on_size_change") {
+        return (fn) => {
+          target._onSizeChange = fn;
+          return proxy;
+        };
+      }
       if (prop === "on_hover") {
         return (fn) => {
           target._onHover = fn;
           return proxy;
         };
       }
+      if (prop === "opacity") {
+        return (value) => {
+          target._opacity = value;
+          return proxy;
+        };
+      }
+      if (prop === "transition") {
+        return (property, policy) => {
+          target._transition = { property, policy };
+          return proxy;
+        };
+      }
       if (prop === "hover") {
         return (fn) => {
-          if (typeof fn === "function") fn(makeEl("hover"));
+          if (typeof fn === "function") {
+            const style = makeEl("hover");
+            fn(style);
+            target._hoverStyle = style;
+          }
+          return proxy;
+        };
+      }
+      if (prop === "border_1") {
+        return () => {
+          target._outlined = true;
+          return proxy;
+        };
+      }
+      if (prop === "border_color") {
+        return (c) => {
+          target._borderColor = c;
           return proxy;
         };
       }
@@ -213,6 +251,7 @@ const VIRTUAL_GPUI_BASE = `
   const H = () => globalThis[Symbol.for("herdr.linear.test.harness.v1")];
   export const v_flex = () => H().makeEl("v_flex");
   export const h_flex = () => H().makeEl("h_flex");
+  export const Button = { new: (id) => H().makeEl("Button", { _id: id }) };
   export const InputState = { new: (opts) => H().createInputState(opts) };
   export const TextareaState = { new: (opts) => H().createInputState(opts) };
   export const ScrollHandle = { new: () => H().createScrollHandle() };
@@ -948,7 +987,8 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   assert.ok(collectText(tree).includes("3"));
 
   // Open project menu on personal -> must list Core & Empty Personal, never Acme Roadmap
-  clickNode(tree, "project-filter-btn", cx);
+  assert.equal(findById(tree, "project-filter-btn"), null);
+  clickNode(tree, "btn-project", cx);
   tree = inst.render(cx);
   const persProjMenu = collectText(findById(tree, "list-project-pane")).join(" | ");
   assert.match(persProjMenu, /Core/);
@@ -966,7 +1006,6 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   assert.equal(inst.listPicker, null);
   assert.equal(inst.project, "all");
   assert.equal(inst.selectedIdx, 0);
-  assert.equal(inst.rowLimit, 200);
   assert.ok(inst.listScroll.scrollToItemCalls.includes(0));
   assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).ws, "work");
 
@@ -979,7 +1018,8 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   assert.equal(findById(tree, "issue-p-1"), null);
 
   // Project menu on work must list Acme Roadmap (workspace-qualified pf-item-work-*), never Core
-  clickNode(tree, "project-filter-btn", cx);
+  assert.equal(findById(tree, "project-filter-btn"), null);
+  clickNode(tree, "btn-project", cx);
   tree = inst.render(cx);
   const workProjMenu = collectText(findById(tree, "list-project-pane")).join(" | ");
   assert.match(workProjMenu, /Acme Roadmap/);
@@ -1036,8 +1076,7 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
     ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
   assert.equal(projectButton._tooltip, "Projects (p)");
 
-  for (const trigger of [() => clickNode(inst.render(cx), "btn-project", cx), () => press("p"),
-    () => clickNode(inst.render(cx), "project-filter-btn", cx)]) {
+  for (const trigger of [() => clickNode(inst.render(cx), "btn-project", cx), () => press("p")]) {
     trigger();
     const open = inst.render(cx);
     const layer = findAll(open, (node) => node._children.some((child) => child?._id === "list-project-pane"))[0];
@@ -1091,14 +1130,120 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   assert.equal(launched.length, 1);
 
   press("/");
+  findById(inst.render(cx), "issue-search-field")._onSizeChange({ width: 400, height: 27 }, cx);
   assert.ok(inst.focusedInputs.has("search"));
-  inst.searchInput.set_value("keep my query");
+  inst.searchInput.set_value("temporary query");
   inst.searchInput.emit("change", null, cx);
   press("3");
   assert.equal(inst.status, "all");
   press("escape");
   assert.equal(inst.focusedInputs.has("search"), false);
-  assert.equal(inst.text, "keep my query");
+  assert.equal(inst.text, "");
+  assert.equal(inst.searchInput.value(), "");
+  assert.equal(findAll(inst.render(cx), el => el._inputState === inst.searchInput).length, 0);
+});
+
+test("Projects, Issues and selected filters keep the selection fill under the pointer", async () => {
+  const { render, click, key } = await mountProjectDetail();
+  const checkNav = (active, inactive) => {
+    const tree = render();
+    for (const [id, opacity] of [[active, 1], [inactive, 0]]) {
+      const tab = findById(tree, id);
+      const layer = findAll(tab, el => el._transition?.property === "opacity")[0];
+      assert.ok(layer?._id, id);
+      assert.equal(layer._bg, DEFAULT_THEME.selected);
+      assert.equal(layer._opacity, opacity);
+      assert.equal(layer._transition.policy.duration, 140);
+      // The pointer stays over the same base while the opaque selected child fades above it.
+      assert.equal(tab._hoverStyle?._bg, DEFAULT_THEME.hover);
+      assert.equal(tab._children[0], layer);
+      assert.equal(layer._hoverStyle, null);
+    }
+  };
+  const checkSelected = id => {
+    click(id);
+    const tab = findById(render(), id);
+    assert.equal(tab._hoverStyle?._bg ?? tab._bg, DEFAULT_THEME.selected, id);
+  };
+  checkNav("nav-issues", "nav-projects");
+  checkSelected("group-project");
+  checkSelected("status-todo");
+  click("nav-projects");
+  checkNav("nav-projects", "nav-issues");
+  checkSelected("proj-tab-all");
+  checkSelected("proj-group-status");
+  click("nav-issues");
+  checkNav("nav-issues", "nav-projects");
+  key("shift-p");
+  checkNav("nav-projects", "nav-issues");
+});
+
+test("Issue magnifier follows Backlog, filters immediately and Escape preserves project and status", async () => {
+  const { inst, cx, render, key, click } = await mountProjectDetail();
+  inst.status = "all";
+  inst.project = "Core";
+  const inputCount = () => findAll(render(), el => el._inputState === inst.searchInput).length;
+  const tree = render();
+  const button = findById(tree, "btn-search");
+  assert.ok(button);
+  const strip = findAll(tree, el => el._children.includes(button))[0];
+  assert.equal(strip._children[strip._children.indexOf(button) - 1]._id, "status-backlog");
+  assert.equal(inputCount(), 0);
+  click("btn-search");
+  assert.equal(inputCount(), 1);
+  findById(render(), "issue-search-field")._onSizeChange({ width: 400, height: 27 }, cx);
+  assert.ok(inst.focusedInputs.has("search"));
+  inst.searchInput.set_value("app-101");
+  inst.searchInput.emit("change", null, cx);
+  assert.ok(findById(render(), "issue-p-1"));
+  assert.equal(findById(render(), "issue-p-3"), null);
+  inst.searchInput.blur();
+  findById(render(), "issue-search-field")._onSizeChange({ width: 300, height: 27 }, cx);
+  assert.equal(inst.focusedInputs.has("search"), false);
+  key("escape");
+  assert.equal(inputCount(), 0);
+  assert.equal(inst.searchInput.value(), "");
+  assert.equal(inst.text, "");
+  assert.equal(inst.project, "Core");
+  assert.equal(inst.status, "all");
+  assert.ok(findById(render(), "issue-p-3"));
+  assert.equal(activeHarness.closedOverlays.length, 0);
+});
+
+test("Clicking the magnifier again hides empty or filtered search without leaving a hidden query", async () => {
+  const { inst, cx, render, click, key } = await mountProjectDetail();
+  inst.status = "all";
+  inst.project = "Core";
+  inst.groupBy = "state";
+  const field = () => findById(render(), "issue-search-field");
+  const toggle = () => click("btn-search");
+  toggle();
+  const pending = field();
+  assert.ok(pending);
+  toggle();
+  pending._onSizeChange({ width: 400, height: 27 }, cx);
+  assert.equal(field(), null);
+  assert.equal(inst.focusedInputs.has("search"), false);
+  toggle();
+  field()._onSizeChange({ width: 400, height: 27 }, cx);
+  inst.searchInput.set_value("APP-101");
+  inst.searchInput.emit("change", null, cx);
+  assert.equal(findById(render(), "issue-p-3"), null);
+  inst.searchInput.blur();
+  key("/");
+  assert.ok(field());
+  assert.equal(inst.text, "APP-101");
+  toggle();
+  assert.equal(field(), null);
+  assert.equal(inst.searchInput.value(), "");
+  assert.equal(inst.text, "");
+  assert.equal(inst.focusedInputs.has("search"), false);
+  assert.ok(findById(render(), "issue-p-3"));
+  assert.deepEqual([inst.project, inst.status, inst.groupBy], ["Core", "all", "state"]);
+  assert.equal(activeHarness.closedOverlays.length, 0);
+  toggle();
+  assert.ok(field());
+  assert.equal(inst.searchInput.value(), "");
 });
 
 test("list project and milestone picks filter issues, preserve scoped counts, and close at the right time", async () => {
@@ -1133,7 +1278,7 @@ test("list project and milestone picks filter issues, preserve scoped counts, an
   assert.deepEqual(collectText(findById(render(), "status-doing")), ["Active"]);
   assert.deepEqual(collectText(findById(render(), "status-all")), ["All", "1"]);
 
-  key("p");
+  click("project-filter-btn");
   assert.deepEqual(collectText(findById(render(), core)), ["Core", "2"]);
   click("list-milestone-clear");
   assert.equal(inst.project, "Core");
@@ -1159,6 +1304,17 @@ test("list project and milestone picks filter issues, preserve scoped counts, an
   click("list-project-pf-all");
   assert.deepEqual([inst.project, inst.milestone], ["all", "all"]);
   assert.equal(findById(render(), "list-project-pane"), null);
+  key("p");
+  click(core);
+  click("list-milestone-phase-1");
+  click("project-filter-clear");
+  assert.deepEqual([inst.project, inst.milestone], ["all", "all"]);
+  assert.equal(findById(render(), "project-filter-btn"), null);
+  assert.equal(findById(render(), "project-filter-clear"), null);
+  assert.equal(findById(render(), "list-project-pane"), null);
+  assert.equal(inst.selectedIdx, 0);
+  const saved = JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY));
+  assert.equal(saved.project, "all");
   key("p");
   view.open("p-1");
   assert.equal(inst.listProjectPaneOpen, false);
@@ -1224,6 +1380,75 @@ test("a successful milestone fetch drops a missing saved filter without opening 
   inst.setProjectFilter("Core", "phase-1");
   inst.hydrateLocalState();
   assert.deepEqual([inst.project, inst.milestone], ["Empty Personal", "all"]);
+});
+
+test("200 Todos page correctly and only status filters get the new outlines", async () => {
+  const fx = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({ test_personal_key: fx.personal, test_work_key: fx.work });
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const seed = inst.issues[0];
+  inst.issues = Array.from({ length: 200 }, (_, i) => ({
+    ...seed, id: "load-" + i, identifier: "LOAD-" + i, state: "Todo",
+    stateType: "unstarted", doneStateId: "done", closed: false,
+  }));
+  inst.status = "todo";
+  const original = inst.renderRow;
+  const calls = [];
+  let lastPalette;
+  inst.renderRow = function (issue, selected, match, p, ...rest) {
+    if (p !== lastPalette) {
+      lastPalette = p;
+      const ink = p.ink;
+      p.ink = (...args) => {
+        if (args[2] === 1.75) calls.push(args[1]);
+        return ink(...args);
+      };
+    }
+    return original.call(this, issue, selected, match, p, ...rest);
+  };
+  for (const border of [DEFAULT_THEME.background, "#cccccc"]) {
+    activeHarness.theme = { ...DEFAULT_THEME, border };
+    calls.length = 0;
+    const tree = inst.render(cx);
+    assert.equal(findAll(tree, el => el._id?.startsWith("issue-load-")).length, 20);
+    assert.equal(findAll(tree, el => el._id?.startsWith("agent-load-")).length, 1);
+    assert.notEqual(findById(tree, "btn-new")._outlined, true);
+    assert.notEqual(findAll(tree, el => el._id?.startsWith("agent-load-"))[0]._outlined, true);
+    for (const id of ["all", "due", "todo", "doing", "backlog"]) {
+      const tab = findById(tree, "status-" + id);
+      assert.ok(tab._outlined === true && tab._borderColor && tab._hoverStyle?._bg, id);
+      assert.ok(contrast(tab._borderColor, tab._bg ?? activeHarness.theme.background) >= 1.7, id);
+      if (border === "#cccccc") assert.equal(tab._borderColor, border);
+    }
+    assert.ok(calls.length > 0 && calls.length <= 5, String(calls.length));
+    assert.equal(calls.length, new Set(calls).size);
+  }
+  const rows = tree => findAll(tree, el => el._id?.startsWith("issue-load-")).map(el => el._id);
+  clickNode(inst.render(cx), "list-pager-next", cx);
+  assert.equal(inst.selectedIdx, 20);
+  clickNode(inst.render(cx), "list-pager-prev", cx);
+  assert.equal(inst.selectedIdx, 0);
+  const all = new Set();
+  for (let offset = 0; offset < 200; offset += 20) {
+    inst.selectedIdx = offset;
+    const page = rows(inst.render(cx));
+    assert.equal(page.length, 20);
+    for (const id of page) all.add(id);
+  }
+  assert.equal(all.size, 200);
+  inst.selectedIdx = 19;
+  const first = rows(inst.render(cx));
+  inst.render(cx)._onKeyDown({ keystroke: "j" }, cx);
+  assert.equal(inst.selectedIdx, 20);
+  assert.ok(rows(inst.render(cx)).every(id => !first.includes(id)));
+  inst.render(cx)._onKeyDown({ keystroke: "k" }, cx);
+  assert.equal(inst.selectedIdx, 19);
+  assert.deepEqual(rows(inst.render(cx)), first);
+  const last = [...all].at(-1);
+  inst.text = last.replace("issue-load-", "LOAD-");
+  assert.ok(rows(inst.render(cx)).includes(last));
 });
 
 test("Linear renders row actions on selection or hover and keeps hover ownership across row transitions", async () => {
@@ -1792,9 +2017,8 @@ test("effectiveProject resets when switching to empty/different workspace or '__
   linear.selectWorkspace("work", lcx);
   linear.project = "__none__";
   lTree = linear.render(lcx);
-  assert.match(
-    collectText(findById(lTree, "project-filter-btn")).join(""),
-    /All projects/,
+  assert.equal(
+    findById(lTree, "project-filter-btn"), null,
     "effectiveProject must reset '__none__' when active workspace has 0 ungrouped issues",
   );
 
@@ -1804,9 +2028,8 @@ test("effectiveProject resets when switching to empty/different workspace or '__
   linear.publishBus({ claim: true });
   linear.project = "Core";
   lTree = linear.render(lcx);
-  assert.match(
-    collectText(findById(lTree, "project-filter-btn")).join(""),
-    /All projects/,
+  assert.equal(
+    findById(lTree, "project-filter-btn"), null,
     "effectiveProject must reset even when active workspace has 0 issues",
   );
 
@@ -2677,6 +2900,16 @@ test("Project Detail: opens from row & Issue Detail meta, loads detail, edits st
   tree = inst.render(cx);
   assert.ok(findById(tree, "issue-p-1"));
   assert.equal(findById(tree, "issue-p-3"), null);
+  const originalIssues = inst.issues;
+  const seed = originalIssues.find(issue => issue.id === "p-1");
+  inst.issues = Array.from({ length: 21 }, (_, i) => ({ ...seed, id: "bulk-" + i }));
+  const detailRows = () => findAll(inst.render(cx), el => el._id?.startsWith("issue-bulk-")).length;
+  assert.equal(detailRows(), 20);
+  clickNode(inst.render(cx), "project-detail-pager-next", cx);
+  assert.equal(detailRows(), 1);
+  clickNode(inst.render(cx), "project-detail-pager-prev", cx);
+  assert.equal(detailRows(), 20);
+  inst.issues = originalIssues;
 
   // Stale projectDetailMilestone not in project's milestones falls back to "all"
   inst.projectDetailMilestone = "missing-ms-id";
