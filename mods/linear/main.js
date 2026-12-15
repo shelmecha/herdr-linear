@@ -4208,33 +4208,39 @@ export default class Linear extends View {
       .child(tabBtn("nav-projects", "Projects", isProjects, "Switch to Projects (Shift+P)", (cx) => this.openProjectsView(cx)));
   }
 
-  renderWorkspacePill(hasWs, wsKeys, wsLabel, pickerOptions, p) {
-    if (!hasWs) return null;
-    const menuOn = this.listPicker === "workspace" && wsKeys.length > 1;
-    const wsBg = menuOn ? p.selected : p.tintBg(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
-    const wsInk = menuOn ? p.ink(p.fg, p.selected) : p.tintInk(p.accentRaw, p.isDark ? 0.14 : 0.1, p.chrome);
-    const pill = h_flex()
-      .id(wsKeys.length > 1 ? "ws-toggle" : "ws-badge")
-      .h(21)
-      .px(6.5)
-      .gap(4)
-      .min_w(0)
-      .items_center()
-      .rounded(5)
-      .bg(wsBg)
-      .text_size(10)
-      .text_color(wsInk)
-      .child(icon("layers", 10.5, wsInk))
-      .child(div().min_w(0).max_w(110).truncate().child(wsLabel));
-    return wsKeys.length > 1
-      ? pill
-          .cursor_pointer()
-          .hover((s) => s.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
-          .tooltip("Switch Linear workspace (w)")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => this.toggleListPicker("workspace", pickerOptions.workspace, cx))
-          .child(icon("chevron-down", 10, wsInk))
-      : pill.tooltip(`Linear workspace: ${wsLabel}`);
+  renderListHeader(p, bare, workspaceLabel, actions, refreshTooltip) {
+    const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
+    const overlay = props()?.overlay;
+
+    return v_flex()
+      .flex_none()
+      .child(
+        h_flex()
+          .h(bare ? 34 : 40)
+          .px(10)
+          .gap(4)
+          .items_center()
+          .bg(p.chrome)
+          .child(icon("linear", 14, p.accent))
+          .when(Boolean(workspaceLabel), (el) => el.child(workspaceLabel))
+          .child(div().flex_1().min_w(0))
+          .children(actions)
+          .child(
+            this.headerIconBtn(
+              "btn-refresh",
+              this.loading ? refreshIcon.spin(900) : refreshIcon,
+              refreshTooltip,
+              (cx) => this.refresh(cx),
+              p,
+            ),
+          )
+          .when(Boolean(overlay), (el) =>
+            el.child(
+              this.headerIconBtn("overlay-close", icon("x", 13.5, p.muted), "Close Linear (Esc)", () => closeOverlay(overlay), p),
+            ),
+          ),
+      )
+      .child(h_flex().px(10).pt(6).items_center().child(this.renderNavSwitcher(p)));
   }
 
   renderProjectRow(project, isSelected, openIssueCount, completedStatus, targetWs, p) {
@@ -4378,9 +4384,8 @@ export default class Linear extends View {
 
   renderProjectsList(p, bare, ctx) {
     const {
-      wsKeys,
       effectiveWs,
-      wsLabel,
+      workspaceLabel,
       hasWs,
       wsError,
       listBannerError,
@@ -4439,8 +4444,6 @@ export default class Linear extends View {
       }
     }
 
-    const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
-    const wsPill = this.renderWorkspacePill(hasWs, wsKeys, wsLabel, pickerOptions, p);
     const emptyMsg = this.error || wsError
       ? (this.error || wsError)
       : this.loading
@@ -4452,54 +4455,7 @@ export default class Linear extends View {
     return v_flex()
       .size_full()
       .min_h(0)
-      .child(
-        h_flex()
-          .h(bare ? 34 : 40)
-          .flex_none()
-          .px(12)
-          .gap(6)
-          .items_center()
-          .bg(p.chrome)
-          .border_b(1)
-          .border_color(p.border)
-          .child(icon("linear", 14, p.accent))
-          .child(this.renderNavSwitcher(p))
-          .when(Boolean(wsPill), (el) => el.child(wsPill))
-          .child(
-            div()
-              .px(5.5)
-              .py(0.5)
-              .rounded(4)
-              .border_1()
-              .border_color(p.border)
-              .bg(p.raised)
-              .text_size(10)
-              .text_color(p.ink(p.muted, p.raised))
-              .tooltip(wsLabel ? `Projects in ${wsLabel}` : "Projects")
-              .child(`${allProjects.length}`),
-          )
-          .child(div().flex_1())
-          .child(
-            this.headerIconBtn(
-              "btn-refresh",
-              this.loading ? refreshIcon.spin(900) : refreshIcon,
-              "Refresh workspace (r)",
-              (cx) => this.refresh(cx),
-              p,
-            ),
-          )
-          .when(Boolean(props()?.overlay), (el) =>
-            el.child(
-              this.headerIconBtn(
-                "overlay-close",
-                icon("x", 13.5, p.muted),
-                "Close Linear (Esc)",
-                () => closeOverlay(props()?.overlay),
-                p,
-              ),
-            ),
-          ),
-      )
+      .child(this.renderListHeader(p, bare, workspaceLabel, [], "Refresh workspace (r)"))
       .child(
         v_flex()
           .flex_none()
@@ -5551,6 +5507,7 @@ export default class Linear extends View {
 
     const listFilters = { ...scope, project: effectiveProject, milestone: this.milestone };
     const counts = statusCounts(filterIssues(this.issues, listFilters));
+    const isWorkspaceTotal = effectiveRepoScope === "all" && effectiveProject === "all" && this.milestone === "all";
     const filtered = filterIssues(this.issues, { ...listFilters, status: this.status, text: this.text });
     const groups = groupIssues(filtered, this.groupBy);
 
@@ -5654,12 +5611,24 @@ export default class Linear extends View {
     if (this.mode === "create") {
       return root.child(this.renderCreateForm(p, bare));
     }
+    const workspaceName = this.metas?.[effectiveWs]?.orgName || wsLabel;
+    const workspaceLabel = hasWs
+      ? div()
+          .id("workspace-label")
+          .min_w(0)
+          .max_w(110)
+          .flex_shrink(1)
+          .truncate()
+          .text_size(11)
+          .text_color(p.muted)
+          .tooltip(`${workspaceName}${workspaceOptions.length > 1 ? " · Switch workspace (W)" : ""}`)
+          .child(wsLabel)
+      : null;
     if (this.mode === "projects") {
       return root.child(
         this.renderProjectsList(p, bare, {
-          wsKeys,
           effectiveWs,
-          wsLabel,
+          workspaceLabel,
           hasWs,
           wsError,
           listBannerError,
@@ -5720,72 +5689,17 @@ export default class Linear extends View {
       );
     }
 
-    const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
-    const wsPill = this.renderWorkspacePill(hasWs, wsKeys, wsLabel, pickerOptions, p);
-
     return root
-      .child(
-        h_flex()
-          .h(bare ? 34 : 40)
-          .flex_none()
-          .px(12)
-          .gap(6)
-          .items_center()
-          .bg(p.chrome)
-          .border_b(1)
-          .border_color(p.border)
-          .child(icon("linear", 14, p.accent))
-          .child(this.renderNavSwitcher(p))
-          .when(Boolean(wsPill), (el) => el.child(wsPill))
-          .child(
-            div()
-              .px(5.5)
-              .py(0.5)
-              .rounded(4)
-              .border_1()
-              .border_color(p.border)
-              .bg(p.raised)
-              .text_size(10)
-              .text_color(p.ink(p.muted, p.raised))
-              .tooltip(
-                wsTruncated
-                  ? `Showing first 1,000 open issues in ${wsLabel}`
-                  : wsLabel
-                    ? `Open issues in ${wsLabel}`
-                    : "Open issues",
-              )
-              .child(`${wsIssueCount}${wsTruncated ? "+" : ""}`),
-          )
-          .child(div().flex_1())
-          .child(this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p))
-          .child(this.headerIconBtn("btn-board", icon("board", 13.5, p.muted), "Open Kanban board (b)", () => this.openBoard(), p))
-          .child(this.headerIconBtn(
-            "btn-project",
-            icon("folder", 12.5, effectiveProject !== "all" ? p.accent : this.listProjectPaneOpen ? p.fg : p.muted),
-            effectiveProject === "all" ? "Projects (p)" : `Project: ${projectName} (p)`,
-            (cx) => this.toggleListProjectPane(cx), p, this.listProjectPaneOpen,
-          ))
-          .child(
-            this.headerIconBtn(
-              "btn-refresh",
-              this.loading ? refreshIcon.spin(900) : refreshIcon,
-              "Refresh issues (r)",
-              (cx) => this.refresh(cx),
-              p,
-            ),
-          )
-          .when(Boolean(props()?.overlay), (el) =>
-            el.child(
-              this.headerIconBtn(
-                "overlay-close",
-                icon("x", 13.5, p.muted),
-                "Close Linear (Esc)",
-                () => closeOverlay(props()?.overlay),
-                p,
-              ),
-            ),
-          ),
-      )
+      .child(this.renderListHeader(p, bare, workspaceLabel, [
+        this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p),
+        this.headerIconBtn("btn-board", icon("board", 13.5, p.muted), "Open Kanban board (b)", () => this.openBoard(), p),
+        this.headerIconBtn(
+          "btn-project",
+          icon("folder", 12.5, effectiveProject !== "all" ? p.accent : this.listProjectPaneOpen ? p.fg : p.muted),
+          effectiveProject === "all" ? "Projects (p)" : `Project: ${projectName} (p)`,
+          (cx) => this.toggleListProjectPane(cx), p, this.listProjectPaneOpen,
+        ),
+      ], "Refresh issues (r)"))
       .child(
         v_flex()
           .flex_none()
@@ -5803,6 +5717,7 @@ export default class Linear extends View {
                 STATUSES.map((status, index) => {
                   const active = this.status === status.id;
                   const count = counts[status.id];
+                  const truncated = status.id === "all" && wsTruncated;
                   return h_flex()
                     .id(`status-${status.id}`)
                     .h(22)
@@ -5818,11 +5733,13 @@ export default class Linear extends View {
                     .when(active, (el) => el.bg(p.selected))
                     .text_color(active ? p.fg : p.muted)
                     .hover((st) => st.bg(active ? p.selected : p.hover))
-                    .tooltip(`Show ${status.label} (${index + 1})`)
+                    .tooltip(truncated
+                      ? `Show ${status.label} (${index + 1}) · Showing first 1,000 open issues in ${wsLabel}`
+                      : `Show ${status.label} (${index + 1})`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                     .on_click((_e, cx) => this.setListStatus(status.id, cx))
                     .child(status.label)
-                    .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}`)));
+                    .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}${truncated && isWorkspaceTotal ? "+" : ""}`)));
                 }),
               )
               .child(

@@ -46,7 +46,9 @@ function makeEl(tag, extra = {}) {
     _tooltip: null,
     _textColor: null,
     _bg: null,
+    _cursorPointer: false,
     _hoverStyle: null,
+    _onHover: null,
     _opacity: null,
     _transition: null,
     ...extra,
@@ -124,6 +126,12 @@ function makeEl(tag, extra = {}) {
       if (prop === "on_hover") {
         return (fn) => {
           target._onHover = fn;
+          return proxy;
+        };
+      }
+      if (prop === "cursor_pointer") {
+        return () => {
+          target._cursorPointer = true;
           return proxy;
         };
       }
@@ -973,6 +981,7 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
 
   const { inst, cx } = mountView(Linear);
   await flushTasks(activeHarness);
+  const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
 
   // Switch status to "all" so all 3 personal / 2 work issues appear in list
   inst.status = "all";
@@ -995,12 +1004,14 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   assert.match(persProjMenu, /Empty Personal/);
   assert.doesNotMatch(persProjMenu, /Acme Roadmap/);
 
-  // Open workspace menu (clicking ws-toggle replaces the project picker), then switch to work via ws-opt-work
-  clickNode(tree, "ws-toggle", cx);
+  // Close the folder pane, then open the workspace menu with W.
+  press("escape");
+  press("w");
   assert.equal(inst.listPicker, "workspace");
   tree = inst.render(cx);
   assert.ok(findById(tree, "ws-opt-work"), "wsMenu should use workspace-qualified id ws-opt-work");
-  clickNode(tree, "ws-opt-work", cx);
+  press("down");
+  press("enter");
 
   assert.equal(inst.ws, "work");
   assert.equal(inst.listPicker, null);
@@ -1033,12 +1044,11 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   clickNode(tree, "status-todo", cx);
   assert.equal(findById(inst.render(cx), "list-project-pane"), null);
 
-  // Repeated switch back to personal -> work -> personal
+  // Switch back to personal, then return to work.
   inst.status = "all";
-  tree = inst.render(cx);
-  clickNode(tree, "ws-toggle", cx);
-  tree = inst.render(cx);
-  clickNode(tree, "ws-opt-personal", cx);
+  press("w");
+  press("up");
+  press("enter");
   assert.equal(inst.ws, "personal");
 
   tree = inst.render(cx);
@@ -1046,9 +1056,9 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   assert.ok(findById(tree, "issue-p-1"));
   assert.equal(findById(tree, "issue-c-1"), null);
 
-  clickNode(tree, "ws-toggle", cx);
-  tree = inst.render(cx);
-  clickNode(tree, "ws-opt-work", cx);
+  press("w");
+  press("down");
+  press("enter");
   assert.equal(inst.ws, "work");
   tree = inst.render(cx);
   assert.ok(findById(tree, "issue-c-1"));
@@ -1141,6 +1151,95 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   assert.equal(inst.text, "");
   assert.equal(inst.searchInput.value(), "");
   assert.equal(findAll(inst.render(cx), el => el._inputState === inst.searchInput).length, 0);
+});
+
+test("Issues and Projects share two header rows above their filter counts", async () => {
+  const fx = makeProjectViewFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson({
+    personal: { label: "Personal", apiKey: "test_personal_key" },
+    work: { label: "AC", apiKey: "test_work_key" },
+  }));
+  activeHarness.fetchHandler = makeGraphqlResponder({
+    test_personal_key: fx.personal,
+    test_work_key: fx.work,
+  });
+  const { inst, cx } = mountView(Linear, { overlay: "ov-header" });
+  await flushTasks(activeHarness);
+
+  const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
+  const checkHeader = (tree, filterId, actionIds, name = "Personal", fullName = "Personal Org") => {
+    const parent = (child) => findAll(tree, el => el._children.includes(child))[0];
+    const modeRow = parent(findById(tree, "nav-mode"));
+    const header = parent(modeRow);
+    const [topRow] = header._children;
+    assert.deepEqual(header._children, [topRow, modeRow]);
+    assert.deepEqual(modeRow._children.map(el => el._id), ["nav-mode"]);
+    assert.equal(topRow._children[0]._svg, "mods/linear/icons/linear.svg");
+    const label = topRow._children[1];
+    assert.equal(label._id, "workspace-label");
+    assert.deepEqual(label._children, [name]);
+    assert.equal(label._tooltip, `${fullName} · Switch workspace (W)`);
+    assert.equal(label._onClick, null);
+    assert.equal(label._onMouseDown, null);
+    assert.equal(label._hoverStyle, null);
+    assert.equal(label._onHover, null);
+    assert.equal(label._cursorPointer, false);
+    assert.equal(label._bg, null);
+    assert.deepEqual(collectText(topRow), [name]);
+    assert.deepEqual(topRow._children.slice(2).map(el => el._id), [null, ...actionIds, "overlay-close"]);
+    const siblings = parent(header)._children;
+    assert.ok(findById(siblings[siblings.indexOf(header) + 1], filterId));
+  };
+
+  let tree = inst.render(cx);
+  checkHeader(tree, "status-all", ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
+  const issueCount = collectText(findById(tree, "status-all"));
+  assert.match(issueCount[1], /^\d+$/);
+  inst.metas.personal.issuesTruncated = true;
+  tree = inst.render(cx);
+  const allIssues = findById(tree, "status-all");
+  assert.deepEqual(collectText(allIssues), ["All", `${issueCount[1]}+`]);
+  assert.match(allIssues._tooltip, /Showing first 1,000 open issues in /);
+
+  inst.project = "Core";
+  const scopedIssues = findById(inst.render(cx), "status-all");
+  assert.match(collectText(scopedIssues)[1], /^[1-9]\d*$/);
+  inst.project = "Empty Personal";
+  const emptyIssues = findById(inst.render(cx), "status-all");
+  assert.deepEqual(collectText(emptyIssues), ["All"]);
+  assert.equal(emptyIssues._tooltip, allIssues._tooltip);
+
+  inst.project = "all";
+  clickNode(inst.render(cx), "nav-projects", cx);
+  tree = inst.render(cx);
+  checkHeader(tree, "proj-tab-all", ["btn-refresh"]);
+  assert.deepEqual(collectText(findById(tree, "proj-tab-all")), ["All", "4"]);
+  press("w");
+  tree = inst.render(cx);
+  assert.ok(findById(tree, "ws-opt-work"));
+  checkHeader(tree, "proj-tab-all", ["btn-refresh"]);
+  press("down");
+  press("enter");
+  assert.equal(inst.ws, "work");
+  assert.equal(inst.mode, "projects");
+  tree = inst.render(cx);
+  assert.equal(findById(tree, "ws-opt-work"), null);
+  checkHeader(tree, "proj-tab-all", ["btn-refresh"], "AC", "Acme Org");
+});
+
+test("A single workspace label omits the unavailable W shortcut", async () => {
+  const { personal } = makeWorkspaceFixtures();
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson({
+    personal: { label: "Personal", apiKey: "test_personal_key" },
+  }));
+  activeHarness.fetchHandler = makeGraphqlResponder({ test_personal_key: personal });
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  const tree = inst.render(cx);
+  assert.equal(findById(tree, "workspace-label")._tooltip, "Personal Org");
+  tree._onKeyDown({ keystroke: "w" }, cx);
+  assert.equal(inst.listPicker, null);
 });
 
 test("Projects, Issues and selected filters keep the selection fill under the pointer", async () => {

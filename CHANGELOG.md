@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 — 2026-12-16
+
+- The workspace name is a label beside the Linear logo. Press `w` to switch workspaces. Issues and Projects share a separate row below it. The header no longer repeats the total shown in the filters.
+
 ## 0.6.0 — 2026-12-15
 
 - Open issue search with the magnifier after Backlog or press `/`. Click the magnifier again or press `Esc` to clear the search and restore the filtered list.
