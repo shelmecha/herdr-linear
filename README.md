@@ -132,7 +132,7 @@ Any other agent that Herdr lists still starts from the dialog, with its default 
 
 | Feature | What it does |
 |---|---|
-| **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, urgent or high priority, due date, live agent, and project when applicable. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
+| **Compact issue list** | Two-line rows show a state symbol and title above the issue ID, local creation date (hover for the year), urgent or high priority, due date, live agent, and project when applicable. Hover or select a row to show its actions. In Progress is green, In Review is cyan, and Done is blue. |
 | **Projects view and project completion** | Switch between **Issues** and **Projects** in the header (or press `Shift+P`) to browse `All`, `Active`, `Backlog`, `Completed`, and `Canceled` projects with search, collapsible status grouping, progress bars, health/milestone/target-date metadata, and 1-click **Mark Completed**. |
 | **Project detail (`Overview` and `Issues`)** | Open any project from the Projects view or an issue's meta line to read its Markdown overview, latest status update, progress summary, and milestones; update **Status**, **Priority**, or **Target Date** inline; mark the project **Completed**; click a milestone to filter its **Issues** tab; or create a pre-filled `+ Issue`. |
 | **List filters and grouping** | Status tabs show counts for the current workspace, space, project, and milestone filters. Select Flat, Project, or State directly. Open the project pane beside Refresh with the folder button, the project filter, or `p`. The list stays in place underneath. |

@@ -263,6 +263,15 @@ export function shortDate(iso) {
   return `${m} ${Number(parts[2])}`;
 }
 
+export function issueCreatedDate(createdAt) {
+  if (typeof createdAt !== "string") return null;
+  const timestamp = Date.parse(createdAt);
+  if (!Number.isFinite(timestamp)) return null;
+  const date = new Date(timestamp);
+  const label = shortDate(todayIso(date));
+  return { label, tooltip: `Created ${label}, ${date.getFullYear()}` };
+}
+
 export function sortMilestones(milestones) {
   return [...milestones].sort((a, b) => (a.sortOrder ?? Infinity) - (b.sortOrder ?? Infinity));
 }

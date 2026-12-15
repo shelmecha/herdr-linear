@@ -76,7 +76,7 @@ export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
   issues(first: $first, after: $after, orderBy: updatedAt, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
+      id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
       assignee { id isMe name }
       project { id name }
       projectMilestone { id name }
@@ -150,7 +150,7 @@ export const UPDATE_ISSUE_MUTATION = `mutation UpdateIssue($id: String!, $input:
   issueUpdate(id: $id, input: $input) {
     success
     issue {
-      id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
+      id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
       assignee { id isMe name }
       project { id name }
       projectMilestone { id name }
@@ -173,7 +173,7 @@ export const CREATE_ISSUE_MUTATION = `mutation CreateIssue($input: IssueCreateIn
   issueCreate(input: $input) {
     success
     issue {
-      id identifier title url branchName priority priorityLabel updatedAt dueDate snoozedUntilAt description
+      id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
       assignee { id isMe name }
       project { id name }
       parent { id identifier title url }
@@ -530,6 +530,7 @@ export function normalizeIssueNode(n, wsKey = "personal", meta = null) {
     branchName: n.branchName ?? null,
     priority: n.priority ?? 0,
     priorityLabel: n.priorityLabel ?? (PRIORITIES.find((p) => p.value === (n.priority ?? 0))?.label ?? ""),
+    createdAt: n.createdAt ?? "",
     updatedAt: n.updatedAt ?? "",
     dueDate: n.dueDate ?? null,
     snoozedUntilAt: n.snoozedUntilAt ?? null,
@@ -1001,6 +1002,7 @@ function sanitizeCachedIssue(i) {
     branchName: typeof i.branchName === "string" ? i.branchName : null,
     priority: Number.isFinite(i.priority) ? i.priority : 0,
     priorityLabel: typeof i.priorityLabel === "string" ? i.priorityLabel : "",
+    createdAt: typeof i.createdAt === "string" ? i.createdAt : "",
     updatedAt: typeof i.updatedAt === "string" ? i.updatedAt : "",
     dueDate: typeof i.dueDate === "string" ? i.dueDate : null,
     reminderAt: typeof i.reminderAt === "string" ? i.reminderAt : null,

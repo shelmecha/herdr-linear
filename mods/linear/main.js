@@ -75,6 +75,7 @@ import {
   pruneReminders,
   reconcileRefreshedIssues,
   shortDate,
+  issueCreatedDate,
   shortTargetDate,
   sortMilestones,
   dueInfo,
@@ -2775,6 +2776,7 @@ export default class Linear extends View {
     const badge = this.dueBadge(issue, p);
     const livePill = this.liveMatchPill(issue, match, p);
     const doneBusy = this.completingIds.has(issue.id);
+    const created = issueCreatedDate(issue.createdAt);
 
     return v_flex()
       .id(`issue-${issue.id}`)
@@ -2814,6 +2816,10 @@ export default class Linear extends View {
           .items_center()
           .text_size(10.5)
           .child(div().flex_none().font_medium().text_color(p.accent).child(issue.identifier))
+          .when(Boolean(created), (el) => el.child(
+            div().id(`created-${issue.id}`).flex_none().text_color(p.ink(p.dim, rowSurface))
+              .tooltip(created.tooltip).child(created.label),
+          ))
           .when(issue.priority === 1 || issue.priority === 2, (el) =>
             el.child(icon(priorityIconName(issue.priority), 10.5, p.priorityColor(issue.priority, rowSurface))),
           )

@@ -12,6 +12,9 @@ import {
   parseEnvKeyFromDotenv,
   parseWorkspaceMeta,
   parseIssues,
+  ISSUES_QUERY,
+  CREATE_ISSUE_MUTATION,
+  UPDATE_ISSUE_MUTATION,
   parseIssueComments,
   graphqlRequest,
   fetchWorkspaceBundle,
@@ -269,6 +272,7 @@ test("parseWorkspaceMeta and parseIssues attach doneStateId and sort states", ()
           {
             id: "i1",
             identifier: "ENG-121",
+            createdAt: "2025-12-31T17:00:00Z",
             title: "Fix token refresh race condition",
             url: "https://linear.app/acme/issue/ENG-121",
             priority: 2,
@@ -286,6 +290,11 @@ test("parseWorkspaceMeta and parseIssues attach doneStateId and sort states", ()
   const issues = parseIssues(issuesJson, "personal", meta);
   assert.equal(issues[0].doneStateId, "s_done");
   assert.equal(issues[0].project, "Core API");
+  for (const query of [ISSUES_QUERY, CREATE_ISSUE_MUTATION, UPDATE_ISSUE_MUTATION]) {
+    assert.match(query, /\bcreatedAt\b/);
+  }
+  assert.equal(issues[0].createdAt, "2025-12-31T17:00:00Z");
+  assert.equal(hydrateCache(serializeCache({ issues })).issues[0].createdAt, issues[0].createdAt);
 });
 
 test("parseIssueComments sorts comments chronologically", () => {

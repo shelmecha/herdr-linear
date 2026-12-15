@@ -682,6 +682,18 @@ async function mountProjectDetail(onRequest) {
   };
 }
 
+test("issue rows show local creation dates separately from due dates and omit unavailable dates", async () => {
+  const view = await mountProjectDetail();
+  const issue = view.inst.issues.find((item) => item.id === "p-1");
+  const dateNode = () => findById(view.render(), "created-p-1");
+  assert.equal(dateNode(), null);
+  issue.createdAt = "invalid";
+  assert.equal(dateNode(), null);
+  issue.createdAt = new Date(2025, 0, 2, 0, 5).toISOString();
+  assert.deepEqual(collectText(dateNode()), ["Jan 2"]);
+  assert.equal(dateNode()._tooltip, "Created Jan 2, 2025");
+});
+
 test("detail metadata, chips, and header keep project and due controls in place", async () => {
   const view = await mountProjectDetail();
   for (const [id, projectLabel, tooltip, precedingButton] of [

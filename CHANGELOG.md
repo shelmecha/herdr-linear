@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0 — 2026-12-15
+
+- Issue lists now show the local creation date beside each issue ID, including in project views. Hover over the date to see the year.
+
 ## 0.4.0 — 2026-12-13
 
 - Added a native-Linear **Projects** view (`Issues | Projects` header switch or `Shift+P`) with `All`, `Active`, `Backlog`, `Completed`, and `Canceled` tabs, search, collapsible status grouping (`Status | Flat`), progress bars, health/priority/milestone/target-date metadata, and 1-click project completion.
