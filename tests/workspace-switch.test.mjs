@@ -187,6 +187,12 @@ function makeEl(tag, extra = {}) {
           return proxy;
         };
       }
+      if (["flex_wrap", "flex_none", "justify_between", "ml_auto", "w_full", "font_semibold", "px", "pt", "h", "gap", "text_size"].includes(prop)) {
+        return (value = true) => {
+          (target._layout ??= {})[prop] = value;
+          return proxy;
+        };
+      }
       return () => proxy;
     },
   });
@@ -1153,7 +1159,7 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   assert.equal(findAll(inst.render(cx), el => el._inputState === inst.searchInput).length, 0);
 });
 
-test("Issues and Projects share two header rows above their filter counts", async () => {
+test("Drawer shares a wrapping navigation and grouping row above the filters in both views", async () => {
   const fx = makeProjectViewFixtures();
   activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson({
     personal: { label: "Personal", apiKey: "test_personal_key" },
@@ -1167,13 +1173,33 @@ test("Issues and Projects share two header rows above their filter counts", asyn
   await flushTasks(activeHarness);
 
   const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
-  const checkHeader = (tree, filterId, actionIds, name = "Personal", fullName = "Personal Org") => {
+  const checkHeader = (tree, filterId, groupId, actionIds, name = "Personal", fullName = "Personal Org") => {
     const parent = (child) => findAll(tree, el => el._children.includes(child))[0];
-    const modeRow = parent(findById(tree, "nav-mode"));
+    const modeRow = findById(tree, "list-mode-row");
+    const nav = findById(tree, "nav-mode");
+    const grouping = groupId ? findById(tree, groupId) : null;
     const header = parent(modeRow);
     const [topRow] = header._children;
     assert.deepEqual(header._children, [topRow, modeRow]);
-    assert.deepEqual(modeRow._children.map(el => el._id), ["nav-mode"]);
+    assert.deepEqual(modeRow._children.map(el => el._id), groupId ? ["nav-mode", groupId] : ["nav-mode"]);
+    assert.equal(modeRow._layout.flex_wrap, true);
+    assert.equal(modeRow._layout.justify_between, true);
+    assert.equal(modeRow._layout.pt, 12);
+    assert.equal(modeRow._layout.px, topRow._layout.px);
+    assert.equal(nav._layout.flex_none, true);
+    assert.ok(nav._children.every(tab => tab._layout.h === 24));
+    if (grouping) {
+      assert.equal(grouping._layout.flex_none, true);
+      assert.equal(grouping._layout.ml_auto, undefined);
+      assert.deepEqual(collectText(grouping), groupId === "group-control" ? ["Flat", "Project", "State"] : ["Status", "Flat"]);
+      assert.ok(grouping._children.every(button => button._layout.h === 24));
+      for (const tab of nav._children) {
+        const secondary = grouping._children[0]._layout;
+        assert.ok(tab._layout.px > secondary.px);
+        assert.ok(tab._layout.text_size > secondary.text_size);
+        assert.equal(tab._layout.font_semibold, true);
+      }
+    }
     assert.equal(topRow._children[0]._svg, "mods/linear/icons/linear.svg");
     const label = topRow._children[1];
     assert.equal(label._id, "workspace-label");
@@ -1188,11 +1214,18 @@ test("Issues and Projects share two header rows above their filter counts", asyn
     assert.deepEqual(collectText(topRow), [name]);
     assert.deepEqual(topRow._children.slice(2).map(el => el._id), [null, ...actionIds, "overlay-close"]);
     const siblings = parent(header)._children;
-    assert.ok(findById(siblings[siblings.indexOf(header) + 1], filterId));
+    const filters = siblings[siblings.indexOf(header) + 1];
+    assert.ok(findById(filters, filterId));
+    assert.equal(filters._layout.px, modeRow._layout.px);
+    if (filterId.startsWith("proj-tab-")) {
+      const search = findById(tree, "project-search-field");
+      assert.equal(parent(search), filters);
+      assert.equal(search._layout.w_full, true);
+    }
   };
 
   let tree = inst.render(cx);
-  checkHeader(tree, "status-all", ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
+  checkHeader(tree, "status-all", "group-control", ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
   const issueCount = collectText(findById(tree, "status-all"));
   assert.match(issueCount[1], /^\d+$/);
   inst.metas.personal.issuesTruncated = true;
@@ -1212,19 +1245,23 @@ test("Issues and Projects share two header rows above their filter counts", asyn
   inst.project = "all";
   clickNode(inst.render(cx), "nav-projects", cx);
   tree = inst.render(cx);
-  checkHeader(tree, "proj-tab-all", ["btn-refresh"]);
+  checkHeader(tree, "proj-tab-all", "proj-group-control", ["btn-refresh"]);
   assert.deepEqual(collectText(findById(tree, "proj-tab-all")), ["All", "4"]);
+  clickNode(tree, "proj-tab-completed", cx);
+  checkHeader(inst.render(cx), "proj-tab-completed", null, ["btn-refresh"]);
+  assert.equal(findById(inst.render(cx), "proj-group-control"), null);
+  clickNode(inst.render(cx), "proj-tab-all", cx);
   press("w");
   tree = inst.render(cx);
   assert.ok(findById(tree, "ws-opt-work"));
-  checkHeader(tree, "proj-tab-all", ["btn-refresh"]);
+  checkHeader(tree, "proj-tab-all", "proj-group-control", ["btn-refresh"]);
   press("down");
   press("enter");
   assert.equal(inst.ws, "work");
   assert.equal(inst.mode, "projects");
   tree = inst.render(cx);
   assert.equal(findById(tree, "ws-opt-work"), null);
-  checkHeader(tree, "proj-tab-all", ["btn-refresh"], "AC", "Acme Org");
+  checkHeader(tree, "proj-tab-all", "proj-group-control", ["btn-refresh"], "AC", "Acme Org");
 });
 
 test("A single workspace label omits the unavailable W shortcut", async () => {
@@ -1264,17 +1301,39 @@ test("Projects, Issues and selected filters keep the selection fill under the po
     const tab = findById(render(), id);
     assert.equal(tab._hoverStyle?._bg ?? tab._bg, DEFAULT_THEME.selected, id);
   };
+  const checkGrouping = (id, controlId) => {
+    click(id);
+    const control = findById(render(), controlId);
+    const active = findById(control, id);
+    const inactive = control._children.find(button => button !== active);
+    assert.equal(active._hoverStyle._bg, active._bg, id);
+    assert.equal(inactive._bg, null, id);
+    assert.ok(contrast(active._bg, control._bg) >= 1.2, id);
+    assert.ok(contrast(active._bg, inactive._hoverStyle._bg) >= 1.2, id);
+    assert.ok(contrast(active._textColor, active._bg) >= 4.5, id);
+  };
   checkNav("nav-issues", "nav-projects");
-  checkSelected("group-project");
+  checkGrouping("group-project", "group-control");
   checkSelected("status-todo");
   click("nav-projects");
   checkNav("nav-projects", "nav-issues");
   checkSelected("proj-tab-all");
-  checkSelected("proj-group-status");
+  checkGrouping("proj-group-status", "proj-group-control");
   click("nav-issues");
   checkNav("nav-issues", "nav-projects");
   key("shift-p");
   checkNav("nav-projects", "nav-issues");
+
+  activeHarness.theme = {
+    background: "#fbfbfc",
+    raised: "#eeeef1",
+    hover: "#e6e6ea",
+    selected: "#dce4fa",
+    foreground: "#23252b",
+  };
+  checkGrouping("proj-group-none", "proj-group-control");
+  click("nav-issues");
+  checkGrouping("group-state", "group-control");
 });
 
 test("Issue magnifier follows Backlog, filters immediately and Escape preserves project and status", async () => {
@@ -1285,8 +1344,13 @@ test("Issue magnifier follows Backlog, filters immediately and Escape preserves 
   const tree = render();
   const button = findById(tree, "btn-search");
   assert.ok(button);
-  const strip = findAll(tree, el => el._children.includes(button))[0];
-  assert.equal(strip._children[strip._children.indexOf(button) - 1]._id, "status-backlog");
+  const pair = findAll(tree, el => el._children.includes(button))[0];
+  const strip = findAll(tree, el => el._children.includes(pair))[0];
+  assert.equal(strip._layout.flex_wrap, true);
+  assert.equal(strip._children.at(-1), pair);
+  assert.equal(pair._layout.flex_none, true);
+  assert.deepEqual(pair._children.map(el => el._id), ["status-backlog", "btn-search"]);
+  assert.ok([...strip._children.slice(0, -1), pair._children[0]].every(chip => chip._outlined));
   assert.equal(inputCount(), 0);
   click("btn-search");
   assert.equal(inputCount(), 1);

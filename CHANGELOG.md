@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2 — 2026-12-16
+
+- Grouping controls now sit across from Issues and Projects when space allows. Status filters and search stay below, leaving more room for the list.
+
 ## 0.6.1 — 2026-12-16
 
 - The workspace name is a label beside the Linear logo. Press `w` to switch workspaces. Issues and Projects share a separate row below it. The header no longer repeats the total shown in the filters.

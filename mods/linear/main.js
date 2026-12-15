@@ -109,7 +109,7 @@ import {
   reconcileRefreshedProjects,
   projectListKeyAction,
 } from "./model.js";
-import { themmeyPalette } from "./themmey.js";
+import { contrast, mix, themmeyPalette } from "./themmey.js";
 import { openUrl } from "./open.js";
 
 const ISSUE_PAGE_SIZE = 20;
@@ -4170,13 +4170,13 @@ export default class Linear extends View {
       h_flex()
         .id(id)
         .relative()
-        .h(20)
-        .px(7)
+        .h(24)
+        .px(8)
         .items_center()
-        .rounded(4)
+        .rounded(5)
         .cursor_pointer()
-        .text_size(10.5)
-        .font_medium()
+        .text_size(12)
+        .font_semibold()
         .text_color(active ? p.fg : p.muted)
         .hover((s) => s.bg(p.hover).text_color(p.fg))
         .tooltip(tooltip)
@@ -4190,7 +4190,7 @@ export default class Linear extends View {
             .id(`${id}-selection`)
             .absolute()
             .inset_0()
-            .rounded(4)
+            .rounded(5)
             .bg(p.selected)
             .opacity(active ? 1 : 0)
             .transition("opacity", { duration: 140, easing: "ease-out" }),
@@ -4201,14 +4201,47 @@ export default class Linear extends View {
       .id("nav-mode")
       .flex_none()
       .items_center()
-      .rounded(5)
+      .rounded(6)
       .bg(p.raised)
       .p(1)
       .child(tabBtn("nav-issues", "Issues", !isProjects, "Switch to Issues (Shift+P)", (cx) => this.openIssuesView(cx)))
       .child(tabBtn("nav-projects", "Projects", isProjects, "Switch to Projects (Shift+P)", (cx) => this.openProjectsView(cx)));
   }
 
-  renderListHeader(p, bare, workspaceLabel, actions, refreshTooltip) {
+  renderListGrouping(p, id, options, selected, shortcut, onSelect) {
+    // Step past both the track and hover toward the theme's foreground.
+    const strongestSurface = contrast(p.fg, p.hover) < contrast(p.fg, p.raised) ? p.hover : p.raised;
+    const selectedBg = mix(strongestSurface, p.fg, 0.22);
+    const selectedFg = p.ink(p.fg, selectedBg);
+
+    return h_flex()
+      .id(`${id}-control`)
+      .flex_none()
+      .items_center()
+      .rounded(5)
+      .bg(p.raised)
+      .p(1)
+      .children(options.map(({ id: option, label }) => {
+        const active = selected === option;
+        return h_flex()
+          .id(`${id}-${option}`)
+          .h(24)
+          .px(5)
+          .items_center()
+          .rounded(4)
+          .cursor_pointer()
+          .text_size(10)
+          .text_color(active ? selectedFg : p.muted)
+          .when(active, (el) => el.bg(selectedBg))
+          .hover((st) => st.bg(active ? selectedBg : p.hover))
+          .tooltip(`Group: ${label} (${shortcut})`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((e, cx) => onSelect(option, e, cx))
+          .child(label);
+      }));
+  }
+
+  renderListHeader(p, bare, workspaceLabel, actions, refreshTooltip, grouping) {
     const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
     const overlay = props()?.overlay;
 
@@ -4240,7 +4273,18 @@ export default class Linear extends View {
             ),
           ),
       )
-      .child(h_flex().px(10).pt(6).items_center().child(this.renderNavSwitcher(p)));
+      .child(
+        h_flex()
+          .id("list-mode-row")
+          .px(10)
+          .pt(12)
+          .gap(6)
+          .flex_wrap()
+          .justify_between()
+          .items_center()
+          .child(this.renderNavSwitcher(p))
+          .when(Boolean(grouping), (el) => el.child(grouping)),
+      );
   }
 
   renderProjectRow(project, isSelected, openIssueCount, completedStatus, targetWs, p) {
@@ -4451,11 +4495,20 @@ export default class Linear extends View {
         : allProjects.length
           ? "No projects match this filter"
           : "No projects";
+    const grouping = this.projectTab === "all" || this.projectTab === "active"
+      ? this.renderListGrouping(p, "proj-group", [
+          { id: "status", label: "Status" },
+          { id: "none", label: "Flat" },
+        ], this.projectGroupBy, "g to toggle", (id, _e, cx) => {
+          cx.stop_propagation();
+          this.setProjectGroupBy(id, cx);
+        })
+      : null;
 
     return v_flex()
       .size_full()
       .min_h(0)
-      .child(this.renderListHeader(p, bare, workspaceLabel, [], "Refresh workspace (r)"))
+      .child(this.renderListHeader(p, bare, workspaceLabel, [], "Refresh workspace (r)", grouping))
       .child(
         v_flex()
           .flex_none()
@@ -4499,81 +4552,41 @@ export default class Linear extends View {
           )
           .child(
             h_flex()
-              .gap(5)
+              .id("project-search-field")
+              .w_full()
+              .min_w(0)
+              .h(27)
+              .px(8.5)
+              .gap(6)
               .items_center()
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .h(27)
-                  .px(8.5)
-                  .gap(6)
-                  .items_center()
-                  .rounded(7)
-                  .border_1()
-                  .border_color(p.border)
-                  .bg(p.input)
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .child(icon("search", 12.5, this.projectSearchText.trim() ? p.accent : p.dim))
-                  .child(div().flex_1().min_w(0).h_full().child(Input.new(this.projectSearchInput).h_full().text_size(11.5).text_color(p.fg)))
-                  .when(Boolean(this.projectSearchText), (el) =>
-                    el.child(
-                      div()
-                        .id("clear-project-search")
-                        .size(18)
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(4)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(p.hover))
-                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                        .on_click((_e, cx) => {
-                          this.projectSearchInput.set_value("");
-                          this.projectSearchText = "";
-                          this.projectSelectedIdx = 0;
-                          this.closeListPickers();
-                          cx.notify();
-                        })
-                        .child(icon("x", 11, p.muted)),
-                    ),
-                  ),
-              )
-              .when(this.projectTab === "all" || this.projectTab === "active", (el) =>
+              .rounded(7)
+              .border_1()
+              .border_color(p.border)
+              .bg(p.input)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(icon("search", 12.5, this.projectSearchText.trim() ? p.accent : p.dim))
+              .child(div().flex_1().min_w(0).h_full().child(Input.new(this.projectSearchInput).h_full().text_size(11.5).text_color(p.fg)))
+              .when(Boolean(this.projectSearchText), (el) =>
                 el.child(
-                  h_flex()
-                    .id("proj-group-control")
+                  div()
+                    .id("clear-project-search")
+                    .size(18)
                     .flex_none()
+                    .flex()
                     .items_center()
-                    .rounded(5)
-                    .bg(p.raised)
-                    .p(1)
-                    .children(
-                      [
-                        { id: "status", label: "Status" },
-                        { id: "none", label: "Flat" },
-                      ].map((gm) =>
-                        h_flex()
-                          .id(`proj-group-${gm.id}`)
-                          .h(20)
-                          .px(6)
-                          .items_center()
-                          .rounded(4)
-                          .cursor_pointer()
-                          .text_size(10)
-                          .text_color(this.projectGroupBy === gm.id ? p.fg : p.muted)
-                          .when(this.projectGroupBy === gm.id, (el) => el.bg(p.selected))
-                          .hover((st) => st.bg(this.projectGroupBy === gm.id ? p.selected : p.hover))
-                          .tooltip(`Group: ${gm.label} (g to toggle)`)
-                          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                          .on_click((_e, cx) => {
-                            cx.stop_propagation();
-                            this.setProjectGroupBy(gm.id, cx);
-                          })
-                          .child(gm.label),
-                      ),
-                    ),
+                    .justify_center()
+                    .rounded(4)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(p.hover))
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                    .on_click((_e, cx) => {
+                      this.projectSearchInput.set_value("");
+                      this.projectSearchText = "";
+                      this.projectSelectedIdx = 0;
+                      this.closeListPickers();
+                      cx.notify();
+                    })
+                    .child(icon("x", 11, p.muted)),
                 ),
               ),
           ),
@@ -5689,6 +5702,30 @@ export default class Linear extends View {
       );
     }
 
+    const searchButton =
+      Button.new("btn-search")
+        .size(22)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(5)
+        .cursor_pointer()
+        .tab_stop(true)
+        .bg(issueSearchActive ? p.selected : p.bg)
+        .hover((s) => s.bg(p.hover))
+        .accessibility_label(this.issueSearchOpen ? "Hide search" : "Search issues")
+        .tooltip(this.issueSearchOpen ? "Hide search" : "Search issues (/)")
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (this.issueSearchOpen) {
+            this.closeIssueSearch(cx);
+          } else {
+            this.openIssueSearch(cx);
+          }
+        })
+        .child(icon("search", 12.5, issueSearchActive ? p.accent : p.muted));
+
     return root
       .child(this.renderListHeader(p, bare, workspaceLabel, [
         this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p),
@@ -5699,7 +5736,9 @@ export default class Linear extends View {
           effectiveProject === "all" ? "Projects (p)" : `Project: ${projectName} (p)`,
           (cx) => this.toggleListProjectPane(cx), p, this.listProjectPaneOpen,
         ),
-      ], "Refresh issues (r)"))
+      ], "Refresh issues (r)", this.renderListGrouping(
+        p, "group", GROUP_MODES, this.groupBy, "g to cycle", (id, _e, cx) => this.setGroupBy(id, cx),
+      )))
       .child(
         v_flex()
           .flex_none()
@@ -5718,7 +5757,7 @@ export default class Linear extends View {
                   const active = this.status === status.id;
                   const count = counts[status.id];
                   const truncated = status.id === "all" && wsTruncated;
-                  return h_flex()
+                  const chip = h_flex()
                     .id(`status-${status.id}`)
                     .h(22)
                     .px(5)
@@ -5740,51 +5779,10 @@ export default class Linear extends View {
                     .on_click((_e, cx) => this.setListStatus(status.id, cx))
                     .child(status.label)
                     .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}${truncated && isWorkspaceTotal ? "+" : ""}`)));
+                  return status.id === "backlog"
+                    ? h_flex().flex_none().gap(4).items_center().child(chip).child(searchButton)
+                    : chip;
                 }),
-              )
-              .child(
-                Button.new("btn-search")
-                  .size(22)
-                  .flex_none()
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .rounded(5)
-                  .cursor_pointer()
-                  .tab_stop(true)
-                  .bg(issueSearchActive ? p.selected : p.bg)
-                  .hover((s) => s.bg(p.hover))
-                  .accessibility_label(this.issueSearchOpen ? "Hide search" : "Search issues")
-                  .tooltip(this.issueSearchOpen ? "Hide search" : "Search issues (/)")
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    if (this.issueSearchOpen) {
-                      this.closeIssueSearch(cx);
-                    } else {
-                      this.openIssueSearch(cx);
-                    }
-                  })
-                  .child(icon("search", 12.5, issueSearchActive ? p.accent : p.muted)),
-              )
-              .child(
-                h_flex().id("group-control").flex_none().ml_auto().items_center().rounded(5).bg(p.raised).p(1)
-                  .children(GROUP_MODES.map((group) =>
-                    h_flex()
-                      .id(`group-${group.id}`)
-                      .h(20)
-                      .px(6)
-                      .items_center()
-                      .rounded(4)
-                      .cursor_pointer()
-                      .text_size(10)
-                      .text_color(this.groupBy === group.id ? p.fg : p.muted)
-                      .when(this.groupBy === group.id, (el) => el.bg(p.selected))
-                      .hover((st) => st.bg(this.groupBy === group.id ? p.selected : p.hover))
-                      .tooltip(`Group: ${group.label} (g to cycle)`)
-                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                      .on_click((_e, cx) => this.setGroupBy(group.id, cx))
-                      .child(group.label),
-                  )),
               ),
           )
           .when(effectiveProject !== "all", (el) =>
