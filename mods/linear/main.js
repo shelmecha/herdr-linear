@@ -165,6 +165,26 @@ function borderInk(p, surface) {
   return bySurface.get(surface);
 }
 
+function statusFilterChip(p, { id, label, active, count, countSuffix = "" }) {
+  return h_flex()
+    .id(id)
+    .h(22)
+    .px(5)
+    .gap(4)
+    .flex_none()
+    .items_center()
+    .rounded(5)
+    .cursor_pointer()
+    .border_1()
+    .border_color(borderInk(p, active ? p.selected : p.bg))
+    .text_size(10.5)
+    .when(active, (el) => el.bg(p.selected))
+    .text_color(active ? p.fg : p.muted)
+    .hover((st) => st.bg(active ? p.selected : p.hover))
+    .child(label)
+    .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}${countSuffix}`)));
+}
+
 function getBus() {
   const b = (globalThis[BUS_SYM] ??= {
     issues: [],
@@ -4523,31 +4543,20 @@ export default class Linear extends View {
               .gap(4)
               .items_center()
               .children(
-                PROJECT_TABS.map((tab, index) => {
-                  const active = this.projectTab === tab.id;
-                  const count = tabCounts[tab.id] ?? 0;
-                  return h_flex()
-                    .id(`proj-tab-${tab.id}`)
-                    .h(22)
-                    .px(7)
-                    .gap(4)
-                    .flex_none()
-                    .items_center()
-                    .rounded(5)
-                    .cursor_pointer()
-                    .text_size(10.5)
-                    .when(active, (el) => el.bg(p.selected))
-                    .text_color(active ? p.fg : p.muted)
-                    .hover((st) => st.bg(active ? p.selected : p.hover))
+                PROJECT_TABS.map((tab, index) =>
+                  statusFilterChip(p, {
+                    id: `proj-tab-${tab.id}`,
+                    label: tab.label,
+                    active: this.projectTab === tab.id,
+                    count: tabCounts[tab.id] ?? 0,
+                  })
                     .tooltip(`Show ${tab.label} (${index + 1})`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                     .on_click((_e, cx) => {
                       cx.stop_propagation();
                       this.setProjectTab(tab.id, cx);
-                    })
-                    .child(tab.label)
-                    .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}`)));
-                }),
+                    }),
+                ),
               ),
           )
           .child(
@@ -5754,31 +5763,19 @@ export default class Linear extends View {
               .items_center()
               .children(
                 STATUSES.map((status, index) => {
-                  const active = this.status === status.id;
-                  const count = counts[status.id];
                   const truncated = status.id === "all" && wsTruncated;
-                  const chip = h_flex()
-                    .id(`status-${status.id}`)
-                    .h(22)
-                    .px(5)
-                    .gap(4)
-                    .flex_none()
-                    .items_center()
-                    .rounded(5)
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(borderInk(p, active ? p.selected : p.bg))
-                    .text_size(10.5)
-                    .when(active, (el) => el.bg(p.selected))
-                    .text_color(active ? p.fg : p.muted)
-                    .hover((st) => st.bg(active ? p.selected : p.hover))
+                  const chip = statusFilterChip(p, {
+                    id: `status-${status.id}`,
+                    label: status.label,
+                    active: this.status === status.id,
+                    count: counts[status.id],
+                    countSuffix: truncated && isWorkspaceTotal ? "+" : "",
+                  })
                     .tooltip(truncated
                       ? `Show ${status.label} (${index + 1}) · Showing first 1,000 open issues in ${wsLabel}`
                       : `Show ${status.label} (${index + 1})`)
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => this.setListStatus(status.id, cx))
-                    .child(status.label)
-                    .when(count > 0, (el) => el.child(div().text_color(p.dim).child(`${count}${truncated && isWorkspaceTotal ? "+" : ""}`)));
+                    .on_click((_e, cx) => this.setListStatus(status.id, cx));
                   return status.id === "backlog"
                     ? h_flex().flex_none().gap(4).items_center().child(chip).child(searchButton)
                     : chip;

@@ -1336,6 +1336,39 @@ test("Projects, Issues and selected filters keep the selection fill under the po
   checkGrouping("group-state", "group-control");
 });
 
+test("Project filters match the outlined Issue filters in both selection states", async () => {
+  const { render, click } = await mountProjectDetail();
+  const style = (chip) => ({
+    layout: chip._layout,
+    outlined: chip._outlined,
+    border: chip._borderColor,
+    background: chip._bg,
+    hover: chip._hoverStyle?._bg,
+    text: chip._textColor,
+  });
+
+  click("status-all");
+  const issues = render();
+  const issueAll = findById(issues, "status-all");
+  const issueTodo = findById(issues, "status-todo");
+  assert.equal(issueAll._layout.px, 5);
+  assert.equal(issueAll._outlined, true);
+
+  click("nav-projects");
+  for (const selected of ["all", "active"]) {
+    click(`proj-tab-${selected}`);
+    const projects = render();
+    for (const chip of findAll(projects, (el) => el._id?.startsWith("proj-tab-"))) {
+      const issueChip = chip._id === `proj-tab-${selected}` ? issueAll : issueTodo;
+      assert.deepEqual(style(chip), style(issueChip), chip._id);
+      const count = chip._children[1];
+      if (count) assert.equal(count._textColor, issueChip._children[1]._textColor, chip._id);
+    }
+    assert.deepEqual(collectText(findById(projects, "proj-tab-all")), ["All", "2"]);
+    assert.deepEqual(collectText(findById(projects, "proj-tab-completed")), ["Completed"]);
+  }
+});
+
 test("Issue magnifier follows Backlog, filters immediately and Escape preserves project and status", async () => {
   const { inst, cx, render, key, click } = await mountProjectDetail();
   inst.status = "all";

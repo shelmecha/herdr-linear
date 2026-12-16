@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.3 — 2026-12-16
+
+- Projects and Issues now use the same outlined status filters, with matching padding and selection styles.
+
 ## 0.6.2 — 2026-12-16
 
 - Grouping controls now sit across from Issues and Projects when space allows. Status filters and search stay below, leaving more room for the list.
