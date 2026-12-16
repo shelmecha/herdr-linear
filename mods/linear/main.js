@@ -326,7 +326,7 @@ export default class Linear extends View {
     this.config = { repos: {}, projects: {}, repoChoices: [] };
     this.remindersByIssue = {};
 
-    this.mode = "list"; // "list" | "detail" | "create" | "projects" | "project-detail"
+    this.mode = "list"; // "list" | "detail" | "create" | "projects" | "project-detail" | "initiatives"
     this.ws = "personal";
     this.status = "todo";
     this.groupBy = "none";
@@ -364,6 +364,7 @@ export default class Linear extends View {
     this.projectOverrides = new Map();
     this.busyProjectIds = new Set();
     this.completingProjectIds = new Set();
+    this.expandedInitiativeIds = new Set();
 
     // Detail view state
     this.detailIssueId = null;
@@ -415,6 +416,7 @@ export default class Linear extends View {
     this.detailScroll = ScrollHandle.new();
     this.projectScroll = ScrollHandle.new();
     this.projectsScroll = ScrollHandle.new();
+    this.initiativesScroll = ScrollHandle.new();
     this.projectDetailScroll = ScrollHandle.new();
     this.createScroll = ScrollHandle.new();
     this.pickerScroll = ScrollHandle.new();
@@ -587,6 +589,7 @@ export default class Linear extends View {
     this.detailScroll?.release();
     this.projectScroll?.release();
     this.projectsScroll?.release();
+    this.initiativesScroll?.release();
     this.projectDetailScroll?.release();
     this.createScroll?.release();
     this.pickerScroll?.release();
@@ -624,7 +627,7 @@ export default class Linear extends View {
         if (p.status) this.status = p.status;
         if (p.groupBy) this.groupBy = p.groupBy;
         if (p.repoScope) this.repoScope = p.repoScope;
-        this.setProjectFilter(p.project ?? "all", p.milestone ?? "all");
+        this.setProjectFilter(p.project ?? "all", p.milestone ?? "all", p.listProjectId);
         if (p.collapsedGroups && typeof p.collapsedGroups === "object") {
           this.collapsedGroups = p.collapsedGroups;
         }
@@ -676,6 +679,7 @@ export default class Linear extends View {
         groupBy: this.groupBy,
         repoScope: this.repoScope,
         project: this.project,
+        listProjectId: this.listProjectId,
         milestone: this.milestone,
         collapsedGroups: this.collapsedGroups,
         projectTab: this.projectTab,
@@ -719,6 +723,7 @@ export default class Linear extends View {
     const bus = getBus();
     this.notifySelf = () => {
       if (this.alive) {
+        this.reconcileInitiativesView();
         this.syncProjectMilestones(cx);
         cx.notify();
       }
@@ -728,6 +733,7 @@ export default class Linear extends View {
       const busWs = resolveActiveWorkspace(bus.ws, this.knownWorkspaceKeys());
       if (busWs && busWs !== this.ws) {
         this.ws = busWs;
+        this.reconcileInitiativesView();
         this.error = null;
         this.setProjectFilter("all");
         this.selectedIdx = 0;
@@ -743,8 +749,8 @@ export default class Linear extends View {
         }
       }
       if (busWs && busWs === bus.ws &&
-          (this.project !== bus.project || this.milestone !== (bus.milestone ?? "all"))) {
-        this.setProjectFilter(bus.project, bus.milestone);
+          (this.project !== bus.project || this.listProjectId !== (bus.listProjectId ?? null) || this.milestone !== (bus.milestone ?? "all"))) {
+        this.setProjectFilter(bus.project, bus.milestone, bus.listProjectId);
         this.resetListSelection();
         this.syncProjectMilestones(cx);
       }
@@ -817,7 +823,7 @@ export default class Linear extends View {
       const seededWs = resolveActiveWorkspace(liveOwner.ws ?? bus.ws, this.knownWorkspaceKeys());
       if (seededWs) {
         this.ws = seededWs;
-        this.setProjectFilter(liveOwner.project, liveOwner.milestone);
+        this.setProjectFilter(liveOwner.project, liveOwner.milestone, liveOwner.listProjectId);
       }
     }
 
@@ -952,6 +958,7 @@ export default class Linear extends View {
   }
 
   publishBus({ claim = false } = {}) {
+    this.reconcileInitiativesView();
     if (checking()) return;
     const bus = getBus();
     if (claim && this.alive && bus.instances.has(this)) {
@@ -965,6 +972,7 @@ export default class Linear extends View {
     bus.workspaceIds = this.activeWorkspaceIds();
     bus.ws = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ?? this.ws;
     bus.project = this.project;
+    bus.listProjectId = this.listProjectId;
     bus.milestone = this.milestone;
     bus.repoScope = this.repoScope;
     bus.loading = this.loading;
@@ -1211,6 +1219,8 @@ export default class Linear extends View {
     if (this.activeWs !== workspace) {
       this.projectMilestones?.clear();
       this.milestoneRequest = null;
+      this.expandedInitiativeIds?.clear();
+      this.initiativesScroll?.scroll_to_item?.(0);
     }
     this.activeWs = workspace;
   }
@@ -1324,9 +1334,10 @@ export default class Linear extends View {
   }
 
   listMilestoneTarget() {
-    if (this.project === "all" || this.project === "__none__") return null;
+    if (!this.listProjectId && (this.project === "all" || this.project === "__none__")) return null;
     const ws = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys());
-    const projectId = this.metas[ws]?.projects?.find((project) => project.name === this.project)?.id
+    const projectId = this.listProjectId
+      ?? this.metas[ws]?.projects?.find((project) => project.name === this.project)?.id
       ?? this.issues.find((issue) => issue.ws === ws && issue.project === this.project && issue.projectId)?.projectId;
     return projectId ? { ws, projectId } : null;
   }
@@ -1380,7 +1391,7 @@ export default class Linear extends View {
 
   validateListMilestone({ milestones }) {
     if (this.milestone === "all" || !milestones || milestones.some((entry) => entry.id === this.milestone)) return;
-    this.setProjectFilter(this.project);
+    this.setProjectFilter(this.project, "all", this.listProjectId);
     this.resetListSelection();
     if (getBus().owner === this) {
       this.savePrefs();
@@ -1413,6 +1424,43 @@ export default class Linear extends View {
     const meta = this.metas?.[wsKey];
     if (!meta) return [];
     return Array.isArray(meta.allProjects) ? meta.allProjects : (meta.projects ?? []);
+  }
+
+  initiativesForWorkspace(wsKey) {
+    const initiatives = this.metas?.[wsKey]?.initiatives;
+    return Array.isArray(initiatives) ? initiatives : [];
+  }
+
+  reconcileInitiativesView() {
+    if (this.mode !== "initiatives" && this.createReturnMode !== "initiatives") return;
+    const wsKey = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys());
+    if (this.initiativesForWorkspace(wsKey).length) return;
+    if (this.mode === "initiatives") {
+      this.mode = "projects";
+      this.closeListPickers();
+    }
+    if (this.createReturnMode === "initiatives") this.createReturnMode = "projects";
+    this.expandedInitiativeIds.clear();
+  }
+
+  openInitiativesView(cx) {
+    const wsKey = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys());
+    if (!this.initiativesForWorkspace(wsKey).length) return;
+    this.closeListPickers();
+    this.issueSearchNeedsFocus = false;
+    this.clearInputFocus();
+    this.focusHandle.focus();
+    this.error = null;
+    this.mode = "initiatives";
+    cx.notify();
+  }
+
+  openInitiativeProjectIssues(project, cx) {
+    this.status = "all";
+    this.repoScope = "all";
+    this.collapsedGroups = {};
+    this.closeIssueSearch(cx);
+    this.pickListProject(project.name, "all", false, cx, project.id);
   }
 
   currentDetailProject() {
@@ -1761,7 +1809,9 @@ export default class Linear extends View {
   openCreateForm(cx, preset = null) {
     this.closeListPickers();
     this.issueSearchNeedsFocus = false;
-    if (this.mode !== "create") this.createReturnMode = this.mode === "projects" ? "projects" : "list";
+    if (this.mode !== "create") {
+      this.createReturnMode = ["projects", "initiatives"].includes(this.mode) ? this.mode : "list";
+    }
     this.createSessionSeq++;
     const wsOrder = this.knownWorkspaceKeys();
     const defaultWs = preset?.ws ?? resolveActiveWorkspace(this.ws, wsOrder) ?? "personal";
@@ -1797,6 +1847,7 @@ export default class Linear extends View {
     this.error = null;
     this.mode = this.createReturnMode;
     this.createReturnMode = "list";
+    this.reconcileInitiativesView();
     cx.notify();
   }
 
@@ -2396,10 +2447,11 @@ export default class Linear extends View {
     this.listProjectPaneOpen = false;
   }
 
-  setProjectFilter(project = "all", milestone = "all") {
-    if (project !== this.project && this.milestoneRequest?.list) this.milestoneRequest = null;
+  setProjectFilter(project = "all", milestone = "all", projectId = null) {
+    if ((project !== this.project || projectId !== this.listProjectId) && this.milestoneRequest?.list) this.milestoneRequest = null;
     this.project = project;
-    this.milestone = project === "all" || project === "__none__" ? "all" : milestone;
+    this.listProjectId = typeof projectId === "string" && projectId ? projectId : null;
+    this.milestone = !this.listProjectId && (project === "all" || project === "__none__") ? "all" : milestone;
   }
 
   resetListSelection() {
@@ -2424,9 +2476,9 @@ export default class Linear extends View {
     cx.notify();
   }
 
-  pickListProject(project, milestone, keepOpen, cx) {
-    if (this.mode === "projects") this.openIssuesView(cx);
-    this.setProjectFilter(project, milestone);
+  pickListProject(project, milestone, keepOpen, cx, projectId = null) {
+    if (this.mode === "projects" || this.mode === "initiatives") this.openIssuesView(cx);
+    this.setProjectFilter(project, milestone, projectId);
     this.listProjectPaneOpen = keepOpen;
     this.resetListSelection();
     this.savePrefs();
@@ -2459,6 +2511,8 @@ export default class Linear extends View {
   }
 
   handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat = []) {
+    const isInitiatives = this.mode === "initiatives";
+    if (isInitiatives || this.listProjectPaneOpen || this.listPicker) cx.stop_propagation();
     if (this.mode === "list" && !this.listProjectPaneOpen && !this.listPicker &&
         this.issueSearchOpen && e.keystroke === "escape") {
       cx.stop_propagation();
@@ -2467,16 +2521,13 @@ export default class Linear extends View {
     }
     if (this.listProjectPaneOpen) {
       if (e.keystroke === "w" && pickerOptions.workspace.length > 1) {
-        cx.stop_propagation();
         this.toggleListPicker("workspace", pickerOptions.workspace, cx);
       } else if (e.keystroke === "shift-p") {
-        cx.stop_propagation();
-        if (this.mode === "list") this.openProjectsView(cx);
+        if (this.mode === "list" || isInitiatives) this.openProjectsView(cx);
         else this.openIssuesView(cx);
       } else if (e.keystroke === "escape" ||
           (e.keystroke === "p" && this.focusedInputs.size === 0 &&
-            (this.mode === "list" || this.mode === "projects"))) {
-        cx.stop_propagation();
+            (this.mode === "list" || this.mode === "projects" || isInitiatives))) {
         this.toggleListProjectPane(cx);
       }
       return;
@@ -2501,9 +2552,14 @@ export default class Linear extends View {
       this.openProjectsView(cx);
       return;
     }
-    if (this.mode === "projects") {
+    if (this.mode === "projects" || isInitiatives) {
+      if (isInitiatives && !this.listPicker && e.keystroke === "shift-p") {
+        this.openProjectsView(cx);
+        return;
+      }
       const pAction = projectListKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length);
       if (!pAction) return;
+      if (isInitiatives && ["move", "detail", "tab", "search", "browser", "group"].includes(pAction.type)) return;
       const options = pickerOptions[this.listPicker] ?? [];
       const pickerIdx = Math.min(this.pickerIdx, options.length - 1);
       const curPIdx = Math.min(Math.max(0, this.projectSelectedIdx), visibleProjectsFlat.length - 1);
@@ -3027,7 +3083,7 @@ export default class Linear extends View {
     const milestoneRows = () => {
       const milestones = cached?.milestones;
       const pick = (id, cx) => {
-        if (list) this.pickListProject(this.project, id ?? "all", false, cx);
+        if (list) this.pickListProject(this.project, id ?? "all", false, cx, this.listProjectId);
         else this.mutateIssue(issue, { projectMilestoneId: id }, id ? "Milestone updated" : "Milestone cleared", cx);
       };
       const rows = [];
@@ -3087,16 +3143,16 @@ export default class Linear extends View {
                   .children(projectRows.map((project) => {
                     const current = list ? project.current : project.id === issue.projectId;
                     const pick = (cx) => {
-                      if (list) this.pickListProject(project.value, "all", project.value !== "all", cx);
+                      if (list) this.pickListProject(project.value, "all", project.id !== "pf-all", cx, project.projectId);
                       else if (!current) {
                         this.mutateIssue(issue, { projectId: project.id, projectMilestoneId: null }, "Project updated", cx, { keepProjectPane: true });
                       }
                     };
-                    const showMilestones = current && target?.projectId && (!list || project.value === this.project);
+                    const showMilestones = current && target?.projectId && (!list || project.projectId === target.projectId || project.value === this.project);
                     return v_flex().flex_none().min_w(0)
                       .child(row(`${prefix}-project-${project.id}`, project.icon ?? "folder",
                         list ? project.label : project.name, current, pick, project.count ? String(project.count) : "")
-                        .when(list, (el) => el.tooltip(project.value === "all"
+                        .when(list, (el) => el.tooltip(project.id === "pf-all"
                           ? "Clear project filter and show Issues"
                           : `Show issues: ${project.label}`)))
                       .when(showMilestones, (el) =>
@@ -4196,18 +4252,20 @@ export default class Linear extends View {
     return wsIssueCount ? "No issues match this filter" : "No open issues";
   }
 
-  renderNavSwitcher(p) {
+  renderNavSwitcher(p, hasInitiatives) {
     const isProjects = this.mode === "projects" || this.mode === "project-detail";
+    const isInitiatives = this.mode === "initiatives";
     const tabBtn = (id, label, active, tooltip, onClick) =>
       h_flex()
         .id(id)
         .relative()
         .h(24)
-        .px(8)
+        .px(hasInitiatives ? 4 : 8)
+        .when(hasInitiatives, (el) => el.flex_none())
         .items_center()
         .rounded(5)
         .cursor_pointer()
-        .text_size(12)
+        .text_size(hasInitiatives ? 10.5 : 12)
         .font_semibold()
         .text_color(active ? p.fg : p.muted)
         .hover((s) => s.bg(p.hover).text_color(p.fg))
@@ -4231,13 +4289,17 @@ export default class Linear extends View {
 
     return h_flex()
       .id("nav-mode")
-      .flex_none()
+      .when(hasInitiatives, (el) => el.min_w(0).flex_wrap())
+      .when(!hasInitiatives, (el) => el.flex_none())
       .items_center()
       .rounded(6)
       .bg(p.raised)
       .p(1)
-      .child(tabBtn("nav-issues", "Issues", !isProjects, "Switch to Issues (Shift+P)", (cx) => this.openIssuesView(cx)))
-      .child(tabBtn("nav-projects", "Projects", isProjects, "Switch to Projects (Shift+P)", (cx) => this.openProjectsView(cx)));
+      .child(tabBtn("nav-issues", "Issues", !isProjects && !isInitiatives, "Switch to Issues (Shift+P)", (cx) => this.openIssuesView(cx)))
+      .child(tabBtn("nav-projects", "Projects", isProjects, "Switch to Projects (Shift+P)", (cx) => this.openProjectsView(cx)))
+      .when(hasInitiatives, (el) => el.child(
+        tabBtn("nav-initiatives", "Initiatives", isInitiatives, "Switch to Initiatives", (cx) => this.openInitiativesView(cx)),
+      ));
   }
 
   renderListGrouping(p, id, options, selected, shortcut, onSelect) {
@@ -4273,7 +4335,7 @@ export default class Linear extends View {
       }));
   }
 
-  renderListHeader(p, bare, workspaceLabel, activeProject, grouping) {
+  renderListHeader(p, bare, workspaceLabel, activeProject, grouping, hasInitiatives) {
     const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
     const overlay = props()?.overlay;
 
@@ -4323,8 +4385,98 @@ export default class Linear extends View {
           .flex_wrap()
           .justify_between()
           .items_center()
-          .child(this.renderNavSwitcher(p))
+          .child(this.renderNavSwitcher(p, hasInitiatives))
           .when(Boolean(grouping), (el) => el.child(grouping)),
+      );
+  }
+
+  renderInitiative(initiative, projectsById, p) {
+    const expanded = this.expandedInitiativeIds.has(initiative.id);
+    const projectIds = [...new Set(initiative.projectIds ?? [])];
+    const projects = projectIds.map((id) => projectsById.get(id)).filter(Boolean);
+    const measured = projects.filter((project) => project.progressAvailable !== false && Number.isFinite(project.progress));
+    const avg = measured.length
+      ? measured.reduce((sum, project) => sum + Math.max(0, Math.min(1, project.progress)), 0) / measured.length
+      : null;
+    const progress = avg === null ? "—" : `${projectProgressPercent(avg)}%`;
+    const status = initiative.status || "Unknown status";
+    const unavailable = projectIds.length - projects.length;
+    return v_flex()
+      .flex_none()
+      .child(
+        v_flex()
+          .id(`initiative-${initiative.id}`)
+          .min_w(0).px(8).py(6).gap(3).rounded(6)
+          .cursor_pointer()
+          .hover((s) => s.bg(p.hover))
+          .accessibility_label(`${expanded ? "Collapse" : "Expand"} ${initiative.name}`)
+          .tooltip(initiative.name)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.focusHandle.focus();
+            if (expanded) this.expandedInitiativeIds.delete(initiative.id);
+            else this.expandedInitiativeIds.add(initiative.id);
+            cx.notify();
+          })
+          .child(
+            h_flex().min_w(0).gap(6).items_center()
+              .child(icon(expanded ? "chevron-down" : "chevron-right", 11, p.muted))
+              .child(div().flex_1().min_w(0).truncate().font_medium().child(initiative.name)),
+          )
+          .child(
+            h_flex().pl(17).min_w(0).flex_wrap().gap(6).justify_between().items_center().text_size(10.5).text_color(p.muted)
+              .child(div().min_w(0).truncate().tooltip(status).child(status))
+              .child(div().min_w(0)
+                .tooltip(`${measured.length} of ${projectIds.length} projects have available progress`)
+                .child(`Avg project progress ${progress}`)),
+          ),
+      )
+      .when(expanded, (el) => el.child(
+        v_flex().pl(17).gap(1)
+          .children(projects.map((project) => {
+            const projectStatus = project.statusName || project.statusType || "Unknown status";
+            return v_flex()
+              .id(`initiative-${initiative.id}-project-${project.id}`)
+              .flex_none().min_w(0).px(8).py(4).gap(2).rounded(5)
+              .cursor_pointer()
+              .hover((s) => s.bg(p.hover))
+              .tooltip(`View issues for ${project.name} · ${projectStatus}`)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.openInitiativeProjectIssues(project, cx);
+              })
+              .child(
+                h_flex().min_w(0).gap(5).items_center()
+                  .child(icon(projectStatusIconName(project.statusType), 11, p.projectStatusColor(project.statusType)))
+                  .child(div().flex_1().min_w(0).truncate().child(project.name)),
+              )
+              .child(div().pl(16).min_w(0).truncate().text_size(10).text_color(p.muted).child(projectStatus));
+          }))
+          .when(unavailable > 0 || !projectIds.length, (group) => group.child(
+            div().px(8).py(4).text_size(10.5).text_color(p.muted)
+              .child(unavailable ? `${unavailable} ${unavailable === 1 ? "project" : "projects"} unavailable` : "No linked projects"),
+          )),
+      ));
+  }
+
+  renderInitiativesList(root, p, bare, { initiatives, allProjects, workspaceLabel, hasProjectFilter, pickerOptions }) {
+    const projectsById = new Map(allProjects.map((project) => [project.id, project]));
+    return root
+      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, null, true))
+      .child(
+        this.listPicker ? this.renderListPicker(pickerOptions.workspace, p) : div()
+          .flex_1().min_h(0).relative()
+          .child(
+            v_flex().id("linear-initiatives-list").absolute().inset_0()
+              .overflow_y_scroll().track_scroll(this.initiativesScroll)
+              .px(10).py(12).gap(3)
+              .children(initiatives.map((initiative) => this.renderInitiative(initiative, projectsById, p))),
+          )
+          .child(Scrollbar.vertical("linear-initiatives-list").absolute().inset_0())
+          .when(this.listProjectPaneOpen, (el) =>
+            el.child(this.renderProjectPane(null, pickerOptions.project, p, pickerOptions.workspace))),
       );
   }
 
@@ -4477,6 +4629,7 @@ export default class Linear extends View {
       listBannerError,
       pickerOptions,
       allProjects,
+      hasInitiatives,
       tabCounts,
       projGroups,
       clampedProjIdx,
@@ -4548,7 +4701,7 @@ export default class Linear extends View {
       : null;
 
     return root
-      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, grouping))
+      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, grouping, hasInitiatives))
       .child(
         v_flex()
           .flex_none()
@@ -5515,6 +5668,9 @@ export default class Linear extends View {
     const activeWorkspace = workspaceOptions.find((option) => option.current);
     const wsLabel = activeWorkspace?.label ?? "";
     const hasWs = effectiveWs !== "all";
+    const initiatives = hasWs ? this.initiativesForWorkspace(effectiveWs) : [];
+    const hasInitiatives = initiatives.length > 0;
+    const allProjects = hasWs ? this.projectsForWorkspace(effectiveWs) : [];
     const wsIssueCount = hasWs ? (activeWorkspace?.count ?? 0) : this.issues.length;
     const wsTruncated = hasWs ? Boolean(this.metas?.[effectiveWs]?.issuesTruncated) : false;
     const wsError = hasWs ? (this.errorsByWs?.[effectiveWs] ?? null) : null;
@@ -5536,6 +5692,17 @@ export default class Linear extends View {
       repoProjects: spaceScope.projects,
     };
     const { projects, ungroupedCount } = projectsForScope(this.issues, this.metas, scope);
+    const exactProject = this.listProjectId
+      ? allProjects.find((project) => project.id === this.listProjectId)
+        ?? { id: this.listProjectId, name: this.project }
+      : null;
+    const exactProjectIssues = exactProject ? this.issues.filter((issue) =>
+      issue.ws === effectiveWs &&
+      issue.projectId === exactProject.id,
+    ) : null;
+    if (exactProject && !projects.some((project) => project.name === exactProject.name)) {
+      projects.push({ id: exactProject.name, name: exactProject.name, count: exactProjectIssues.length });
+    }
 
     const wsLoaded = hasWs
       ? Boolean(this.metas?.[effectiveWs] || wsIssueCount > 0 || this.lastFetchedAt > 0)
@@ -5544,15 +5711,19 @@ export default class Linear extends View {
       this.project === "__none__"
         ? ungroupedCount === 0
         : !projects.some((pr) => pr.name === this.project);
-    const effectiveProject =
+    const effectiveProject = exactProject?.name ?? (
       this.project !== "all" && !this.loading && wsLoaded && projectMissing
         ? "all"
-        : this.project;
+        : this.project);
 
-    const listFilters = { ...scope, project: effectiveProject, milestone: this.milestone };
-    const counts = statusCounts(filterIssues(this.issues, listFilters));
-    const isWorkspaceTotal = effectiveRepoScope === "all" && effectiveProject === "all" && this.milestone === "all";
-    const filtered = filterIssues(this.issues, { ...listFilters, status: this.status, text: this.text });
+    const listFilters = { ...scope, project: exactProject ? "all" : effectiveProject, milestone: this.milestone };
+    const issueCandidates = exactProjectIssues && this.milestone !== "all"
+      ? exactProjectIssues.filter((issue) => issue.milestoneId === this.milestone)
+      : exactProjectIssues ?? this.issues;
+    const counts = statusCounts(filterIssues(issueCandidates, listFilters));
+    const hasProjectFilter = Boolean(exactProject) || effectiveProject !== "all";
+    const isWorkspaceTotal = effectiveRepoScope === "all" && !hasProjectFilter && this.milestone === "all";
+    const filtered = filterIssues(issueCandidates, { ...listFilters, status: this.status, text: this.text });
     const groups = groupIssues(filtered, this.groupBy);
 
     // Bounded pagination: render at most ISSUE_PAGE_SIZE issue rows per frame (plus headers).
@@ -5594,7 +5765,6 @@ export default class Linear extends View {
     );
 
     // Projects list data (computed for keyboard nav & projects mode)
-    const allProjects = hasWs ? this.projectsForWorkspace(effectiveWs) : [];
     const tabCounts = projectTabCounts(allProjects);
     const filteredProjects = filterProjects(allProjects, {
       tab: this.projectTab,
@@ -5624,9 +5794,19 @@ export default class Linear extends View {
       project: projectPickerOptions(projects, ungroupedCount,
         projects.reduce((total, project) => total + project.count, ungroupedCount), effectiveWs, effectiveProject),
     };
+    // A real project can share a name with a special filter or another project.
+    if (exactProject) {
+      for (const option of pickerOptions.project) {
+        option.current = option.id.startsWith("pf-item-") && option.value === exactProject.name;
+        if (option.current) {
+          option.projectId = exactProject.id;
+          option.count = exactProjectIssues.length;
+        }
+      }
+    }
     const activeProject = pickerOptions.project.find((option) => option.current);
-    const projectName = activeProject?.label ?? effectiveProject;
-    const milestoneTarget = this.milestone !== "all" && effectiveProject !== "all" ? this.listMilestoneTarget() : null;
+    const projectName = exactProject?.name ?? activeProject?.label ?? effectiveProject;
+    const milestoneTarget = this.milestone !== "all" && hasProjectFilter ? this.listMilestoneTarget() : null;
     const milestoneName = milestoneTarget
       ? this.projectMilestones.get(`${milestoneTarget.ws}:${milestoneTarget.projectId}`)?.milestones
           ?.find((entry) => entry.id === this.milestone)?.name
@@ -5668,16 +5848,22 @@ export default class Linear extends View {
           .tooltip(`${workspaceName}${workspaceOptions.length > 1 ? " · Switch workspace (W)" : ""}`)
           .child(wsLabel)
       : null;
+    if (this.mode === "initiatives" && hasInitiatives) {
+      return this.renderInitiativesList(root, p, bare, {
+        initiatives, allProjects, workspaceLabel, hasProjectFilter, pickerOptions,
+      });
+    }
     if (this.mode === "projects") {
       return this.renderProjectsList(root, p, bare, {
         effectiveWs,
         workspaceLabel,
-        hasProjectFilter: effectiveProject !== "all",
+        hasProjectFilter,
         hasWs,
         wsError,
         listBannerError,
         pickerOptions,
         allProjects,
+        hasInitiatives,
         tabCounts,
         projGroups,
         clampedProjIdx,
@@ -5757,9 +5943,9 @@ export default class Linear extends View {
         .child(icon("search", 12.5, issueSearchActive ? p.accent : p.muted));
 
     return root
-      .child(this.renderListHeader(p, bare, workspaceLabel, effectiveProject !== "all", this.renderListGrouping(
+      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, this.renderListGrouping(
         p, "group", GROUP_MODES, this.groupBy, "g to cycle", (id, _e, cx) => this.setGroupBy(id, cx),
-      )))
+      ), hasInitiatives))
       .child(
         v_flex()
           .flex_none()
@@ -5794,7 +5980,7 @@ export default class Linear extends View {
                 }),
               ),
           )
-          .when(effectiveProject !== "all", (el) =>
+          .when(hasProjectFilter, (el) =>
             el.child(
               h_flex()
                 .items_center()
@@ -5980,7 +6166,7 @@ export default class Linear extends View {
                     .when(
                       wsIssueCount > 0 &&
                         (this.status !== "all" ||
-                          effectiveProject !== "all" ||
+                          hasProjectFilter ||
                           this.milestone !== "all" ||
                           Boolean(this.text.trim()) ||
                           effectiveRepoScope === "space"),

@@ -3299,3 +3299,116 @@ test("Project Detail: opens from row & Issue Detail meta, loads detail, edits st
   clickNode(inst.render(cx), "proj-tab-all", cx);
   assert.ok(collectText(inst.render(cx)).includes("No projects"));
 });
+
+test("Initiatives show only with data, keep the toolbar and drill down to matching issues", async () => {
+  const mutations = [];
+  const { inst, cx, render, click, key } = await mountProjectDetail(({ query }, fx) => {
+    if (query.startsWith("mutation")) mutations.push(query);
+    if (query.includes("WorkspaceMeta")) {
+      fx.projects[0].progress = 0.8;
+      fx.projects[1].progress = 0.2;
+    }
+  });
+  const node = (id) => findById(render(), id);
+  assert.equal(node("nav-initiatives"), null);
+  inst.metas.personal.initiatives = [
+    { id: "one", name: "Launch", status: "Active", projectIds: ["pr-core", "pr-empty-pers", "missing"] },
+    { id: "empty", name: "Idea", status: "Planned", projectIds: [] },
+  ];
+  click("nav-projects");
+  click("nav-initiatives");
+  for (const id of ["btn-new", "btn-board", "btn-project", "btn-refresh"]) assert.ok(node(id), id);
+  assert.match(collectText(node("initiative-one")).join(" "), /50%/);
+  assert.equal(node("initiative-one-project-pr-core"), null);
+  click("initiative-empty");
+  assert.match(collectText(render()).join(" "), /No linked projects/);
+  click("initiative-one");
+  assert.match(collectText(render()).join(" "), /1 project unavailable/);
+  key("enter");
+  assert.equal(inst.mode, "initiatives");
+  key("p");
+  assert.ok(node("list-project-pane"));
+  key("escape");
+  key("n");
+  assert.equal(inst.mode, "create");
+  key("escape");
+  assert.equal(inst.mode, "initiatives");
+  inst.status = "backlog";
+  inst.searchInput.set_value("not a match");
+  inst.searchInput.emit("change", null, cx);
+  click("initiative-one-project-pr-core");
+  assert.equal(inst.mode, "list");
+  assert.equal(inst.status, "all");
+  assert.equal(inst.project, "Core");
+  assert.match(collectText(render()).join(" "), /APP-101/);
+  click("nav-initiatives");
+  key("w");
+  key("down");
+  key("enter");
+  assert.equal(inst.ws, "work");
+  assert.equal(node("nav-initiatives"), null);
+  assert.equal(inst.mode, "projects");
+  assert.deepEqual(mutations, []);
+});
+
+test("Initiative project identity survives a milestone, a peer and a remount with duplicate names", async () => {
+  const { inst, render, click, key } = await mountProjectDetail(({ query }, fx) => {
+    if (query.includes("ProjectMilestones")) return milestoneResponse([{ id: "phase-1", name: "Phase 1" }]);
+    if (query.includes("WorkspaceMeta") && fx.projects.length === 2) {
+      fx.projects[0].progress = 0.6;
+      fx.projects.push({ ...fx.projects[0], id: "other-core", progress: null });
+      fx.issues.push(
+        { ...fx.issues[0], id: "sibling", identifier: "APP-900", project: { id: "other-core", name: "Core" } },
+        { ...fx.issues[0], id: "another", identifier: "APP-901", projectMilestone: null },
+      );
+    }
+    if (query.includes("WorkspaceInitiatives")) return {
+      ok: true, text: async () => JSON.stringify({ data: { initiatives: { nodes: [{
+        id: "launch", name: "Launch", status: "Active", projects: { nodes: [{ id: "pr-core" }, { id: "other-core" }] },
+      }] } } }),
+    };
+  });
+  const { inst: peer } = mountView(Linear);
+  await flushTasks(activeHarness);
+  click("nav-initiatives");
+  assert.match(collectText(render()).join(" "), /60%/);
+  click("initiative-launch");
+  click("initiative-launch-project-pr-core");
+  assert.match(collectText(render()).join(" "), /APP-901/);
+  assert.doesNotMatch(collectText(render()).join(" "), /APP-900/);
+  key("p");
+  await flushTasks(activeHarness);
+  click("list-milestone-phase-1");
+  assert.equal(peer.listProjectId, "pr-core");
+  assert.equal(peer.milestone, "phase-1");
+  assert.doesNotMatch(collectText(render()).join(" "), /APP-90[01]/);
+  inst.close();
+  peer.close();
+  const { inst: restored, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  assert.equal(restored.listProjectId, "pr-core");
+  assert.match(collectText(restored.render(cx)).join(" "), /APP-101/);
+  assert.doesNotMatch(collectText(restored.render(cx)).join(" "), /APP-90[01]/);
+  restored.validateListMilestone({ milestones: [] });
+  assert.equal(restored.listProjectId, "pr-core");
+  assert.equal(restored.milestone, "all");
+  const meta = restored.metas.personal;
+  meta.allProjects = meta.allProjects.filter((project) => project.id !== "pr-core");
+  assert.match(collectText(restored.render(cx)).join(" "), /APP-901/);
+  assert.doesNotMatch(collectText(restored.render(cx)).join(" "), /APP-900/);
+  for (const name of ["all", "__none__"]) {
+    restored.setProjectFilter(name, "phase-1", "pr-core");
+    assert.equal(restored.listMilestoneTarget().projectId, "pr-core");
+    assert.equal(restored.milestone, "phase-1");
+    assert.ok(findById(restored.render(cx), "project-filter-clear"));
+    restored.toggleListProjectPane(cx);
+    await flushTasks(activeHarness);
+    assert.equal(findAll(restored.render(cx), (el) => el._id === "list-milestone-phase-1").length, 1);
+    clickNode(restored.render(cx), "list-project-pf-item-personal-" + name, cx);
+    assert.equal(restored.listProjectId, "pr-core");
+    clickNode(restored.render(cx), "list-milestone-phase-1", cx);
+    assert.doesNotMatch(collectText(restored.render(cx)).join(" "), /APP-90[01]/);
+  }
+  restored.selectWorkspace("work", cx);
+  assert.equal(restored.listProjectId, null);
+});

@@ -454,6 +454,7 @@ export function normalizeProjectNode(p) {
     color: p.color ?? null,
     description: p.description ?? "",
     progress,
+    progressAvailable: Number.isFinite(p.progress),
     startDate: p.startDate ?? null,
     targetDate: p.targetDate ?? null,
     completedAt: p.completedAt ?? null,
@@ -667,6 +668,70 @@ export async function graphqlRequest(
   return json;
 }
 
+const INITIATIVES_QUERY = `query WorkspaceInitiatives($after: String) {
+  initiatives(first: 25, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id name status
+      projects(first: 25) { pageInfo { hasNextPage endCursor } nodes { id } }
+    }
+  }
+}`;
+
+const INITIATIVE_PROJECTS_QUERY = `query InitiativeProjects($id: String!, $after: String!) {
+  initiative(id: $id) {
+    projects(first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { id } }
+  }
+}`;
+
+function cleanInitiatives(rows) {
+  const result = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (typeof row?.id !== "string" || !row.id || typeof row.name !== "string" || !row.name.trim()) continue;
+    const ids = Array.isArray(row.projectIds) ? row.projectIds : [];
+    result.set(row.id, {
+      id: row.id,
+      name: row.name.trim(),
+      status: typeof row.status === "string" ? row.status : "",
+      projectIds: [...new Set(ids.filter((id) => typeof id === "string" && id))],
+    });
+  }
+  return [...result.values()];
+}
+
+// Keep this query separate so lack of initiative access cannot break issue or project refresh.
+export async function fetchInitiatives(apiKey, fetchImpl = fetch, scheduleTimeout = null) {
+  const deadline = Date.now() + 5000;
+  const load = async (query, variables) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("Initiative refresh timed out");
+    return graphqlRequest(apiKey, query, variables, fetchImpl, remaining, scheduleTimeout);
+  };
+  const collect = async (first, next) => {
+    const nodes = [];
+    const seen = new Set();
+    let page = first;
+    while (true) {
+      if (!Array.isArray(page?.nodes)) throw new Error("Invalid initiative page");
+      nodes.push(...page.nodes);
+      if (!page.pageInfo?.hasNextPage) return nodes;
+      const cursor = page.pageInfo.endCursor;
+      if (!cursor || seen.has(cursor) || seen.size >= MAX_PAGES - 1) throw new Error("Incomplete initiative data");
+      seen.add(cursor);
+      page = await next(cursor);
+    }
+  };
+  const getPage = async (after) => (await load(INITIATIVES_QUERY, { after })).data?.initiatives;
+  const rows = await collect(await getPage(null), getPage);
+  const result = [];
+  for (const row of rows) {
+    const projects = await collect(row.projects, async (after) =>
+      (await load(INITIATIVE_PROJECTS_QUERY, { id: row.id, after })).data?.initiative?.projects);
+    result.push({ ...row, projectIds: projects.map((project) => project?.id) });
+  }
+  return cleanInitiatives(result);
+}
+
 export async function fetchWorkspaceBundle(
   apiKey,
   wsKey,
@@ -750,7 +815,9 @@ export async function fetchWorkspaceBundle(
     }
   })();
 
-  const [meta, { pages, truncated }] = await Promise.all([metaLoader, issuesLoader]);
+  const initiatives = fetchInitiatives(apiKey, fetchImpl, scheduleTimeout).catch(() => []);
+  const [meta, { pages, truncated }, initiativeRows] = await Promise.all([metaLoader, issuesLoader, initiatives]);
+  meta.initiatives = initiativeRows;
   meta.issuesTruncated = truncated;
   const byIssueId = new Map();
   for (const json of pages) {
@@ -1045,6 +1112,7 @@ export function serializeCache({ metas = {}, issues = [], savedAt = Date.now() }
       viewerId: m.viewerId,
       viewerName: m.viewerName,
       teams: Array.isArray(m.teams) ? m.teams : [],
+      initiatives: cleanInitiatives(m.initiatives),
       projects: Array.isArray(m.projects) ? m.projects.map(stripProjectForCache) : [],
       allProjects: Array.isArray(m.allProjects)
         ? m.allProjects.map(stripProjectForCache)
@@ -1094,6 +1162,7 @@ export function hydrateCache(raw) {
         viewerId: m.viewerId ?? null,
         viewerName: typeof m.viewerName === "string" ? m.viewerName : "",
         teams: Array.isArray(m.teams) ? m.teams.filter((t) => Boolean(t && typeof t === "object")) : [],
+        initiatives: cleanInitiatives(m.initiatives),
         projects: safeProjects,
         allProjects: Array.isArray(m.allProjects)
           ? m.allProjects.map(hydrateCachedProject).filter(Boolean)

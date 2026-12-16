@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.0 — 2026-12-16
+
+- Workspaces with visible initiatives now show an Initiatives tab beside Issues and Projects. Expand an initiative to see average project progress and project statuses. Select a project to see its open issues.
+
 ## 0.7.0 â€” 2026-12-16
 
 - Issues and Projects keep New issue, Board, Folder and Refresh in the same positions.
