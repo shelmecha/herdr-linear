@@ -209,6 +209,20 @@ function getBus() {
   return b;
 }
 
+// A hot reload can release a retired view's native handles before close runs.
+function retireReleasedDrawer(bus, listener, error, sender) {
+  if (!listener || !String(error?.message ?? error).includes("this scroll handle has been released")) throw error;
+  const stale = [...bus.instances.keys()].find((peer) => peer.busListener === listener);
+  if (!stale || stale === sender) throw error;
+  if (stale === bus.owner) {
+    bus.owner = bus.instances.has(sender) ? sender : null;
+    bus.actions = bus.instances.get(sender) ?? null;
+  }
+  stale.alive = false;
+  bus.listeners.delete(listener);
+  bus.instances.delete(stale);
+}
+
 function readStorage(key) {
   if (checking() || typeof localStorage === "undefined") return null;
   try {
@@ -866,10 +880,23 @@ export default class Linear extends View {
       peer.lastAttemptAt = this.lastAttemptAt;
       peer.error = this.error;
       peer.errorsByWs = { ...this.errorsByWs };
-      const resolvedPeerWs = resolveActiveWorkspace(peer.ws, wsKeys);
-      if (wsKeys.length === 0) {
-        if (peer.ws !== this.ws) {
-          peer.ws = this.ws;
+      try {
+        const resolvedPeerWs = resolveActiveWorkspace(peer.ws, wsKeys);
+        if (wsKeys.length === 0) {
+          if (peer.ws !== this.ws) {
+            peer.ws = this.ws;
+            peer.setProjectFilter("all");
+            peer.selectedIdx = 0;
+            peer.projectSelectedIdx = 0;
+            peer.projectHoverId = null;
+            peer.closeListPickers();
+            peer.listScroll?.scroll_to_item?.(0);
+            peer.projectsScroll?.scroll_to_item?.(0);
+          }
+          peer.exitMismatchedDetail?.(null);
+          peer.exitMismatchedProjectDetail?.(null);
+        } else if (resolvedPeerWs && resolvedPeerWs !== peer.ws) {
+          peer.ws = resolvedPeerWs;
           peer.setProjectFilter("all");
           peer.selectedIdx = 0;
           peer.projectSelectedIdx = 0;
@@ -877,23 +904,15 @@ export default class Linear extends View {
           peer.closeListPickers();
           peer.listScroll?.scroll_to_item?.(0);
           peer.projectsScroll?.scroll_to_item?.(0);
+          peer.exitMismatchedDetail?.(resolvedPeerWs);
+          peer.exitMismatchedProjectDetail?.(resolvedPeerWs);
+          if (peer.mode === "create" && peer.creatingSeq !== peer.createSessionSeq) {
+            peer.applyCreateWorkspaceDefaults?.(resolvedPeerWs);
+          }
         }
-        peer.exitMismatchedDetail?.(null);
-        peer.exitMismatchedProjectDetail?.(null);
-      } else if (resolvedPeerWs && resolvedPeerWs !== peer.ws) {
-        peer.ws = resolvedPeerWs;
-        peer.setProjectFilter("all");
-        peer.selectedIdx = 0;
-        peer.projectSelectedIdx = 0;
-        peer.projectHoverId = null;
-        peer.closeListPickers();
-        peer.listScroll?.scroll_to_item?.(0);
-        peer.projectsScroll?.scroll_to_item?.(0);
-        peer.exitMismatchedDetail?.(resolvedPeerWs);
-        peer.exitMismatchedProjectDetail?.(resolvedPeerWs);
-        if (peer.mode === "create" && peer.creatingSeq !== peer.createSessionSeq) {
-          peer.applyCreateWorkspaceDefaults?.(resolvedPeerWs);
-        }
+      } catch (error) {
+        retireReleasedDrawer(bus, peer.busListener, error, this);
+        continue;
       }
       const peerBump = ++peer.mutationSeq;
       for (const item of peer.issues) peer.issueTouchSeq.set(item.id, peerBump);
@@ -980,7 +999,12 @@ export default class Linear extends View {
     bus.errorsByWs = { ...(this.errorsByWs ?? {}) };
     bus.ready = Boolean(this.alive && (this.lastFetchedAt > 0 || this.issues.length > 0));
     for (const fn of bus.listeners) {
-      if (fn !== this.busListener) fn();
+      if (fn === this.busListener) continue;
+      try {
+        fn();
+      } catch (error) {
+        retireReleasedDrawer(bus, fn, error, this);
+      }
     }
   }
 
@@ -4399,6 +4423,9 @@ export default class Linear extends View {
       ? measured.reduce((sum, project) => sum + Math.max(0, Math.min(1, project.progress)), 0) / measured.length
       : null;
     const progress = avg === null ? "—" : `${projectProgressPercent(avg)}%`;
+    const trackWidth = 32;
+    const fillWidth = avg === null ? 0 : Math.round(trackWidth * avg);
+    const progressLabel = `Average project progress: ${avg === null ? "unavailable" : progress} (${measured.length} of ${projectIds.length} projects measured)`;
     const status = initiative.status || "Unknown status";
     const unavailable = projectIds.length - projects.length;
     return v_flex()
@@ -4425,11 +4452,21 @@ export default class Linear extends View {
               .child(div().flex_1().min_w(0).truncate().font_medium().child(initiative.name)),
           )
           .child(
-            h_flex().pl(17).min_w(0).flex_wrap().gap(6).justify_between().items_center().text_size(10.5).text_color(p.muted)
-              .child(div().min_w(0).truncate().tooltip(status).child(status))
-              .child(div().min_w(0)
-                .tooltip(`${measured.length} of ${projectIds.length} projects have available progress`)
-                .child(`Avg project progress ${progress}`)),
+            h_flex().pl(17).min_w(0).gap(6).items_center().text_size(10.5).text_color(p.muted)
+              .child(div().flex_1().min_w(0).truncate().tooltip(status).child(status))
+              .child(
+                h_flex().id(`initiative-${initiative.id}-progress`).flex_none().items_center().gap(5)
+                  .tooltip(progressLabel).accessibility_label(progressLabel)
+                  .when(avg !== null, (el) => el.child(
+                    h_flex().id(`initiative-${initiative.id}-track`)
+                      .w(trackWidth).h(4).rounded(2).bg(p.border).overflow_hidden()
+                      .when(fillWidth > 0, (track) => track.child(
+                        div().id(`initiative-${initiative.id}-fill`)
+                          .w(fillWidth).h_full().rounded(2).bg(p.accent),
+                      )),
+                  ))
+                  .child(div().w(26).text_right().text_size(10).child(progress)),
+              ),
           ),
       )
       .when(expanded, (el) => el.child(

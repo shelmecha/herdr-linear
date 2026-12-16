@@ -188,7 +188,7 @@ function makeEl(tag, extra = {}) {
         };
       }
       if (["flex_wrap", "flex_none", "justify_between", "ml_auto", "w_full", "font_semibold", "px", "pt", "h", "gap", "text_size",
-        "flex_shrink", "min_w", "max_w", "overflow_y_scroll", "truncate", "size"].includes(prop)) {
+        "w", "flex_shrink", "min_w", "max_w", "overflow_y_scroll", "truncate", "size"].includes(prop)) {
         return (value = true) => {
           (target._layout ??= {})[prop] = value;
           return proxy;
@@ -3412,3 +3412,67 @@ test("Initiative project identity survives a milestone, a peer and a remount wit
   restored.selectWorkspace("work", cx);
   assert.equal(restored.listProjectId, null);
 });
+
+test("Initiative progress distinguishes missing data from zero, partial and complete averages", async () => {
+  const { inst, click, render } = await mountProjectDetail();
+  const meta = inst.metas.personal;
+  meta.initiatives = [{ id: "sample", name: "Launch", status: "Active", projectIds: ["pr-core"] }];
+  const project = meta.allProjects.find((row) => row.id === "pr-core");
+  click("nav-initiatives");
+  const node = (suffix) => findById(render(), "initiative-sample-" + suffix);
+  assert.equal(node("fill"), null);
+  assert.doesNotMatch(collectText(render()).join(" "), /Avg project progress|0%/i);
+  project.progressAvailable = true;
+  project.progress = 0;
+  assert.ok(node("track"));
+  assert.equal(node("fill")?._layout.w ?? 0, 0);
+  assert.match(collectText(node("progress")).join(" "), /0%/);
+  const width = node("track")._layout.w;
+  assert.ok(width > 0);
+  for (const value of [0.5, 1]) {
+    project.progress = value;
+    assert.equal(node("fill")._layout.w, Math.round(width * value));
+    assert.ok(collectText(node("progress")).includes(value * 100 + "%"));
+    assert.doesNotMatch(collectText(render()).join(" "), /avg project progress|average project progress/i);
+  }
+});
+
+test("a released scroll handle from a retired view cannot interrupt the next drawer", async () => {
+  const { inst } = await mountProjectDetail();
+  const bus = globalThis[BUS_SYM];
+  const retired = { alive: true, busListener() { throw new Error("this scroll handle has been released"); } };
+  bus.instances.set(retired, {});
+  bus.listeners.add(retired.busListener);
+  let received = false;
+  bus.listeners.add(() => { received = true; });
+  inst.publishBus({ claim: true });
+  assert.equal(received, true);
+  assert.equal(bus.instances.has(retired), false);
+  assert.equal(bus.listeners.has(retired.busListener), false);
+  assert.equal(bus.owner, inst);
+  const unrelated = () => { throw new Error("unexpected error"); };
+  bus.listeners.add(unrelated);
+  assert.throws(() => inst.publishBus(), /unexpected error/);
+  bus.listeners.delete(unrelated);
+});
+
+for (const retiredOwner of [false, true]) {
+  test(`refresh retires a released drawer on workspace removal (retired owner: ${retiredOwner})`, async () => {
+    const { inst: old } = await mountProjectDetail();
+    const { inst } = mountView(Linear);
+    await flushTasks(activeHarness);
+    const bus = globalThis[BUS_SYM];
+    assert.ok(bus.instances.has(old));
+    if (retiredOwner) old.publishBus({ claim: true });
+    assert.equal(bus.owner, retiredOwner ? old : inst);
+    old.listScroll.scroll_to_item = () => { throw new Error("this scroll handle has been released"); };
+    inst.workspaceKeys.delete("personal");
+    delete inst.metas.personal;
+    inst.issues = inst.issues.filter((issue) => issue.ws === "work");
+    inst.syncPeersFromRefresh();
+    assert.equal(bus.instances.has(old), false);
+    assert.equal(bus.listeners.has(old.busListener), false);
+    assert.equal(bus.owner, inst);
+    assert.equal(bus.actions, bus.instances.get(inst));
+  });
+}
