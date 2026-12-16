@@ -1065,6 +1065,8 @@ const PROJECT_LIST_ACTIONS = new Map([
   ["enter", "detail"],
   ["escape", "escape"],
   ["/", "search"],
+  ["n", "create"],
+  ["b", "board"],
   ["r", "refresh"],
   ["o", "browser"],
   ["g", "group"],
@@ -1245,6 +1247,7 @@ export function projectListKeyAction(key, picker = null, workspaceCount = 0) {
     if (key === "escape") return { type: "close-picker" };
     if (MOVE_KEYS.has(key)) return { type: "move-picker", delta: MOVE_KEYS.get(key) };
   }
+  if (key === "p") return { type: "toggle-project" };
   if (key === "w" && workspaceCount > 1) return { type: "toggle-picker", picker: "workspace" };
   if (picker) return null;
   if (MOVE_KEYS.has(key)) return { type: "move", delta: MOVE_KEYS.get(key) };

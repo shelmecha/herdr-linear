@@ -392,6 +392,7 @@ export default class Linear extends View {
     this.createPicker = null; // null | "state" | "priority" | "project"
     this.creatingSeq = null;
     this.createSessionSeq = 0;
+    this.createReturnMode = "list";
 
     this.generation = 0;
     this.mutationSeq = 0;
@@ -1332,7 +1333,7 @@ export default class Linear extends View {
 
   syncProjectMilestones(cx, reopen = false) {
     if (checking()) return;
-    const list = this.mode === "list";
+    const list = this.mode === "list" || this.mode === "projects";
     const needsMilestones = list
       ? this.listProjectPaneOpen || this.milestone !== "all"
       : this.mode === "detail" && this.detailPicker === "project";
@@ -1368,7 +1369,7 @@ export default class Linear extends View {
       }
       if (!this.alive || this.milestoneRequest !== request) return;
       this.milestoneRequest = null;
-      if (this.mode !== (list ? "list" : "detail")) return;
+      if (list ? !["list", "projects"].includes(this.mode) : this.mode !== "detail") return;
       const current = list ? this.listMilestoneTarget() : this.currentDetailIssue();
       if (!current || current.id !== issueId || current.ws !== target.ws || current.projectId !== projectId) return;
       this.projectMilestones.set(key, { ...result, fetchedAt: Date.now() });
@@ -1423,6 +1424,7 @@ export default class Linear extends View {
 
   openProjectsView(cx) {
     this.closeListPickers();
+    this.issueSearchNeedsFocus = false;
     this.clearInputFocus();
     this.error = null;
     this.mode = "projects";
@@ -1758,6 +1760,8 @@ export default class Linear extends View {
 
   openCreateForm(cx, preset = null) {
     this.closeListPickers();
+    this.issueSearchNeedsFocus = false;
+    if (this.mode !== "create") this.createReturnMode = this.mode === "projects" ? "projects" : "list";
     this.createSessionSeq++;
     const wsOrder = this.knownWorkspaceKeys();
     const defaultWs = preset?.ws ?? resolveActiveWorkspace(this.ws, wsOrder) ?? "personal";
@@ -1783,6 +1787,16 @@ export default class Linear extends View {
     this.clearInputFocus();
     this.mode = "create";
     this.hoverRowId = null;
+    cx.notify();
+  }
+
+  cancelCreateForm(cx) {
+    this.createSessionSeq++;
+    this.clearInputFocus();
+    this.createPicker = null;
+    this.error = null;
+    this.mode = this.createReturnMode;
+    this.createReturnMode = "list";
     cx.notify();
   }
 
@@ -2398,6 +2412,8 @@ export default class Linear extends View {
     const open = !this.listProjectPaneOpen;
     this.closeListPickers();
     this.hoverRowId = null;
+    this.projectHoverId = null;
+    this.issueSearchNeedsFocus = false;
     this.clearInputFocus();
     this.focusHandle.focus();
     this.listProjectPaneOpen = open;
@@ -2409,6 +2425,7 @@ export default class Linear extends View {
   }
 
   pickListProject(project, milestone, keepOpen, cx) {
+    if (this.mode === "projects") this.openIssuesView(cx);
     this.setProjectFilter(project, milestone);
     this.listProjectPaneOpen = keepOpen;
     this.resetListSelection();
@@ -2448,8 +2465,17 @@ export default class Linear extends View {
       this.closeIssueSearch(cx);
       return;
     }
-    if (this.mode === "list" && this.listProjectPaneOpen) {
-      if (e.keystroke === "escape" || e.keystroke === "p") {
+    if (this.listProjectPaneOpen) {
+      if (e.keystroke === "w" && pickerOptions.workspace.length > 1) {
+        cx.stop_propagation();
+        this.toggleListPicker("workspace", pickerOptions.workspace, cx);
+      } else if (e.keystroke === "shift-p") {
+        cx.stop_propagation();
+        if (this.mode === "list") this.openProjectsView(cx);
+        else this.openIssuesView(cx);
+      } else if (e.keystroke === "escape" ||
+          (e.keystroke === "p" && this.focusedInputs.size === 0 &&
+            (this.mode === "list" || this.mode === "projects"))) {
         cx.stop_propagation();
         this.toggleListProjectPane(cx);
       }
@@ -2483,6 +2509,9 @@ export default class Linear extends View {
       const curPIdx = Math.min(Math.max(0, this.projectSelectedIdx), visibleProjectsFlat.length - 1);
       const project = visibleProjectsFlat[curPIdx]?.project;
       switch (pAction.type) {
+        case "toggle-project":
+          this.toggleListProjectPane(cx);
+          break;
         case "toggle-picker":
           this.toggleListPicker(pAction.picker, pickerOptions[pAction.picker], cx);
           break;
@@ -2519,6 +2548,12 @@ export default class Linear extends View {
         case "search":
           cx.stop_propagation();
           this.projectSearchInput.focus();
+          break;
+        case "create":
+          this.openCreateForm(cx);
+          break;
+        case "board":
+          this.openBoard();
           break;
         case "refresh":
           this.refresh(cx);
@@ -2563,7 +2598,8 @@ export default class Linear extends View {
       } else if (this.mode !== "list") {
         let nextMode = "list";
         if (this.mode === "create") {
-          this.createSessionSeq++;
+          this.cancelCreateForm(cx);
+          return;
         } else if (this.mode === "detail") {
           this.detailReqSeq++;
           this.detailLoading = false;
@@ -2953,7 +2989,7 @@ export default class Linear extends View {
       );
   }
 
-  renderProjectPane(issue, projects, p) {
+  renderProjectPane(issue, projects, p, workspaces = []) {
     const list = !issue;
     const prefix = list ? "list" : "detail";
     const scrollId = `${prefix}-project-scroll`;
@@ -2963,6 +2999,10 @@ export default class Linear extends View {
     const loading = key && this.milestoneRequest?.key === key && this.milestoneRequest.issueId === issue?.id;
     const busy = !list && this.busyIssueIds.has(issue.id);
     const selectedMilestone = list ? this.milestone : issue.milestoneId;
+    const projectSection = list
+      ? div().flex_none().min_w(0).px(6).pt(8).pb(3).truncate().text_size(10.5).font_medium()
+          .text_color(p.muted).tooltip("Filter the Issues list by project").child("Projects")
+      : null;
     const stopMouseDown = (_e, cx) => cx.stop_propagation();
     const close = (cx) => {
       if (list) this.listProjectPaneOpen = false;
@@ -3013,7 +3053,7 @@ export default class Linear extends View {
       : projects;
     return h_flex().absolute().inset_0()
       .child(
-        div().id(`${prefix}-project-catcher`).h_full().flex_1().min_w(56)
+        div().id(`${prefix}-project-catcher`).h_full().flex_1().min_w(list ? 12 : 56)
           .on_mouse_down("left", stopMouseDown)
           .on_click((_e, cx) => { cx.stop_propagation(); close(cx); }),
       )
@@ -3024,13 +3064,23 @@ export default class Linear extends View {
           .on_click((_e, cx) => cx.stop_propagation())
           .child(
             h_flex().h(26).flex_none().mx(12).mt(12).items_center().justify_between()
-              .child(div().text_size(11).font_medium().text_color(p.muted).child("Project"))
-              .child(this.headerIconBtn(`${prefix}-project-close`, icon("x", 11, p.muted), "Close project pane", close, p).bg(p.raised)),
+              .child(div().min_w(0).truncate().text_size(11).font_medium().text_color(p.muted)
+                .child(list ? "Workspaces" : "Project"))
+              .child(this.headerIconBtn(`${prefix}-project-close`, icon("x", 11, p.muted),
+                list ? "Close navigation (Esc)" : "Close project pane", close, p).bg(p.raised)),
           )
           .child(
             div().flex_1().min_h(0).relative()
               .child(
                 v_flex().id(scrollId).absolute().inset_0().overflow_y_scroll().track_scroll(this.projectScroll).p(6)
+                  .when(list, (el) => el
+                    .children(workspaces.map((workspace) =>
+                      row(`list-${workspace.id}`, workspace.icon, workspace.label, workspace.current, (cx) => {
+                        if (workspace.current) close(cx);
+                        else this.selectWorkspace(workspace.value, cx);
+                      }).tooltip(workspace.current ? `${workspace.label} · Current workspace` : `Switch to ${workspace.label}`),
+                    ))
+                    .child(projectSection))
                   .when(!list, (el) => el.child(row("detail-project-clear", "x", "No project", !issue.projectId, (cx) => {
                     this.mutateIssue(issue, { projectId: null, projectMilestoneId: null }, "Project cleared", cx);
                   })))
@@ -3045,47 +3095,15 @@ export default class Linear extends View {
                     const showMilestones = current && target?.projectId && (!list || project.value === this.project);
                     return v_flex().flex_none().min_w(0)
                       .child(row(`${prefix}-project-${project.id}`, project.icon ?? "folder",
-                        list ? project.label : project.name, current, pick, project.count ? String(project.count) : ""))
+                        list ? project.label : project.name, current, pick, project.count ? String(project.count) : "")
+                        .when(list, (el) => el.tooltip(project.value === "all"
+                          ? "Clear project filter and show Issues"
+                          : `Show issues: ${project.label}`)))
                       .when(showMilestones, (el) =>
                         el.child(v_flex().min_w(0).pl(18).children(milestoneRows())));
                   })),
               )
               .child(Scrollbar.vertical(scrollId).absolute().inset_0()),
-          )
-          .when(list, (el) =>
-            el.child(
-              div()
-                .flex_none()
-                .p(6)
-                .border_t(1)
-                .border_color(p.border)
-                .child(
-                  h_flex()
-                    .id("list-project-open-view")
-                    .h(26)
-                    .px(7)
-                    .gap(5)
-                    .items_center()
-                    .justify_between()
-                    .rounded(5)
-                    .cursor_pointer()
-                    .text_size(10.5)
-                    .text_color(p.muted)
-                    .hover((s) => s.bg(p.hover).text_color(p.fg))
-                    .on_mouse_down("left", stopMouseDown)
-                    .on_click((_e, cx) => {
-                      cx.stop_propagation();
-                      this.openProjectsView(cx);
-                    })
-                    .child(
-                      h_flex()
-                        .gap(5)
-                        .items_center()
-                        .child(icon("cube", 11, p.accent))
-                        .child("Manage projects →"),
-                    ),
-                ),
-            ),
           ),
       );
   }
@@ -3722,13 +3740,7 @@ export default class Linear extends View {
               "create-back",
               icon("back", 13.5, p.muted),
               "Cancel (Esc)",
-              (cx) => {
-                this.createSessionSeq++;
-                this.clearInputFocus();
-                this.error = null;
-                this.mode = "list";
-                cx.notify();
-              },
+              (cx) => this.cancelCreateForm(cx),
               p,
             ),
           )
@@ -4261,7 +4273,7 @@ export default class Linear extends View {
       }));
   }
 
-  renderListHeader(p, bare, workspaceLabel, actions, refreshTooltip, grouping) {
+  renderListHeader(p, bare, workspaceLabel, activeProject, grouping) {
     const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
     const overlay = props()?.overlay;
 
@@ -4269,7 +4281,9 @@ export default class Linear extends View {
       .flex_none()
       .child(
         h_flex()
+          .id("list-toolbar")
           .h(bare ? 34 : 40)
+          .flex_none()
           .px(10)
           .gap(4)
           .items_center()
@@ -4277,12 +4291,19 @@ export default class Linear extends View {
           .child(icon("linear", 14, p.accent))
           .when(Boolean(workspaceLabel), (el) => el.child(workspaceLabel))
           .child(div().flex_1().min_w(0))
-          .children(actions)
+          .child(this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p))
+          .child(this.headerIconBtn("btn-board", icon("board", 13.5, p.muted), "Open Kanban board (b)", () => this.openBoard(), p))
+          .child(this.headerIconBtn(
+            "btn-project",
+            icon("folder", 12.5, activeProject ? p.accent : this.listProjectPaneOpen ? p.fg : p.muted),
+            "Workspaces and project filters (p)",
+            (cx) => this.toggleListProjectPane(cx), p, this.listProjectPaneOpen,
+          ))
           .child(
             this.headerIconBtn(
               "btn-refresh",
               this.loading ? refreshIcon.spin(900) : refreshIcon,
-              refreshTooltip,
+              "Refresh workspace (r)",
               (cx) => this.refresh(cx),
               p,
             ),
@@ -4446,10 +4467,11 @@ export default class Linear extends View {
       );
   }
 
-  renderProjectsList(p, bare, ctx) {
+  renderProjectsList(root, p, bare, ctx) {
     const {
       effectiveWs,
       workspaceLabel,
+      hasProjectFilter,
       hasWs,
       wsError,
       listBannerError,
@@ -4525,10 +4547,8 @@ export default class Linear extends View {
         })
       : null;
 
-    return v_flex()
-      .size_full()
-      .min_h(0)
-      .child(this.renderListHeader(p, bare, workspaceLabel, [], "Refresh workspace (r)", grouping))
+    return root
+      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, grouping))
       .child(
         v_flex()
           .flex_none()
@@ -4680,7 +4700,9 @@ export default class Linear extends View {
                     ),
                   ),
               )
-              .child(Scrollbar.vertical("linear-projects-list").absolute().inset_0()),
+              .child(Scrollbar.vertical("linear-projects-list").absolute().inset_0())
+              .when(this.listProjectPaneOpen, (el) =>
+                el.child(this.renderProjectPane(null, pickerOptions.project, p, pickerOptions.workspace))),
       );
   }
 
@@ -5647,20 +5669,19 @@ export default class Linear extends View {
           .child(wsLabel)
       : null;
     if (this.mode === "projects") {
-      return root.child(
-        this.renderProjectsList(p, bare, {
-          effectiveWs,
-          workspaceLabel,
-          hasWs,
-          wsError,
-          listBannerError,
-          pickerOptions,
-          allProjects,
-          tabCounts,
-          projGroups,
-          clampedProjIdx,
-        }),
-      );
+      return this.renderProjectsList(root, p, bare, {
+        effectiveWs,
+        workspaceLabel,
+        hasProjectFilter: effectiveProject !== "all",
+        hasWs,
+        wsError,
+        listBannerError,
+        pickerOptions,
+        allProjects,
+        tabCounts,
+        projGroups,
+        clampedProjIdx,
+      });
     }
 
     const listChildren = [];
@@ -5736,16 +5757,7 @@ export default class Linear extends View {
         .child(icon("search", 12.5, issueSearchActive ? p.accent : p.muted));
 
     return root
-      .child(this.renderListHeader(p, bare, workspaceLabel, [
-        this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p),
-        this.headerIconBtn("btn-board", icon("board", 13.5, p.muted), "Open Kanban board (b)", () => this.openBoard(), p),
-        this.headerIconBtn(
-          "btn-project",
-          icon("folder", 12.5, effectiveProject !== "all" ? p.accent : this.listProjectPaneOpen ? p.fg : p.muted),
-          effectiveProject === "all" ? "Projects (p)" : `Project: ${projectName} (p)`,
-          (cx) => this.toggleListProjectPane(cx), p, this.listProjectPaneOpen,
-        ),
-      ], "Refresh issues (r)", this.renderListGrouping(
+      .child(this.renderListHeader(p, bare, workspaceLabel, effectiveProject !== "all", this.renderListGrouping(
         p, "group", GROUP_MODES, this.groupBy, "g to cycle", (id, _e, cx) => this.setGroupBy(id, cx),
       )))
       .child(
@@ -6009,7 +6021,8 @@ export default class Linear extends View {
               ),
           )
           .child(Scrollbar.vertical("linear-list").absolute().inset_0())
-          .when(this.listProjectPaneOpen, (el) => el.child(this.renderProjectPane(null, pickerOptions.project, p))),
+          .when(this.listProjectPaneOpen, (el) =>
+            el.child(this.renderProjectPane(null, pickerOptions.project, p, pickerOptions.workspace))),
       );
   }
 }

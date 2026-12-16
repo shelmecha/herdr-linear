@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 — 2026-12-16
+
+- Issues and Projects keep New issue, Board, Folder and Refresh in the same positions.
+- Open Folder to switch workspaces or choose a project below to filter issues. Press `w` for the keyboard workspace picker.
+
 ## 0.6.3 — 2026-12-16
 
 - Projects and Issues now use the same outlined status filters, with matching padding and selection styles.

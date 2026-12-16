@@ -187,7 +187,8 @@ function makeEl(tag, extra = {}) {
           return proxy;
         };
       }
-      if (["flex_wrap", "flex_none", "justify_between", "ml_auto", "w_full", "font_semibold", "px", "pt", "h", "gap", "text_size"].includes(prop)) {
+      if (["flex_wrap", "flex_none", "justify_between", "ml_auto", "w_full", "font_semibold", "px", "pt", "h", "gap", "text_size",
+        "flex_shrink", "min_w", "max_w", "overflow_y_scroll", "truncate", "size"].includes(prop)) {
         return (value = true) => {
           (target._layout ??= {})[prop] = value;
           return proxy;
@@ -1090,7 +1091,7 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   const idx = header._children.indexOf(projectButton);
   assert.deepEqual(header._children.slice(idx - 2, idx + 2).map((child) => child._id),
     ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
-  assert.equal(projectButton._tooltip, "Projects (p)");
+  assert.equal(projectButton._tooltip, "Workspaces and project filters (p)");
 
   for (const trigger of [() => clickNode(inst.render(cx), "btn-project", cx), () => press("p")]) {
     trigger();
@@ -1106,7 +1107,7 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   }
 
   press("p");
-  for (const key of ["j", "k", "up", "down", "enter", "o", "a", "1", "2", "3", "4", "5", "g", "w", "/", "n", "b"]) press(key);
+  for (const key of ["j", "k", "up", "down", "enter", "o", "a", "1", "2", "3", "4", "5", "g", "/", "n", "b"]) press(key);
   assert.equal(inst.mode, "list");
   assert.equal(inst.status, "all");
   assert.equal(inst.groupBy, "none");
@@ -1126,7 +1127,10 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   assert.equal(stopped, 2);
   assert.equal(findById(inst.render(cx), "list-project-pane"), null);
 
+  press("p");
   press("w");
+  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
+  assert.ok(findById(inst.render(cx), "linear-list-picker"));
   press("down");
   press("enter");
   assert.equal(inst.ws, "work");
@@ -1173,7 +1177,7 @@ test("Drawer shares a wrapping navigation and grouping row above the filters in 
   await flushTasks(activeHarness);
 
   const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
-  const checkHeader = (tree, filterId, groupId, actionIds, name = "Personal", fullName = "Personal Org") => {
+  const checkHeader = (tree, filterId, groupId, name = "Personal", fullName = "Personal Org") => {
     const parent = (child) => findAll(tree, el => el._children.includes(child))[0];
     const modeRow = findById(tree, "list-mode-row");
     const nav = findById(tree, "nav-mode");
@@ -1212,7 +1216,10 @@ test("Drawer shares a wrapping navigation and grouping row above the filters in 
     assert.equal(label._cursorPointer, false);
     assert.equal(label._bg, null);
     assert.deepEqual(collectText(topRow), [name]);
-    assert.deepEqual(topRow._children.slice(2).map(el => el._id), [null, ...actionIds, "overlay-close"]);
+    assert.equal(topRow._id, "list-toolbar");
+    assert.equal(topRow._layout.flex_none, true);
+    assert.deepEqual(topRow._children.slice(2).map(el => el._id),
+      [null, "btn-new", "btn-board", "btn-project", "btn-refresh", "overlay-close"]);
     const siblings = parent(header)._children;
     const filters = siblings[siblings.indexOf(header) + 1];
     assert.ok(findById(filters, filterId));
@@ -1225,7 +1232,7 @@ test("Drawer shares a wrapping navigation and grouping row above the filters in 
   };
 
   let tree = inst.render(cx);
-  checkHeader(tree, "status-all", "group-control", ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
+  checkHeader(tree, "status-all", "group-control");
   const issueCount = collectText(findById(tree, "status-all"));
   assert.match(issueCount[1], /^\d+$/);
   inst.metas.personal.issuesTruncated = true;
@@ -1245,23 +1252,23 @@ test("Drawer shares a wrapping navigation and grouping row above the filters in 
   inst.project = "all";
   clickNode(inst.render(cx), "nav-projects", cx);
   tree = inst.render(cx);
-  checkHeader(tree, "proj-tab-all", "proj-group-control", ["btn-refresh"]);
+  checkHeader(tree, "proj-tab-all", "proj-group-control");
   assert.deepEqual(collectText(findById(tree, "proj-tab-all")), ["All", "4"]);
   clickNode(tree, "proj-tab-completed", cx);
-  checkHeader(inst.render(cx), "proj-tab-completed", null, ["btn-refresh"]);
+  checkHeader(inst.render(cx), "proj-tab-completed", null);
   assert.equal(findById(inst.render(cx), "proj-group-control"), null);
   clickNode(inst.render(cx), "proj-tab-all", cx);
   press("w");
   tree = inst.render(cx);
   assert.ok(findById(tree, "ws-opt-work"));
-  checkHeader(tree, "proj-tab-all", "proj-group-control", ["btn-refresh"]);
+  checkHeader(tree, "proj-tab-all", "proj-group-control");
   press("down");
   press("enter");
   assert.equal(inst.ws, "work");
   assert.equal(inst.mode, "projects");
   tree = inst.render(cx);
   assert.equal(findById(tree, "ws-opt-work"), null);
-  checkHeader(tree, "proj-tab-all", "proj-group-control", ["btn-refresh"], "AC", "Acme Org");
+  checkHeader(tree, "proj-tab-all", "proj-group-control", "AC", "Acme Org");
 });
 
 test("A single workspace label omits the unavailable W shortcut", async () => {
@@ -1442,6 +1449,129 @@ test("Clicking the magnifier again hides empty or filtered search without leavin
   assert.equal(inst.searchInput.value(), "");
 });
 
+test("both lists share toolbar actions and navigation without writing to Linear", async () => {
+  const fx = makeWorkspaceFixtures();
+  fx.personal.issues[0].projectMilestone = { id: "phase-1", name: "Phase 1" };
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson({
+    personal: { label: "Personal", apiKey: "test_personal_key" },
+    work: { label: "AC", apiKey: "test_work_key" },
+  }));
+  const mutations = [];
+  const milestoneRequests = [];
+  activeHarness.fetchHandler = makeGraphqlResponder({ test_personal_key: fx.personal, test_work_key: fx.work }, {
+    onRequest: (_token, { query }) => {
+      if (/^\s*mutation\b/.test(query)) mutations.push(query);
+      if (query.includes("ProjectMilestones")) {
+        return new Promise((resolve) => milestoneRequests.push(resolve));
+      }
+    },
+  });
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const node = (id) => findById(inst.render(cx), id);
+  const click = (id) => clickNode(inst.render(cx), id, cx);
+  const key = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
+  const pane = () => node("list-project-pane");
+  const core = "list-project-pf-item-personal-Core";
+  const toolbar = ["btn-new", "btn-board", "btn-project", "btn-refresh"];
+
+  for (const [tab, mode, input] of [
+    ["nav-issues", "list", inst.searchInput],
+    ["nav-projects", "projects", inst.projectSearchInput],
+  ]) {
+    click(tab);
+    assert.deepEqual(node("list-toolbar")._children.slice(-4).map((el) => el._id), toolbar);
+    assert.ok(toolbar.every((id) => node(id)._layout.flex_none && node(id)._layout.size === 24));
+    assert.equal(node("workspace-label")._layout.flex_shrink, 1);
+    click("btn-new");
+    assert.equal(inst.mode, "create");
+    click("create-back");
+    assert.equal(inst.mode, mode);
+    key("n");
+    assert.equal(inst.mode, "create");
+    key("escape");
+    assert.equal(inst.mode, mode);
+    const overlays = activeHarness.openOverlays.length;
+    click("btn-board");
+    key("b");
+    assert.deepEqual(activeHarness.openOverlays.slice(overlays).map(({ mod }) => mod), ["linear-board", "linear-board"]);
+    assert.equal(inst.mode, mode);
+
+    click("btn-project");
+    assert.equal(pane()._layout.max_w, 264);
+    assert.equal(pane()._layout.flex_shrink, 1);
+    const scroll = node("list-project-scroll");
+    assert.equal(scroll._layout.overflow_y_scroll, true);
+    assert.equal(collectText(pane())[0], "Workspaces");
+    assert.deepEqual(collectText(scroll).slice(0, 3), ["Personal", "AC", "Projects"]);
+    key("p");
+    assert.equal(pane(), null);
+    key("w");
+    assert.ok(node("ws-opt-work"));
+    key("p");
+    assert.equal(node("ws-opt-work"), null);
+    assert.ok(pane());
+    assert.equal(node("list-ws-opt-personal")._children.at(-1)._svg, "mods/linear/icons/check.svg");
+    assert.equal(node("list-ws-opt-work")._tooltip, "Switch to AC");
+    click("list-ws-opt-work");
+    assert.deepEqual([inst.mode, inst.ws, inst.project], [mode, "work", "all"]);
+    assert.equal(pane(), null);
+    assert.deepEqual(collectText(node("workspace-label")), ["AC"]);
+    click("btn-project");
+    key("w");
+    assert.equal(pane(), null);
+    assert.ok(node("ws-opt-personal"));
+    key("up");
+    key("enter");
+    assert.deepEqual([inst.mode, inst.ws], [mode, "personal"]);
+
+    if (mode === "list") key("/");
+    input.focus();
+    click("btn-project");
+    assert.equal(inst.focusedInputs.size, 0);
+    input.focus();
+    assert.equal(pane(), null);
+    click("btn-project");
+    click("list-project-close");
+    assert.equal(pane(), null);
+    click("btn-project");
+    key("escape");
+    assert.equal(pane(), null);
+    click("btn-project");
+    const generation = inst.generation;
+    click("btn-refresh");
+    assert.equal(inst.generation, generation + 1);
+    assert.equal(pane(), null);
+    await flushTasks(activeHarness);
+  }
+
+  click("btn-project");
+  key("shift-p");
+  assert.equal(inst.mode, "list");
+  assert.equal(pane(), null);
+  key("p");
+  key("shift-p");
+  assert.equal(inst.mode, "projects");
+  assert.equal(pane(), null);
+  click("proj-tab-active");
+  click("btn-project");
+  assert.equal(node(core)._tooltip, "Show issues: Core");
+  click(core);
+  assert.deepEqual([inst.mode, inst.ws, inst.project], ["list", "personal", "Core"]);
+  assert.equal(inst.projectTab, "active");
+  assert.ok(node("issue-p-1"));
+  assert.equal(node("issue-p-2"), null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(milestoneRequests.length, 1);
+  click("list-ws-opt-work");
+  milestoneRequests.shift()(milestoneResponse([{ id: "phase-1", name: "Phase 1" }]));
+  await flushTasks(activeHarness);
+  assert.deepEqual([inst.mode, inst.ws, inst.project, inst.milestone], ["list", "work", "all", "all"]);
+  assert.equal(inst.projectMilestones.has("personal:pr-core"), false);
+  assert.equal(pane(), null);
+  assert.deepEqual(mutations, []);
+});
+
 test("list project and milestone picks filter issues, preserve scoped counts, and close at the right time", async () => {
   const view = await mountProjectDetail(({ query, variables }) => query.includes("ProjectMilestones") &&
     milestoneResponse(variables.id === "pr-core"
@@ -1469,7 +1599,7 @@ test("list project and milestone picks filter issues, preserve scoped counts, an
   assert.equal(findById(render(), "issue-p-3"), null);
   assert.ok(findById(render(), "issue-p-1"));
   assert.deepEqual(collectText(findById(render(), "project-filter-btn")), ["Core › Phase 1"]);
-  assert.equal(findById(render(), "btn-project")._tooltip, "Project: Core (p)");
+  assert.equal(findById(render(), "btn-project")._tooltip, "Workspaces and project filters (p)");
   assert.deepEqual(collectText(findById(render(), "status-todo")), ["Todo", "1"]);
   assert.deepEqual(collectText(findById(render(), "status-doing")), ["Active"]);
   assert.deepEqual(collectText(findById(render(), "status-all")), ["All", "1"]);
@@ -2867,10 +2997,11 @@ test("Projects view: Issues <-> Projects navigation, tabs, search, status groupi
   press("shift-p");
   assert.equal(inst.mode, "list");
 
-  // Bridge from list project pane footer ("Manage projects →")
+  // Switching list tabs dismisses the navigation pane.
   clickNode(inst.render(cx), "btn-project", cx);
-  clickNode(inst.render(cx), "list-project-open-view", cx);
+  clickNode(inst.render(cx), "nav-projects", cx);
   assert.equal(inst.mode, "projects");
+  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
 
   // Active tab shows In Progress (Core) and Planned (Empty Personal) grouped by status
   let tree = inst.render(cx);
