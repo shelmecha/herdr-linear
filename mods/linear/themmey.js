@@ -3,6 +3,7 @@
 
 export const ROLE_CONTRAST = 4.5;
 export const SUBTLE_CONTRAST = 4.5;
+export const ACRYLIC_GRAIN_MAX_ALPHA = 8;
 const SOLVER_TARGET = 4.52;
 
 const DARK_INK_FLOOR = "#020305";
@@ -25,6 +26,12 @@ export function normalizeHex(raw, fallback = "#787c99") {
 
 function avoidPureBw(hex) {
   return hex === "#000000" ? DARK_INK_FLOOR : hex === "#ffffff" ? LIGHT_INK_FLOOR : hex;
+}
+
+export function withAlpha(hex, alpha) {
+  const rgb = avoidPureBw(normalizeHex(hex, "#1e1e2e"));
+  const byte = Math.round(Math.max(0, Math.min(1, Number(alpha) || 0)) * 255);
+  return rgb + byte.toString(16).padStart(2, "0");
 }
 
 function parseRgb(hex) {
@@ -221,7 +228,8 @@ function shortHash(str) {
   return (h >>> 0).toString(36);
 }
 
-function themeSignature(t) {
+export function themeSignature(rawTheme = {}) {
+  const t = rawTheme && typeof rawTheme === "object" ? rawTheme : {};
   return [
     t.background,
     t.surface,
@@ -253,6 +261,94 @@ function themeSignature(t) {
   ]
     .map((v) => String(v ?? ""))
     .join("|");
+}
+
+function glassPalette({ isDark, bg, canvas, popover, raised, hover, selected, border, fg, muted, dim, accent, accentRaw, worstSurface, allSurfaces }) {
+  const scrimRgb = isDark ? mix(canvas, DARK_INK_FLOOR, 0.35) : mix(bg, fg, 0.40);
+  const scrim = withAlpha(scrimRgb, isDark ? 0.48 : 0.26);
+  const surfaceRgb = isDark
+    ? normalizeSurface(mix(mix(popover, raised, 0.50), accentRaw, 0.07), raised, true)
+    : normalizeSurface(mix(popover, LIGHT_INK_FLOOR, 0.62), popover, false);
+  const composite = (under, fill) => mix(under, fill.slice(0, 7), parseInt(fill.slice(7), 16) / 255);
+  const underlays = [...new Set(allSurfaces?.length ? allSurfaces : [worstSurface, bg])];
+  // Reserve contrast for the strongest pixel of acrylic-grain.png in the adverse direction.
+  const grain = withAlpha(isDark ? LIGHT_INK_FLOOR : DARK_INK_FLOOR, ACRYLIC_GRAIN_MAX_ALPHA / 255);
+  const inkFloor = isDark ? LIGHT_INK_FLOOR : DARK_INK_FLOOR;
+  const safe = (under) => (isDark ? luminance(under) < POLARITY_CROSSOVER_LUM : luminance(under) >= POLARITY_CROSSOVER_LUM)
+    && contrast(under, inkFloor) >= SOLVER_TARGET;
+
+  // On borderline themes, adjust the actual tint by the smallest 1% step that keeps both composites readable.
+  const safeFill = (rgb, alpha, fits) => {
+    let fill = withAlpha(rgb, alpha);
+    if (fits(fill)) return fill;
+    const anchor = isDark ? DARK_INK_FLOOR : LIGHT_INK_FLOOR;
+    let lo = 1;
+    let hi = 100;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate = withAlpha(mix(rgb, anchor, mid / 100), alpha);
+      if (fits(candidate)) {
+        fill = candidate;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return fill;
+  };
+
+  const scrimmed = underlays.map((under) => composite(under, scrim));
+  const surface = safeFill(surfaceRgb, isDark ? 0.88 : 0.89,
+    (fill) => scrimmed.every((under) => safe(composite(composite(under, fill), grain))));
+  const bases = scrimmed.map((under) => composite(under, surface));
+  const grainedBases = bases.map((base) => composite(base, grain));
+  const overlay = (rgb, alpha, underlays = grainedBases) =>
+    safeFill(rgb, alpha, (fill) => underlays.every((under) => safe(composite(under, fill))));
+
+  const header = overlay(LIGHT_INK_FLOOR, isDark ? 0.05 : 0.28);
+  const headers = bases.map((base) => composite(base, header));
+  const grainedHeaders = grainedBases.map((base) => composite(base, header));
+  const hoverFill = overlay(mix(hover, fg, isDark ? 0.32 : 0.18), isDark ? 0.17 : 0.20, [...grainedBases, ...grainedHeaders]);
+  const selectedFill = overlay(mix(selected, fg, isDark ? 0.24 : 0.16), isDark ? 0.28 : 0.32);
+  const rowStates = (surfaces) => surfaces.flatMap((base) => [composite(base, hoverFill), composite(base, selectedFill)]);
+  const grainedRows = rowStates(grainedBases);
+  const badge = overlay(mix(raised, fg, isDark ? 0.25 : 0.15), isDark ? 0.20 : 0.22, [...grainedBases, ...grainedRows]);
+  const worst = (a, b) => (isDark ? luminance(b) > luminance(a) : luminance(b) < luminance(a)) ? b : a;
+  const effectiveSurface = [
+    ...bases, ...headers, ...rowStates(bases), ...bases.map((base) => composite(base, badge)),
+  ].reduce(worst, worstSurface);
+  // Controls in the header and badges on highlighted rows have one more layer under their ink.
+  const inkSurface = [
+    ...grainedBases, ...grainedHeaders, ...grainedRows,
+    ...grainedHeaders.map((under) => composite(under, hoverFill)),
+    ...[...grainedBases, ...grainedRows].map((under) => composite(under, badge)),
+  ].reduce(worst, effectiveSurface);
+  const solve = (color, minC = ROLE_CONTRAST) => {
+    const ink = isDark === (luminance(effectiveSurface) < POLARITY_CROSSOVER_LUM)
+      ? readableInPolarity(effectiveSurface, color, minC, isDark)
+      : readableOn(effectiveSurface, color, minC);
+    if (contrast(inkSurface, ink) >= minC) return ink;
+    return isDark === (luminance(inkSurface) < POLARITY_CROSSOVER_LUM)
+      ? readableInPolarity(inkSurface, ink, minC, isDark)
+      : readableOn(inkSurface, ink, minC);
+  };
+
+  return {
+    scrim, surface, header,
+    border: withAlpha(mix(border, fg, isDark ? 0.48 : 0.25), isDark ? 0.38 : 0.52),
+    specular: withAlpha(isDark ? fg : LIGHT_INK_FLOOR, isDark ? 0.18 : 0.72),
+    divider: withAlpha(mix(border, fg, isDark ? 0.30 : 0.20), isDark ? 0.22 : 0.28),
+    hover: hoverFill,
+    selected: selectedFill,
+    activeBorder: withAlpha(isDark ? fg : mix(border, fg, 0.25), isDark ? 0.15 : 0.34),
+    badge,
+    effectiveSurface,
+    fg: solve(fg),
+    muted: solve(muted),
+    dim: solve(dim),
+    accent: solve(accent),
+    ink: (color, minC = ROLE_CONTRAST) => solve(color, minC),
+  };
 }
 
 /**
@@ -432,6 +528,7 @@ export function themmeyPalette(rawTheme = {}) {
     dim,
     accent,
     accentRaw,
+    glass: glassPalette({ isDark, bg, canvas, popover, raised, hover, selected, border, fg, muted, dim, accent, accentRaw, worstSurface, allSurfaces }),
     ctaBg,
     ctaFg,
     danger,

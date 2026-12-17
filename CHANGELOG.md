@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0 — 2026-12-17
+
+- The floating team sidebar and project pane use translucent acrylic with fine frosted grain, a denser tint, and a crisp 1 px top highlight in light and dark themes.
+- Open the left sidebar from the toolbar label or `m` for workspaces, Initiatives, and team Home, Triage, Issues, Projects, and saved Views. Use arrows or `j`/`k` to move and Enter to open a row.
+- The toolbar keeps New issue, Board, and Refresh. The active project chip opens Project Detail, and × clears the project and milestone filters.
+- Team Home opens the Issues and Projects tabs that match its counts. Triage supports arrow keys and the toolbar alerts you to waiting issues in other teams while you view a team's inbox.
+- Added team resources and in-app documents, triage actions, and team-scoped Kanban.
+
 ## 0.8.1 — 2026-12-16
 
 - Initiative rows show average project progress as a bar and percentage. A dash means no progress data is available.

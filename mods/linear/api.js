@@ -40,7 +40,7 @@ export const METADATA_QUERY = `query WorkspaceMeta($teamsAfter: String, $project
   teams(first: 50, after: $teamsAfter) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id key name
+      id key name icon color triageEnabled description
       states(first: 50) { nodes { id name type color position } }
     }
   }
@@ -57,7 +57,7 @@ export const TEAMS_PAGE_QUERY = `query TeamsPage($after: String!) {
   teams(first: 50, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id key name
+      id key name icon color triageEnabled description
       states(first: 50) { nodes { id name type color position } }
     }
   }
@@ -72,11 +72,7 @@ export const PROJECTS_PAGE_QUERY = `query ProjectsPage($after: String!) {
   }
 }`;
 
-export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
-  issues(first: $first, after: $after, orderBy: updatedAt, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
+const ISSUE_FIELDS = `id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
       assignee { id isMe name }
       project { id name }
       projectMilestone { id name }
@@ -84,7 +80,13 @@ export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
       children(first: 12) { nodes { id identifier title url state { name type color } } }
       state { id name type color }
       team { id key name }
-      labels(first: 8) { nodes { id name color } }
+      labels(first: 8) { nodes { id name color } }`;
+
+export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
+  issues(first: $first, after: $after, orderBy: updatedAt, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ${ISSUE_FIELDS}
     }
   }
 }`;
@@ -150,15 +152,7 @@ export const UPDATE_ISSUE_MUTATION = `mutation UpdateIssue($id: String!, $input:
   issueUpdate(id: $id, input: $input) {
     success
     issue {
-      id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
-      assignee { id isMe name }
-      project { id name }
-      projectMilestone { id name }
-      parent { id identifier title url }
-      children(first: 12) { nodes { id identifier title url state { name type color } } }
-      state { id name type color }
-      team { id key name }
-      labels(first: 8) { nodes { id name color } }
+      ${ISSUE_FIELDS}
     }
   }
 }`;
@@ -400,12 +394,20 @@ function normalizeTeamNode(t) {
   const defaultTodoStateId =
     states.find((s) => s.type === "unstarted")?.id ??
     states.find((s) => s.type === "backlog")?.id ??
+    states.find((s) => !["triage", "completed", "canceled"].includes(s.type))?.id ??
     states[0]?.id ??
     null;
   return {
     id: t.id,
     key: t.key ?? "",
     name: t.name ?? t.key ?? "",
+    icon: t.icon ?? null,
+    color: t.color ?? null,
+    triageEnabled: Boolean(t.triageEnabled),
+    description: t.description ?? "",
+    triageStateId: states.find((s) => s.type === "triage")?.id ?? null,
+    backlogStateId: states.find((s) => s.type === "backlog")?.id ?? null,
+    canceledStateId: states.find((s) => s.type === "canceled")?.id ?? null,
     states,
     doneStateId,
     defaultTodoStateId,
@@ -816,7 +818,12 @@ export async function fetchWorkspaceBundle(
   })();
 
   const initiatives = fetchInitiatives(apiKey, fetchImpl, scheduleTimeout).catch(() => []);
-  const [meta, { pages, truncated }, initiativeRows] = await Promise.all([metaLoader, issuesLoader, initiatives]);
+  const customViews = fetchCustomViews(apiKey, fetchImpl, scheduleTimeout)
+    .then((rows) => ({ rows, unavailable: false }))
+    .catch(() => ({ rows: [], unavailable: true }));
+  const [meta, { pages, truncated }, initiativeRows, viewResult] = await Promise.all([metaLoader, issuesLoader, initiatives, customViews]);
+  meta.customViews = viewResult.rows;
+  meta.customViewsUnavailable = viewResult.unavailable;
   meta.initiatives = initiativeRows;
   meta.issuesTruncated = truncated;
   const byIssueId = new Map();
@@ -1072,6 +1079,7 @@ function sanitizeCachedIssue(i) {
     createdAt: typeof i.createdAt === "string" ? i.createdAt : "",
     updatedAt: typeof i.updatedAt === "string" ? i.updatedAt : "",
     dueDate: typeof i.dueDate === "string" ? i.dueDate : null,
+    snoozedUntilAt: typeof i.snoozedUntilAt === "string" ? i.snoozedUntilAt : null,
     reminderAt: typeof i.reminderAt === "string" ? i.reminderAt : null,
     isMe: Boolean(i.isMe),
     assigneeId: i.assigneeId ?? null,
@@ -1113,6 +1121,8 @@ export function serializeCache({ metas = {}, issues = [], savedAt = Date.now() }
       viewerName: m.viewerName,
       teams: Array.isArray(m.teams) ? m.teams : [],
       initiatives: cleanInitiatives(m.initiatives),
+      customViews: cleanCustomViews(m.customViews),
+      customViewsUnavailable: Boolean(m.customViewsUnavailable),
       projects: Array.isArray(m.projects) ? m.projects.map(stripProjectForCache) : [],
       allProjects: Array.isArray(m.allProjects)
         ? m.allProjects.map(stripProjectForCache)
@@ -1163,6 +1173,8 @@ export function hydrateCache(raw) {
         viewerName: typeof m.viewerName === "string" ? m.viewerName : "",
         teams: Array.isArray(m.teams) ? m.teams.filter((t) => Boolean(t && typeof t === "object")) : [],
         initiatives: cleanInitiatives(m.initiatives),
+        customViews: cleanCustomViews(m.customViews),
+        customViewsUnavailable: Boolean(m.customViewsUnavailable),
         projects: safeProjects,
         allProjects: Array.isArray(m.allProjects)
           ? m.allProjects.map(hydrateCachedProject).filter(Boolean)
@@ -1181,4 +1193,121 @@ export function hydrateCache(raw) {
   } catch {
     return null;
   }
+}
+
+export function cleanCustomViews(rows) {
+  const byId = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (typeof row?.id !== "string" || !row.id) continue;
+    const value = (v, fallback = null) => typeof v === "string" ? v : fallback;
+    byId.set(row.id, {
+      id: row.id,
+      name: value(row.name, ""),
+      description: value(row.description, ""),
+      icon: value(row.icon),
+      color: value(row.color),
+      modelName: value(row.modelName, "Issue"),
+      shared: Boolean(row.shared),
+      slugId: value(row.slugId),
+      teamId: value(row.team?.id ?? row.teamId),
+      teamKey: value(row.team?.key ?? row.teamKey),
+      teamName: value(row.team?.name ?? row.teamName),
+    });
+  }
+  return [...byId.values()];
+}
+
+async function collectViewPages(load, limit) {
+  const seen = new Set();
+  const rows = new Map();
+  let after = null;
+  for (let page = 0; page < limit; page++) {
+    const connection = await load(after);
+    if (!Array.isArray(connection?.nodes)) throw new Error("Invalid Linear view response");
+    for (const node of connection.nodes) {
+      if (node?.id) rows.set(node.id, node);
+    }
+    if (!connection.pageInfo?.hasNextPage) return { rows: [...rows.values()], truncated: false };
+    after = connection.pageInfo.endCursor;
+    if (!after || seen.has(after)) break;
+    seen.add(after);
+  }
+  return { rows: [...rows.values()], truncated: true };
+}
+
+const CUSTOM_VIEWS_QUERY = `query WorkspaceCustomViews($after: String) {
+  customViews(first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id name description icon color modelName shared slugId team { id key name } }
+  }
+}`;
+
+export async function fetchCustomViews(apiKey, fetchImpl = fetch, scheduleTimeout = null) {
+  const deadline = Date.now() + 5000;
+  const { rows, truncated } = await collectViewPages(async (after) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("Saved views refresh timed out");
+    const json = await graphqlRequest(apiKey, CUSTOM_VIEWS_QUERY, { after }, fetchImpl, remaining, scheduleTimeout);
+    return json.data?.customViews;
+  }, MAX_PAGES);
+  if (truncated) throw new Error("Incomplete saved views data");
+  return cleanCustomViews(rows);
+}
+
+export async function fetchCustomViewItems(apiKey, view, wsKey, meta, fetchImpl = fetch, scheduleTimeout = null) {
+  const isProject = String(view.modelName ?? "").toLowerCase() === "project";
+  const modelName = isProject ? "Project" : "Issue";
+  const field = isProject ? "projects" : "issues";
+  const query = `query CustomViewItems($id: String!, $after: String) {
+    customView(id: $id) {
+      id name modelName
+      ${field}(first: ${isProject ? 50 : 100}, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { ${isProject ? PROJECT_FIELDS : ISSUE_FIELDS} }
+      }
+    }
+  }`;
+  const { rows, truncated } = await collectViewPages(async (after) => {
+    const json = await graphqlRequest(apiKey, query, { id: view.id, after }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout);
+    return json.data?.customView?.[field];
+  }, 3);
+  return {
+    modelName,
+    projects: isProject ? rows.map(normalizeProjectNode).filter(Boolean) : [],
+    issues: isProject ? [] : rows.map((node) => normalizeIssueNode(node, wsKey, meta)).filter(Boolean),
+    truncated,
+  };
+}
+
+const TEAM_HOME_QUERY = `query TeamHome($teamId: String!) {
+  teamResourceSections(teamId: $teamId) { id title isDefault sortOrder }
+  teamPinnedResources(teamId: $teamId) {
+    id showAsCard sortOrder
+    section { id title }
+    document { id title url updatedAt }
+    entityExternalLink { id label url }
+  }
+}`;
+
+export async function fetchTeamHome(apiKey, teamId, fetchImpl = fetch, scheduleTimeout = null) {
+  try {
+    const { data } = await graphqlRequest(apiKey, TEAM_HOME_QUERY, { teamId }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout);
+    if (!Array.isArray(data?.teamResourceSections) || !Array.isArray(data?.teamPinnedResources)) {
+      throw new Error("Invalid team resources response");
+    }
+    const sorted = (rows) => rows.filter((row) => row?.id)
+      .sort((a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0));
+    return { sections: sorted(data.teamResourceSections), pinned: sorted(data.teamPinnedResources) };
+  } catch {
+    return { sections: [], pinned: [], unavailable: true };
+  }
+}
+
+export async function fetchDocumentDetail(apiKey, docId, fetchImpl = fetch, scheduleTimeout = null) {
+  const query = `query DocumentDetail($id: String!) {
+    document(id: $id) { id title url content updatedAt team { id key name } project { id name } }
+  }`;
+  const { data } = await graphqlRequest(apiKey, query, { id: docId }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout);
+  if (!data?.document?.id) throw new Error("Document unavailable");
+  return data.document;
 }

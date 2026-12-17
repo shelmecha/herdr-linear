@@ -2,7 +2,7 @@
 // inline state/priority/project/due+reminder pickers, threaded comments, + New Issue form,
 // live Herdr branch/tab matching, native toast due reminders, Kanban board sync, and live Themmey sync.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import {
   v_flex,
   h_flex,
@@ -47,6 +47,9 @@ import {
   parseEnvKeyFromDotenv,
   repoOptions,
   fetchWorkspaceBundle,
+  fetchTeamHome,
+  fetchDocumentDetail,
+  fetchCustomViewItems,
   fetchIssueDetail,
   fetchProjectMilestones,
   fetchProjectDetail,
@@ -64,7 +67,6 @@ import {
   listKeyAction,
   statusCounts,
   workspacePickerOptions,
-  projectPickerOptions,
   GROUP_MODES,
   DUE_PRESETS,
   stateIconName,
@@ -89,6 +91,16 @@ import {
   resolveRepoForIssue,
   projectsForScope,
   resolveActiveWorkspace,
+  resolveActiveTeam,
+  projectMatchesTeam,
+  teamTriageIssues,
+  isTriageIssue,
+  isSnoozedTriage,
+  SNOOZE_PRESETS,
+  presetSnoozeIso,
+  customViewsForTeam,
+  customViewUrl,
+  teamIconName,
   filterIssues,
   groupIssues,
   matchLiveHerdrTargets,
@@ -109,7 +121,7 @@ import {
   reconcileRefreshedProjects,
   projectListKeyAction,
 } from "./model.js";
-import { contrast, mix, themmeyPalette } from "./themmey.js";
+import { contrast, mix, themmeyPalette, themeSignature } from "./themmey.js";
 import { openUrl } from "./open.js";
 
 const ISSUE_PAGE_SIZE = 20;
@@ -330,6 +342,16 @@ function activeLocation() {
   return { cwd, on, terminalId, space, allSpaces, allPanes };
 }
 
+const TEAM_SECTIONS = [
+  { mode: "home", id: "home", label: "Home", icon: "home" },
+  { mode: "triage", id: "triage", label: "Triage", icon: "state-triage" },
+  { mode: "list", id: "issues", label: "Issues", icon: "issues" },
+  { mode: "projects", id: "projects", label: "Projects", icon: "cube" },
+  { mode: "views", id: "views", label: "Views", icon: "layers" },
+];
+const TOP_MODES = new Set([...TEAM_SECTIONS.map(({ mode }) => mode), "initiatives"]);
+const TEAM_SCROLLS = ["navScroll", "homeScroll", "triageScroll", "viewsScroll", "viewDetailScroll", "docScroll"];
+
 export default class Linear extends View {
   init(_props, cx) {
     this.alive = true;
@@ -340,14 +362,29 @@ export default class Linear extends View {
     this.config = { repos: {}, projects: {}, repoChoices: [] };
     this.remindersByIssue = {};
 
-    this.mode = "list"; // "list" | "detail" | "create" | "projects" | "project-detail" | "initiatives"
+    this.mode = "list";
+    this.teamId = null;
+    this.navDrawerOpen = false;
+    this.navWorkspacePickerOpen = false;
+    this.navFocusIdx = 0;
+    this.navFocusVisible = false;
+    this.teamsSectionCollapsed = false;
+    this.expandedTeamIds = new Set();
+    this.initializedTeamWorkspaces = new Set();
+    this.teamHomeCache = new Map();
+    this.customViewCache = new Map();
+    this.docCache = new Map();
+    this.activeCustomView = null;
+    this.activeDoc = null;
+    this.snoozedExpanded = false;
+    this.lastSnoozeTick = Date.now();
+    this.snoozeIssueId = null;
     this.ws = "personal";
     this.status = "todo";
     this.groupBy = "none";
     this.repoScope = "all"; // "all" | "space"
     this.setProjectFilter("all");
     this.listPicker = null;
-    this.listProjectPaneOpen = false;
     this.pickerIdx = 0;
     this.hoverRowId = null;
     this.collapsedGroups = {};
@@ -434,6 +471,7 @@ export default class Linear extends View {
     this.projectDetailScroll = ScrollHandle.new();
     this.createScroll = ScrollHandle.new();
     this.pickerScroll = ScrollHandle.new();
+    for (const handle of TEAM_SCROLLS) this[handle] = ScrollHandle.new();
 
     this.searchInput = InputState.new({ placeholder: "Search (/)…" });
     this.projectSearchInput = InputState.new({ placeholder: "Search projects (/)…" });
@@ -464,13 +502,13 @@ export default class Linear extends View {
     trackInput("newDesc", this.newDescInput);
     trackInput("newDue", this.newDueInput);
     this.searchInput.on("focus", (_e, cx) => {
-      if (this.listPicker || this.listProjectPaneOpen) {
+      if (this.listPicker) {
         this.closeListPickers();
         cx?.notify();
       }
     });
     this.projectSearchInput.on("focus", (_e, cx) => {
-      if (this.listPicker || this.listProjectPaneOpen) {
+      if (this.listPicker) {
         this.closeListPickers();
         cx?.notify();
       }
@@ -531,6 +569,7 @@ export default class Linear extends View {
     if (checking()) return;
 
     this.hydrateLocalState();
+    this.reconcileTeam();
     this.wasVisible = window()?.visible !== false;
     this.bindBus(cx);
     this.refresh(cx);
@@ -541,6 +580,12 @@ export default class Linear extends View {
         this.publishBus({ claim: true });
         cx.notify();
       }
+      const now = Date.now();
+      if (this.issues.some((issue) => {
+        const until = Date.parse(issue.snoozedUntilAt);
+        return isTriageIssue(issue) && until > this.lastSnoozeTick && until <= now;
+      })) cx.notify();
+      this.lastSnoozeTick = now;
       const vis = window()?.visible !== false;
       const becameVisible = vis && !this.wasVisible;
       this.wasVisible = vis;
@@ -607,6 +652,8 @@ export default class Linear extends View {
     this.projectDetailScroll?.release();
     this.createScroll?.release();
     this.pickerScroll?.release();
+    for (const handle of TEAM_SCROLLS) this[handle]?.release();
+    this.clearTeamResources();
     this.focusHandle?.release();
   }
 
@@ -638,6 +685,13 @@ export default class Linear extends View {
       try {
         const p = JSON.parse(rawPrefs);
         if (p.ws && p.ws !== "all") this.ws = p.ws;
+        if (typeof p.teamId === "string") this.teamId = p.teamId;
+        if (TOP_MODES.has(p.mode)) this.mode = this.preferredMode = p.mode;
+        this.teamsSectionCollapsed = p.teamsSectionCollapsed === true;
+        if (Array.isArray(p.expandedTeamIds)) {
+          this.expandedTeamIds = new Set(p.expandedTeamIds.filter((id) => typeof id === "string"));
+          this.initializedTeamWorkspaces.add(this.ws);
+        }
         if (p.status) this.status = p.status;
         if (p.groupBy) this.groupBy = p.groupBy;
         if (p.repoScope) this.repoScope = p.repoScope;
@@ -685,10 +739,15 @@ export default class Linear extends View {
   }
 
   savePrefs() {
+    if (TOP_MODES.has(this.mode)) this.preferredMode = this.mode;
     writeStorage(
       PREFS_KEY,
       JSON.stringify({
         ws: this.ws,
+        teamId: this.teamId,
+        mode: this.preferredMode,
+        teamsSectionCollapsed: this.teamsSectionCollapsed,
+        expandedTeamIds: [...this.expandedTeamIds],
         status: this.status,
         groupBy: this.groupBy,
         repoScope: this.repoScope,
@@ -739,6 +798,7 @@ export default class Linear extends View {
       if (this.alive) {
         this.reconcileInitiativesView();
         this.syncProjectMilestones(cx);
+        if (this.mode === "view-detail" && this.activeCustomView) this.loadActiveResource(cx);
         cx.notify();
       }
     };
@@ -747,6 +807,11 @@ export default class Linear extends View {
       const busWs = resolveActiveWorkspace(bus.ws, this.knownWorkspaceKeys());
       if (busWs && busWs !== this.ws) {
         this.ws = busWs;
+        this.navWorkspacePickerOpen = false;
+        this.navFocusNeedsReset = this.navDrawerOpen;
+        this.navFocusVisible = false;
+        this.reconcileTeam();
+        this.loadActiveResource(cx);
         this.reconcileInitiativesView();
         this.error = null;
         this.setProjectFilter("all");
@@ -762,11 +827,18 @@ export default class Linear extends View {
           this.applyCreateWorkspaceDefaults(busWs);
         }
       }
-      if (busWs && busWs === bus.ws &&
-          (this.project !== bus.project || this.listProjectId !== (bus.listProjectId ?? null) || this.milestone !== (bus.milestone ?? "all"))) {
-        this.setProjectFilter(bus.project, bus.milestone, bus.listProjectId);
-        this.resetListSelection();
-        this.syncProjectMilestones(cx);
+      if (busWs && busWs === bus.ws) {
+        const busTeam = bus.teamId !== undefined ? resolveActiveTeam(bus.teamId, this.metas?.[busWs]?.teams ?? []) : null;
+        if (busTeam && busTeam !== this.effectiveTeamId(busWs)) {
+          this.teamId = busTeam;
+          this.resetListSelection();
+          this.loadActiveResource(cx);
+        }
+        if (this.project !== bus.project || this.listProjectId !== (bus.listProjectId ?? null) || this.milestone !== (bus.milestone ?? "all")) {
+          this.setProjectFilter(bus.project, bus.milestone, bus.listProjectId);
+          this.resetListSelection();
+          this.syncProjectMilestones(cx);
+        }
       }
       cx.notify();
     };
@@ -797,27 +869,7 @@ export default class Linear extends View {
         this.openDetail(issue, cx);
       },
       mutateState: (issue, stateId) => this.mutateIssue(issue, { stateId }, "State updated", cx),
-      setWorkspace: (ws) => {
-        const nextWs = resolveActiveWorkspace(ws, this.knownWorkspaceKeys());
-        if (!nextWs) return;
-        this.ws = nextWs;
-        this.error = null;
-        this.closeListPickers();
-        this.setProjectFilter("all");
-        this.selectedIdx = 0;
-        this.projectSelectedIdx = 0;
-        this.projectHoverId = null;
-        this.listScroll?.scroll_to_item?.(0);
-        this.projectsScroll?.scroll_to_item?.(0);
-        this.exitMismatchedDetail(nextWs);
-        this.exitMismatchedProjectDetail(nextWs);
-        if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
-          this.applyCreateWorkspaceDefaults(nextWs);
-        }
-        this.savePrefs();
-        this.publishBus({ claim: true });
-        cx.notify();
-      },
+      setWorkspace: (ws) => this.selectWorkspace(ws, cx),
     };
 
     const liveOwner = bus.owner && bus.owner !== this && bus.owner.alive ? bus.owner : null;
@@ -837,6 +889,7 @@ export default class Linear extends View {
       const seededWs = resolveActiveWorkspace(liveOwner.ws ?? bus.ws, this.knownWorkspaceKeys());
       if (seededWs) {
         this.ws = seededWs;
+        this.teamId = liveOwner.effectiveTeamId(seededWs);
         this.setProjectFilter(liveOwner.project, liveOwner.milestone, liveOwner.listProjectId);
       }
     }
@@ -897,6 +950,9 @@ export default class Linear extends View {
           peer.exitMismatchedProjectDetail?.(null);
         } else if (resolvedPeerWs && resolvedPeerWs !== peer.ws) {
           peer.ws = resolvedPeerWs;
+          peer.navWorkspacePickerOpen = false;
+          peer.navFocusNeedsReset = peer.navDrawerOpen;
+          peer.navFocusVisible = false;
           peer.setProjectFilter("all");
           peer.selectedIdx = 0;
           peer.projectSelectedIdx = 0;
@@ -936,13 +992,14 @@ export default class Linear extends View {
         if (peer.detailIssueId === id) {
           peer.detailIssueId = null;
           peer.lastDetailIssue = null;
-          if (peer.mode === "detail") peer.mode = "list";
+          if (peer.mode === "detail") peer.mode = peer.issueBackMode?.() ?? "list";
         }
       } else if (merged) {
         const has = peer.issues.some((i) => i.id === id);
         peer.issues = has ? peer.issues.map((i) => (i.id === id ? merged : i)) : [merged, ...peer.issues];
         if (peer.detailIssueId === id) peer.lastDetailIssue = merged;
       }
+      peer.invalidateCustomViews?.(null);
       peer.detailRev++;
       peer.notifySelf?.();
     }
@@ -990,6 +1047,7 @@ export default class Linear extends View {
     bus.config = this.liveConfig();
     bus.workspaceIds = this.activeWorkspaceIds();
     bus.ws = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ?? this.ws;
+    bus.teamId = this.effectiveTeamId();
     bus.project = this.project;
     bus.listProjectId = this.listProjectId;
     bus.milestone = this.milestone;
@@ -1030,6 +1088,7 @@ export default class Linear extends View {
   refresh(cx, { keepPicker = false } = {}) {
     if (checking()) return;
     if (!keepPicker) this.closeListPickers();
+    this.clearTeamResources();
     const generation = ++this.generation;
     const refreshStartSeq = this.mutationSeq;
     this.lastAttemptAt = Date.now();
@@ -1227,6 +1286,8 @@ export default class Linear extends View {
         if (generation === this.generation) {
           this.lastAttemptAt = Date.now();
           this.loading = false;
+          this.reconcileTeam();
+          if (this.alive) this.loadActiveResource(cx);
           this.publishBus({ claim: true });
         }
         if (this.alive) cx.notify();
@@ -1241,6 +1302,16 @@ export default class Linear extends View {
 
   set ws(workspace) {
     if (this.activeWs !== workspace) {
+      this.teamId = null;
+      this.clearTeamResources();
+      this.activeDoc = null;
+      this.activeCustomView = null;
+      this.snoozeIssueId = null;
+      this.navDrawerOpen = false;
+      this.navWorkspacePickerOpen = false;
+      if (this.mode === "view-detail") this.mode = "views";
+      if (this.mode === "doc-detail") this.mode = "home";
+      if (this.mode === "create" && !TOP_MODES.has(this.createReturnMode)) this.createReturnMode = "list";
       this.projectMilestones?.clear();
       this.milestoneRequest = null;
       this.expandedInitiativeIds?.clear();
@@ -1370,7 +1441,7 @@ export default class Linear extends View {
     if (checking()) return;
     const list = this.mode === "list" || this.mode === "projects";
     const needsMilestones = list
-      ? this.listProjectPaneOpen || this.milestone !== "all"
+      ? this.milestone !== "all"
       : this.mode === "detail" && this.detailPicker === "project";
     if (!needsMilestones) return;
 
@@ -1476,15 +1547,19 @@ export default class Linear extends View {
     this.focusHandle.focus();
     this.error = null;
     this.mode = "initiatives";
+    this.savePrefs();
+    this.publishBus({ claim: true });
     cx.notify();
   }
 
   openInitiativeProjectIssues(project, cx) {
+    const teamIds = [...new Set((project.teamIds ?? []).filter(Boolean))];
+    this.teamId = teamIds.length === 1 ? teamIds[0] : "all";
     this.status = "all";
     this.repoScope = "all";
     this.collapsedGroups = {};
     this.closeIssueSearch(cx);
-    this.pickListProject(project.name, "all", false, cx, project.id);
+    this.pickListProject(project.name, "all", cx, project.id);
   }
 
   currentDetailProject() {
@@ -1504,6 +1579,8 @@ export default class Linear extends View {
     this.projectHoverId = null;
     this.projectSelectedIdx = 0;
     this.projectsScroll?.scroll_to_item?.(0);
+    this.savePrefs();
+    this.publishBus({ claim: true });
     cx.notify();
   }
 
@@ -1513,6 +1590,8 @@ export default class Linear extends View {
     this.error = null;
     this.mode = "list";
     this.projectHoverId = null;
+    this.savePrefs();
+    this.publishBus({ claim: true });
     cx.notify();
   }
 
@@ -1644,8 +1723,10 @@ export default class Linear extends View {
     this.projectDetailMilestone = "all";
     this.error = null;
     const returnToDetail = this.projectDetailReturnMode === "detail" && Boolean(this.currentDetailIssue());
-    this.mode = returnToDetail ? "detail" : "projects";
+    const returnMode = this.projectDetailReturnMode;
+    this.mode = returnToDetail ? "detail" : ["view-detail", "list"].includes(returnMode) ? returnMode : "projects";
     this.projectDetailReturnMode = "projects";
+    this.loadActiveResource(cx);
     cx.notify();
   }
 
@@ -1693,6 +1774,7 @@ export default class Linear extends View {
           [wsKey]: { ...existingMeta, allProjects: nextAll, projects: nextOpen },
         };
       }
+      peer.invalidateCustomViews?.(null);
       if (peer.detailProjectId === merged.id) {
         peer.lastDetailProject = merged;
         peer.projectDetailRev++;
@@ -1701,9 +1783,10 @@ export default class Linear extends View {
     }
   }
 
-  patchProjectInMemory(wsKey, updated) {
+  patchProjectInMemory(wsKey, updated, cx = null) {
     if (!updated?.id || !wsKey) return;
     const seq = ++this.mutationSeq;
+    this.invalidateCustomViews(cx);
     const existingMeta = this.metas?.[wsKey];
     const prevAll = existingMeta ? (existingMeta.allProjects ?? existingMeta.projects ?? []) : [];
     const existing = prevAll.find((pr) => pr.id === updated.id) ?? (this.lastDetailProject?.id === updated.id ? this.lastDetailProject : null);
@@ -1753,7 +1836,7 @@ export default class Linear extends View {
       try {
         const updated = await updateProjectFields(apiKey, targetId, input, fetch, makeScheduleTimeout(cx));
         if (updated) {
-          this.patchProjectInMemory(targetWs, updated);
+          this.patchProjectInMemory(targetWs, updated, cx);
           notify({
             title: toastTitle,
             body: updated.name,
@@ -1820,21 +1903,23 @@ export default class Linear extends View {
     const matchedProj = spaceScope.projects.length
       ? projects.find((pr) => spaceScope.projects.some((sp) => sp.toLowerCase() === pr.name.toLowerCase()))
       : null;
+    const preferredTeam = wsKey === this.ws ? teams.find((team) => team.id === this.effectiveTeamId()) : null;
     const matchedTeam =
+      preferredTeam ??
       (matchedProj?.teamIds?.length ? teams.find((t) => matchedProj.teamIds.includes(t.id)) : null) ??
       teams.find((t) => spaceScope.teams.includes(t.key.toUpperCase())) ??
       teams[0] ??
       null;
     this.createTeamId = matchedTeam?.id ?? null;
     this.createStateId = matchedTeam?.defaultTodoStateId ?? null;
-    this.createProjectId = matchedProj?.id ?? null;
+    this.createProjectId = matchedProj && projectMatchesTeam(matchedProj, matchedTeam?.id) ? matchedProj.id : null;
   }
 
   openCreateForm(cx, preset = null) {
     this.closeListPickers();
     this.issueSearchNeedsFocus = false;
     if (this.mode !== "create") {
-      this.createReturnMode = ["projects", "initiatives"].includes(this.mode) ? this.mode : "list";
+      this.createReturnMode = TOP_MODES.has(this.mode) || this.mode === "view-detail" || this.mode === "doc-detail" ? this.mode : "list";
     }
     this.createSessionSeq++;
     const wsOrder = this.knownWorkspaceKeys();
@@ -1875,7 +1960,7 @@ export default class Linear extends View {
     cx.notify();
   }
 
-  patchIssueInMemory(patched, { created = false, startSeq = this.mutationSeq, reminderUpdated = false } = {}) {
+  patchIssueInMemory(patched, { created = false, startSeq = this.mutationSeq, reminderUpdated = false } = {}, cx = null) {
     if (!patched) return;
     const existingOverride = this.localOverrides.get(patched.id);
     if (
@@ -1900,7 +1985,7 @@ export default class Linear extends View {
         this.detailIssueId = null;
         this.lastDetailIssue = null;
         if (this.mode === "detail") {
-          this.mode = this.detailReturnMode === "project-detail" && this.currentDetailProject() ? "project-detail" : "list";
+          this.mode = this.issueBackMode();
           this.detailReturnMode = "list";
         }
       }
@@ -1937,6 +2022,7 @@ export default class Linear extends View {
       }
     }
     this.detailRev++;
+    this.invalidateCustomViews(cx);
     this.saveCache();
     this.syncDueBadgeAndToast(this.issues);
     this.syncPeersFromPatch({ id: patched.id, closed: isClosed, merged, overrideEntry });
@@ -1977,7 +2063,7 @@ export default class Linear extends View {
           makeScheduleTimeout(cx),
         );
         if (updated) {
-          this.patchIssueInMemory(updated, { startSeq });
+          this.patchIssueInMemory(updated, { startSeq }, cx);
           notify({
             title: toastTitle,
             body: `${updated.identifier} — ${updated.title}`,
@@ -2059,7 +2145,7 @@ export default class Linear extends View {
             delete this.remindersByIssue[targetId];
           }
           this.saveReminders();
-          this.patchIssueInMemory(updated, { startSeq, reminderUpdated: true });
+          this.patchIssueInMemory(updated, { startSeq, reminderUpdated: true }, cx);
           if (updated.reminderWarning) {
             if (!targetWs || this.ws === targetWs) {
               this.error = updated.reminderWarning;
@@ -2235,7 +2321,7 @@ export default class Linear extends View {
           this.remindersByIssue[created.id] = created.reminderAt;
           this.saveReminders();
         }
-        this.patchIssueInMemory(created, { created: true });
+        this.patchIssueInMemory(created, { created: true }, cx);
         notify({
           title: reminderWarning ? "Issue created (reminder warning)" : "Issue created",
           body: reminderWarning || `${created.identifier} — ${created.title}`,
@@ -2297,6 +2383,7 @@ export default class Linear extends View {
         this.patchIssueInMemory(
           updated ?? { ...issue, stateId: issue.doneStateId, stateType: "completed" },
           { startSeq },
+          cx,
         );
         notify({ title: "Marked Done", body: `${issue.identifier} — ${issue.title}`, level: "success", timeout: 3500 });
       } catch (e) {
@@ -2404,7 +2491,11 @@ export default class Linear extends View {
     if (!wsKey || wsKey === "all") return;
     const nextWs = resolveActiveWorkspace(wsKey, this.knownWorkspaceKeys());
     if (!nextWs || nextWs === "all") return;
+    const changedWorkspace = this.ws !== nextWs;
     this.ws = nextWs;
+    this.reconcileTeam();
+    this.navDrawerOpen = false;
+    this.navWorkspacePickerOpen = false;
     this.hoverRowId = null;
     this.projectHoverId = null;
     this.error = null;
@@ -2416,19 +2507,13 @@ export default class Linear extends View {
     this.projectsScroll?.scroll_to_item?.(0);
     this.exitMismatchedDetail(nextWs);
     this.exitMismatchedProjectDetail(nextWs);
+    if (changedWorkspace) this.loadActiveResource(cx);
     if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
       this.applyCreateWorkspaceDefaults(nextWs);
     }
     this.savePrefs();
     this.publishBus({ claim: true });
     cx.notify();
-  }
-
-  cycleWorkspace(cx) {
-    const wsKeys = this.knownWorkspaceKeys();
-    if (wsKeys.length < 2) return;
-    const cur = resolveActiveWorkspace(this.ws, wsKeys);
-    this.selectWorkspace(wsKeys[(wsKeys.indexOf(cur) + 1) % wsKeys.length], cx);
   }
 
   setListStatus(status, cx) {
@@ -2455,7 +2540,6 @@ export default class Linear extends View {
   }
 
   toggleListPicker(picker, options, cx) {
-    this.listProjectPaneOpen = false;
     this.listPicker = this.listPicker === picker ? null : picker;
     this.hoverRowId = null;
     if (this.listPicker) {
@@ -2468,7 +2552,6 @@ export default class Linear extends View {
 
   closeListPickers() {
     this.listPicker = null;
-    this.listProjectPaneOpen = false;
   }
 
   setProjectFilter(project = "all", milestone = "all", projectId = null) {
@@ -2484,30 +2567,13 @@ export default class Linear extends View {
     this.listScroll.scroll_to_item(0);
   }
 
-  toggleListProjectPane(cx) {
-    const open = !this.listProjectPaneOpen;
-    this.closeListPickers();
-    this.hoverRowId = null;
-    this.projectHoverId = null;
-    this.issueSearchNeedsFocus = false;
-    this.clearInputFocus();
-    this.focusHandle.focus();
-    this.listProjectPaneOpen = open;
-    if (open) {
-      this.projectScroll.scroll_to_item(0);
-      this.syncProjectMilestones(cx, true);
-    }
-    cx.notify();
-  }
-
-  pickListProject(project, milestone, keepOpen, cx, projectId = null) {
-    if (this.mode === "projects" || this.mode === "initiatives") this.openIssuesView(cx);
+  pickListProject(project, milestone, cx, projectId = null) {
+    if (this.mode !== "list") this.mode = "list";
     this.setProjectFilter(project, milestone, projectId);
-    this.listProjectPaneOpen = keepOpen;
     this.resetListSelection();
     this.savePrefs();
     this.publishBus({ claim: true });
-    if (keepOpen) this.syncProjectMilestones(cx, true);
+    this.syncProjectMilestones(cx);
     cx.notify();
   }
 
@@ -2534,26 +2600,35 @@ export default class Linear extends View {
     cx.notify();
   }
 
-  handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat = []) {
+  handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat = [], navItems = []) {
+    const key = e.keystroke;
+    if (this.navDrawerOpen) {
+      cx.stop_propagation();
+      if (key === "escape" || key === "m") this.toggleNavDrawer(cx);
+      else if (key === "w" && pickerOptions.workspace.length > 1) {
+        this.toggleNavDrawer(cx);
+        this.toggleListPicker("workspace", pickerOptions.workspace, cx);
+      } else if (key === "enter") navItems[this.navFocusIdx]?.activate(cx);
+      else if (navItems.length && ["j", "k", "up", "down"].includes(key)) {
+        const delta = key === "j" || key === "down" ? 1 : -1;
+        this.navFocusIdx = Math.max(0, Math.min(navItems.length - 1, this.navFocusIdx + delta));
+        this.navFocusVisible = true;
+        this.navScroll.scroll_to_item(navItems[this.navFocusIdx].rowIndex ?? 0);
+        cx.notify();
+      }
+      return;
+    }
+    if (key === "m" && this.focusedInputs.size === 0 && TOP_MODES.has(this.mode)) {
+      cx.stop_propagation();
+      this.toggleNavDrawer(cx);
+      return;
+    }
     const isInitiatives = this.mode === "initiatives";
-    if (isInitiatives || this.listProjectPaneOpen || this.listPicker) cx.stop_propagation();
-    if (this.mode === "list" && !this.listProjectPaneOpen && !this.listPicker &&
+    if (isInitiatives || this.listPicker) cx.stop_propagation();
+    if (this.mode === "list" && !this.listPicker &&
         this.issueSearchOpen && e.keystroke === "escape") {
       cx.stop_propagation();
       this.closeIssueSearch(cx);
-      return;
-    }
-    if (this.listProjectPaneOpen) {
-      if (e.keystroke === "w" && pickerOptions.workspace.length > 1) {
-        this.toggleListPicker("workspace", pickerOptions.workspace, cx);
-      } else if (e.keystroke === "shift-p") {
-        if (this.mode === "list" || isInitiatives) this.openProjectsView(cx);
-        else this.openIssuesView(cx);
-      } else if (e.keystroke === "escape" ||
-          (e.keystroke === "p" && this.focusedInputs.size === 0 &&
-            (this.mode === "list" || this.mode === "projects" || isInitiatives))) {
-        this.toggleListProjectPane(cx);
-      }
       return;
     }
     if (this.focusedInputs.size > 0) {
@@ -2589,9 +2664,6 @@ export default class Linear extends View {
       const curPIdx = Math.min(Math.max(0, this.projectSelectedIdx), visibleProjectsFlat.length - 1);
       const project = visibleProjectsFlat[curPIdx]?.project;
       switch (pAction.type) {
-        case "toggle-project":
-          this.toggleListProjectPane(cx);
-          break;
         case "toggle-picker":
           this.toggleListPicker(pAction.picker, pickerOptions[pAction.picker], cx);
           break;
@@ -2654,7 +2726,11 @@ export default class Linear extends View {
       return;
     }
 
-    const action = this.mode === "list"
+    if (["home", "triage", "views", "view-detail", "doc-detail"].includes(this.mode) && !this.listPicker) {
+      this.handleTeamKeys(key, pickerOptions, cx);
+      return;
+    }
+    const action = this.mode === "list" || this.listPicker
       ? listKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length)
       : e.keystroke === "escape" ? { type: "escape" } : null;
     if (!action) return;
@@ -2688,13 +2764,12 @@ export default class Linear extends View {
           this.lastDetailIssue = null;
           this.detailComments = [];
           this.collapsedComments.clear();
-          if (this.detailReturnMode === "project-detail" && this.currentDetailProject()) {
-            nextMode = "project-detail";
-          }
+          nextMode = this.issueBackMode();
           this.detailReturnMode = "list";
         }
         this.error = null;
         this.mode = nextMode;
+        this.loadActiveResource(cx);
         cx.notify();
       } else if (props()?.overlay) {
         closeOverlay(props()?.overlay);
@@ -2707,9 +2782,6 @@ export default class Linear extends View {
     const curIdx = Math.min(Math.max(0, this.selectedIdx), visibleFlat.length - 1);
     const issue = visibleFlat[curIdx]?.issue;
     switch (action.type) {
-      case "toggle-project":
-        this.toggleListProjectPane(cx);
-        break;
       case "toggle-picker":
         this.toggleListPicker(action.picker, pickerOptions[action.picker], cx);
         break;
@@ -3069,59 +3141,71 @@ export default class Linear extends View {
       );
   }
 
-  renderProjectPane(issue, projects, p, workspaces = []) {
-    const list = !issue;
-    const prefix = list ? "list" : "detail";
-    const scrollId = `${prefix}-project-scroll`;
-    const target = list ? this.listMilestoneTarget() : issue;
-    const key = target?.projectId ? `${target.ws}:${target.projectId}` : null;
+  glassIconBtn(id, iconSize, tooltip, onClick, g) {
+    return div().id(id).size(24).flex_none().flex().items_center().justify_center()
+      .rounded(6).cursor_pointer().text_color(g.muted)
+      .hover((s) => s.bg(g.hover).text_color(g.fg))
+      .tooltip(tooltip).accessibility_label(tooltip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        onClick(cx);
+        cx.notify();
+      })
+      .child(icon("x", iconSize, g.muted));
+  }
+
+  acrylicGrainLayer() {
+    return v_flex().absolute().inset_0().overflow_hidden()
+      .children(Array.from({ length: 8 }, () =>
+        image("mods/linear/assets/acrylic-grain.png").w(256).h(256).flex_none()));
+  }
+
+  renderProjectPane(issue, projects, p) {
+    const g = p.glass;
+    const scrollId = "detail-project-scroll";
+    const key = issue.projectId ? `${issue.ws}:${issue.projectId}` : null;
     const cached = this.projectMilestones.get(key);
-    const loading = key && this.milestoneRequest?.key === key && this.milestoneRequest.issueId === issue?.id;
-    const busy = !list && this.busyIssueIds.has(issue.id);
-    const selectedMilestone = list ? this.milestone : issue.milestoneId;
-    const projectSection = list
-      ? div().flex_none().min_w(0).px(6).pt(8).pb(3).truncate().text_size(10.5).font_medium()
-          .text_color(p.muted).tooltip("Filter the Issues list by project").child("Projects")
-      : null;
+    const loading = key && this.milestoneRequest?.key === key && this.milestoneRequest.issueId === issue.id;
+    const busy = this.busyIssueIds.has(issue.id);
+    const selectedMilestone = issue.milestoneId;
     const stopMouseDown = (_e, cx) => cx.stop_propagation();
     const close = (cx) => {
-      if (list) this.listProjectPaneOpen = false;
-      else this.detailPicker = null;
+      this.detailPicker = null;
       cx.notify();
     };
     const row = (id, glyph, name, selected, onClick, date = "") =>
-      h_flex().id(id).h(26).flex_none().min_w(0).px(6).gap(5).items_center()
-        .rounded(5).text_size(10.5).text_color(p.fg)
-        .when(selected, (el) => el.bg(p.selected))
-        .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(p.hover)))
+      h_flex().id(id).h(26).flex_none().min_w(0).px(selected ? 5 : 6).gap(5).items_center()
+        .rounded(6).text_size(10.5).text_color(g.fg)
+        .when(selected, (el) => el.bg(g.selected).border_1().border_color(g.activeBorder))
+        .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(g.hover)))
         .on_mouse_down("left", stopMouseDown)
         .on_click((_e, cx) => {
           cx.stop_propagation();
           if (!busy) onClick(cx);
         })
-        .child(icon(glyph, 11, p.muted))
+        .child(icon(glyph, 11, g.muted))
         .child(div().flex_1().min_w(0).truncate().child(name))
-        .when(Boolean(date), (el) => el.child(div().flex_none().text_color(p.dim).child(date)))
-        .when(selected, (el) => el.child(icon("check", 11, p.fg)));
+        .when(Boolean(date), (el) => el.child(div().flex_none().text_color(g.dim).child(date)))
+        .when(selected, (el) => el.child(icon("check", 11, g.fg)));
 
     const milestoneRows = () => {
       const milestones = cached?.milestones;
       const pick = (id, cx) => {
-        if (list) this.pickListProject(this.project, id ?? "all", false, cx, this.listProjectId);
-        else this.mutateIssue(issue, { projectMilestoneId: id }, id ? "Milestone updated" : "Milestone cleared", cx);
+        this.mutateIssue(issue, { projectMilestoneId: id }, id ? "Milestone updated" : "Milestone cleared", cx);
       };
       const rows = [];
-      if (list || milestones?.length) {
-        rows.push(row(`${prefix}-milestone-clear`, "x", list ? "All milestones" : "No milestone",
-          list ? selectedMilestone === "all" : !selectedMilestone, (cx) => pick(null, cx)));
+      if (milestones?.length) {
+        rows.push(row(`detail-milestone-clear`, "x", "No milestone",
+          !selectedMilestone, (cx) => pick(null, cx)));
       }
       if (!milestones?.length) {
         const status = loading ? "Loading milestones…" : cached?.error ?? (milestones ? "No milestones" : "Milestones unavailable");
-        rows.push(div().h(26).flex_none().px(6).flex().items_center().text_size(10.5).text_color(p.dim)
+        rows.push(div().h(26).flex_none().px(6).flex().items_center().text_size(10.5).text_color(g.dim)
           .child(div().min_w(0).truncate().child(status)));
       } else {
         rows.push(...milestones.map((milestone) => row(
-          `${prefix}-milestone-${milestone.id}`, "diamond", milestone.name, milestone.id === selectedMilestone,
+          `detail-milestone-${milestone.id}`, "diamond", milestone.name, milestone.id === selectedMilestone,
           (cx) => pick(milestone.id, cx), shortTargetDate(milestone.targetDate),
         )));
       }
@@ -3131,54 +3215,42 @@ export default class Linear extends View {
     const projectRows = issue?.projectId && !projects.some((project) => project.id === issue.projectId)
       ? [...projects, { id: issue.projectId, name: issue.project }]
       : projects;
-    return h_flex().absolute().inset_0()
+    return h_flex().id("detail-project-catcher").absolute().inset_0().p(6).gap(6).bg(g.scrim)
+      .on_mouse_down("left", stopMouseDown)
+      .on_click((_e, cx) => { cx.stop_propagation(); close(cx); })
+      .child(div().h_full().flex_1().min_w(44))
       .child(
-        div().id(`${prefix}-project-catcher`).h_full().flex_1().min_w(list ? 12 : 56)
-          .on_mouse_down("left", stopMouseDown)
-          .on_click((_e, cx) => { cx.stop_propagation(); close(cx); }),
-      )
-      .child(
-        v_flex().id(`${prefix}-project-pane`).h_full().min_h(0).w(264).max_w(264).min_w(0).flex_shrink(1)
-          .overflow_hidden().bg(p.raised).border_l(1).border_color(p.border)
+        v_flex().id("detail-project-pane").h_full().min_h(0).w(256).max_w(256).min_w(0).flex_shrink(1)
+          .relative().rounded(11).overflow_hidden().border_1().border_color(g.border).bg(g.surface).shadow_xl().text_color(g.fg)
           .on_mouse_down("left", stopMouseDown)
           .on_click((_e, cx) => cx.stop_propagation())
+          .child(this.acrylicGrainLayer())
+          .child(div().h(1).flex_none().bg(g.specular))
           .child(
-            h_flex().h(26).flex_none().mx(12).mt(12).items_center().justify_between()
-              .child(div().min_w(0).truncate().text_size(11).font_medium().text_color(p.muted)
-                .child(list ? "Workspaces" : "Project"))
-              .child(this.headerIconBtn(`${prefix}-project-close`, icon("x", 11, p.muted),
-                list ? "Close navigation (Esc)" : "Close project pane", close, p).bg(p.raised)),
+            h_flex().h(34).flex_none().px(10).items_center().justify_between()
+              .bg(g.header).border_b(1).border_color(g.divider)
+              .child(div().min_w(0).truncate().text_size(11).font_medium().text_color(g.muted)
+                .child("Project"))
+              .child(this.glassIconBtn("detail-project-close", 11, "Close project pane", close, g)),
           )
           .child(
             div().flex_1().min_h(0).relative()
               .child(
                 v_flex().id(scrollId).absolute().inset_0().overflow_y_scroll().track_scroll(this.projectScroll).p(6)
-                  .when(list, (el) => el
-                    .children(workspaces.map((workspace) =>
-                      row(`list-${workspace.id}`, workspace.icon, workspace.label, workspace.current, (cx) => {
-                        if (workspace.current) close(cx);
-                        else this.selectWorkspace(workspace.value, cx);
-                      }).tooltip(workspace.current ? `${workspace.label} · Current workspace` : `Switch to ${workspace.label}`),
-                    ))
-                    .child(projectSection))
-                  .when(!list, (el) => el.child(row("detail-project-clear", "x", "No project", !issue.projectId, (cx) => {
+                  .child(row("detail-project-clear", "x", "No project", !issue.projectId, (cx) => {
                     this.mutateIssue(issue, { projectId: null, projectMilestoneId: null }, "Project cleared", cx);
-                  })))
+                  }))
                   .children(projectRows.map((project) => {
-                    const current = list ? project.current : project.id === issue.projectId;
+                    const current = project.id === issue.projectId;
                     const pick = (cx) => {
-                      if (list) this.pickListProject(project.value, "all", project.id !== "pf-all", cx, project.projectId);
-                      else if (!current) {
+                      if (!current) {
                         this.mutateIssue(issue, { projectId: project.id, projectMilestoneId: null }, "Project updated", cx, { keepProjectPane: true });
                       }
                     };
-                    const showMilestones = current && target?.projectId && (!list || project.projectId === target.projectId || project.value === this.project);
+                    const showMilestones = current && issue.projectId;
                     return v_flex().flex_none().min_w(0)
-                      .child(row(`${prefix}-project-${project.id}`, project.icon ?? "folder",
-                        list ? project.label : project.name, current, pick, project.count ? String(project.count) : "")
-                        .when(list, (el) => el.tooltip(project.id === "pf-all"
-                          ? "Clear project filter and show Issues"
-                          : `Show issues: ${project.label}`)))
+                      .child(row(`detail-project-${project.id}`, project.icon ?? "folder",
+                        project.name, current, pick))
                       .when(showMilestones, (el) =>
                         el.child(v_flex().min_w(0).pl(18).children(milestoneRows())));
                   })),
@@ -3250,7 +3322,9 @@ export default class Linear extends View {
             this.headerIconBtn(
               "detail-back",
               icon("back", 13.5, p.muted),
-              this.detailReturnMode === "project-detail" ? "Back to project (Esc)" : "Back to issues (Esc)",
+              this.detailReturnMode === "project-detail" ? "Back to project (Esc)" :
+                this.detailReturnMode === "triage" ? "Back to Triage (Esc)" :
+                this.detailReturnMode === "view-detail" ? "Back to saved view (Esc)" : "Back to issues (Esc)",
               (cx) => {
                 this.clearInputFocus();
                 this.detailReqSeq++;
@@ -3261,9 +3335,9 @@ export default class Linear extends View {
                 this.detailComments = [];
                 this.collapsedComments.clear();
                 this.error = null;
-                const returnToProj = this.detailReturnMode === "project-detail" && Boolean(this.currentDetailProject());
+                this.mode = this.issueBackMode();
                 this.detailReturnMode = "list";
-                this.mode = returnToProj ? "project-detail" : "list";
+                this.loadActiveResource(cx);
                 cx.notify();
               },
               p,
@@ -3342,6 +3416,7 @@ export default class Linear extends View {
                 v_flex()
                   .gap(5)
                   .child(div().w_full().min_w(0).text_size(13.5).font_semibold().text_color(p.fg).child(issue.title))
+                  .when(isTriageIssue(issue), (el) => el.child(this.renderTriageActions(issue, p, true)))
                   .child(
                     h_flex()
                       .id("detail-meta")
@@ -4276,54 +4351,663 @@ export default class Linear extends View {
     return wsIssueCount ? "No issues match this filter" : "No open issues";
   }
 
-  renderNavSwitcher(p, hasInitiatives) {
-    const isProjects = this.mode === "projects" || this.mode === "project-detail";
-    const isInitiatives = this.mode === "initiatives";
-    const tabBtn = (id, label, active, tooltip, onClick) =>
-      h_flex()
-        .id(id)
-        .relative()
-        .h(24)
-        .px(hasInitiatives ? 4 : 8)
-        .when(hasInitiatives, (el) => el.flex_none())
-        .items_center()
-        .rounded(5)
-        .cursor_pointer()
-        .text_size(hasInitiatives ? 10.5 : 12)
-        .font_semibold()
-        .text_color(active ? p.fg : p.muted)
-        .hover((s) => s.bg(p.hover).text_color(p.fg))
-        .tooltip(tooltip)
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => {
-          cx.stop_propagation();
-          onClick(cx);
-        })
-        .child(
-          div()
-            .id(`${id}-selection`)
-            .absolute()
-            .inset_0()
-            .rounded(5)
-            .bg(p.selected)
-            .opacity(active ? 1 : 0)
-            .transition("opacity", { duration: 140, easing: "ease-out" }),
-        )
-        .child(label);
+  effectiveTeamId(ws = this.ws) {
+    return resolveActiveTeam(this.teamId, this.metas?.[ws]?.teams ?? []);
+  }
 
-    return h_flex()
-      .id("nav-mode")
-      .when(hasInitiatives, (el) => el.min_w(0).flex_wrap())
-      .when(!hasInitiatives, (el) => el.flex_none())
-      .items_center()
-      .rounded(6)
-      .bg(p.raised)
-      .p(1)
-      .child(tabBtn("nav-issues", "Issues", !isProjects && !isInitiatives, "Switch to Issues (Shift+P)", (cx) => this.openIssuesView(cx)))
-      .child(tabBtn("nav-projects", "Projects", isProjects, "Switch to Projects (Shift+P)", (cx) => this.openProjectsView(cx)))
-      .when(hasInitiatives, (el) => el.child(
-        tabBtn("nav-initiatives", "Initiatives", isInitiatives, "Switch to Initiatives", (cx) => this.openInitiativesView(cx)),
-      ));
+  reconcileTeam() {
+    const teams = this.metas?.[this.ws]?.teams ?? [];
+    if (!teams.length) return;
+    this.teamId = this.effectiveTeamId();
+    if (this.initializedTeamWorkspaces.has(this.ws)) return;
+    for (const team of teams) {
+      if (teams.length <= 3 || team.id === this.teamId) this.expandedTeamIds.add(team.id);
+    }
+    this.initializedTeamWorkspaces.add(this.ws);
+  }
+
+  clearTeamResources() {
+    this.teamHomeCache.clear();
+    this.customViewCache.clear();
+    this.docCache.clear();
+  }
+
+  invalidateCustomViews(cx = null) {
+    for (const [key, entry] of this.customViewCache.entries()) {
+      if (entry?.loading) this.customViewCache.delete(key);
+      else if (entry) this.customViewCache.set(key, { ...entry, savedAt: 0 });
+    }
+    if (cx && this.mode === "view-detail" && this.activeCustomView) {
+      this.loadActiveResource(cx);
+    }
+  }
+
+  resourceKey(id) {
+    return JSON.stringify([this.ws, id]);
+  }
+
+  loadTeamResource(cache, id, load, cx) {
+    if (!id || checking()) return;
+    const key = this.resourceKey(id);
+    const existing = cache.get(key);
+    if (existing?.loading || (existing && Date.now() - existing.savedAt < 60_000)) return;
+    const apiKey = this.activeKeyFor(this.ws);
+    if (!apiKey) return;
+    const request = existing?.data ? { loading: true, data: existing.data } : { loading: true };
+    cache.set(key, request);
+    cx.spawn(async (cx) => {
+      let entry;
+      try {
+        entry = { data: await load(apiKey, makeScheduleTimeout(cx)) };
+      } catch (error) {
+        entry = { error: String(error.message ?? error) };
+      }
+      if (!this.alive || cache.get(key) !== request) return;
+      cache.set(key, { ...entry, savedAt: Date.now() });
+      cx.notify();
+    });
+  }
+
+  loadActiveResource(cx) {
+    const team = this.effectiveTeamId();
+    const ws = this.ws;
+    if (this.mode === "home" && team !== "all") {
+      this.loadTeamResource(this.teamHomeCache, team, (key, timer) => fetchTeamHome(key, team, fetch, timer), cx);
+    } else if (this.mode === "view-detail" && this.activeCustomView) {
+      const view = this.activeCustomView;
+      const meta = this.metas[ws];
+      this.loadTeamResource(this.customViewCache, view.id, (key, timer) => fetchCustomViewItems(key, view, ws, meta, fetch, timer), cx);
+    } else if (this.mode === "doc-detail" && this.activeDoc) {
+      const { id } = this.activeDoc;
+      this.loadTeamResource(this.docCache, id, (key, timer) => fetchDocumentDetail(key, id, fetch, timer), cx);
+    }
+  }
+
+  refreshSection(cx) {
+    if (this.mode === "view-detail" || this.mode === "doc-detail") {
+      this.clearTeamResources();
+      this.loadActiveResource(cx);
+      cx.notify();
+      return;
+    }
+    this.refresh(cx);
+  }
+
+  toggleNavDrawer(cx) {
+    this.navDrawerOpen = !this.navDrawerOpen;
+    this.navWorkspacePickerOpen = false;
+    this.navFocusVisible = false;
+    if (this.navDrawerOpen) {
+      this.navFocusIdx = 0;
+      this.navFocusNeedsReset = true;
+      this.closeListPickers();
+      this.clearInputFocus();
+      this.focusHandle.focus();
+    }
+    cx.notify();
+  }
+
+  selectTeamSection(teamId, section, cx) {
+    const teams = this.metas?.[this.ws]?.teams ?? [];
+    const team = teams.find((team) => team.id === teamId);
+    const changedTeam = this.effectiveTeamId() !== teamId;
+    this.teamId = resolveActiveTeam(teamId, teams);
+    this.mode = section;
+    this.navDrawerOpen = false;
+    this.navWorkspacePickerOpen = false;
+    this.closeListPickers();
+    this.closeIssueSearch(cx);
+    this.repoScope = "all";
+    this.error = null;
+    this.snoozeIssueId = null;
+    if (changedTeam) {
+      this.snoozedExpanded = false;
+      const matches = this.projectsForWorkspace(this.ws).some((project) =>
+        (this.listProjectId ? project.id === this.listProjectId : project.name === this.project) &&
+        projectMatchesTeam(project, team?.id));
+      if (!matches) this.setProjectFilter("all");
+      this.status = "all";
+    }
+    this.resetListSelection();
+    this.projectSelectedIdx = 0;
+    this.projectHoverId = null;
+    this.projectsScroll.scroll_to_item(0);
+    for (const handle of TEAM_SCROLLS) this[handle].scroll_to_item(0);
+    this.savePrefs();
+    this.publishBus({ claim: true });
+    this.loadActiveResource(cx);
+    cx.notify();
+  }
+
+  issueBackMode() {
+    if (this.detailReturnMode === "project-detail" && this.currentDetailProject()) return "project-detail";
+    return ["triage", "view-detail"].includes(this.detailReturnMode) ? this.detailReturnMode : "list";
+  }
+
+  handleTeamKeys(key, pickerOptions, cx) {
+    if (key === "escape" && this.mode === "doc-detail") this.selectTeamSection(this.effectiveTeamId(), "home", cx);
+    else if (key === "escape" && this.mode === "view-detail") this.selectTeamSection(this.effectiveTeamId(), "views", cx);
+    else if (key === "escape" && this.snoozeIssueId) { this.snoozeIssueId = null; cx.notify(); }
+    else if (key === "escape" && props()?.overlay) closeOverlay(props().overlay);
+    else if (key === "n") this.openCreateForm(cx);
+    else if (key === "b") this.openBoard();
+    else if (key === "r") this.refreshSection(cx);
+    else if (key === "w" && pickerOptions.workspace.length > 1) this.toggleListPicker("workspace", pickerOptions.workspace, cx);
+    else if (key === "shift-p") this.openProjectsView(cx);
+    else if (this.mode === "triage" && ["j", "k", "up", "down", "enter"].includes(key)) {
+      const teamId = this.effectiveTeamId();
+      const team = this.metas?.[this.ws]?.teams?.find((team) => team.id === teamId);
+      const triage = teamTriageIssues(this.issues, this.ws, teamId, Date.now(), team?.key);
+      const rows = this.snoozedExpanded ? [...triage.active, ...triage.snoozed] : triage.active;
+      if (!rows.length) return;
+      const index = Math.min(this.selectedIdx, rows.length - 1);
+      if (key === "enter") this.openDetail(rows[index], cx, "triage");
+      else {
+        this.selectedIdx = Math.max(0, Math.min(rows.length - 1, index + (key === "j" || key === "down" ? 1 : -1)));
+        const snoozedOffset = this.selectedIdx >= triage.active.length ? (triage.active.length ? 1 : 2) : 0;
+        this.triageScroll.scroll_to_item(this.selectedIdx + snoozedOffset);
+        cx.notify();
+      }
+    } else return;
+    cx.stop_propagation();
+  }
+
+  openCustomView(view, cx) {
+    this.activeCustomView = view;
+    this.mode = "view-detail";
+    this.viewDetailScroll.scroll_to_item(0);
+    this.loadActiveResource(cx);
+    cx.notify();
+  }
+
+  openDocument(doc, cx) {
+    this.activeDoc = doc;
+    this.mode = "doc-detail";
+    this.docScroll.scroll_to_item(0);
+    this.loadActiveResource(cx);
+    cx.notify();
+  }
+
+  navDot(id, count, p, surface, inbox = "Triage", color = null) {
+    return div().id(id).size(6).flex_none().rounded(999).bg(color ?? p.ink(p.accent, surface, 3))
+      .tooltip(count + " waiting in " + inbox);
+  }
+
+  compactNavRow(id, label, glyph, p, action, { active = false, color, indent = 6, trailing, surface = p.bg, focused = false, glass = false } = {}) {
+    const g = p.glass;
+    const bordered = glass && active && !focused;
+    const bg = glass ? (focused ? g.hover : active ? g.selected : null) : focused ? p.hover : active ? p.selected : surface;
+    return h_flex().id(id).min_w(0).min_h(26).flex_none().items_center().gap(6)
+      .pl(bordered ? Math.max(0, indent - 1) : indent).pr(bordered ? 5 : 6)
+      .rounded(glass ? 6 : 5).cursor_pointer().text_size(11.5)
+      .when(bg !== null, (el) => el.bg(bg))
+      .when(bordered, (el) => el.border_1().border_color(g.activeBorder))
+      .text_color(glass ? g.fg : p.ink(p.fg, bg))
+      .hover((style) => glass ? style.bg(g.hover).text_color(g.fg) : style.bg(p.hover).text_color(p.ink(p.fg, p.hover)))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        action(cx);
+      })
+      .child(icon(glyph, 13, glass ? (color ? g.ink(color, 3) : g.muted) : p.ink(color ?? p.muted, bg, 3)))
+      .child(div().flex_1().min_w(0).truncate().when(active, (el) => el.font_semibold()).child(label))
+      .when(Boolean(trailing), (el) => el.child(trailing));
+  }
+
+  renderNavTrigger(p, workspaceLabel) {
+    const teams = this.metas?.[this.ws]?.teams ?? [];
+    const teamId = this.effectiveTeamId();
+    const team = this.mode === "initiatives" ? null : teams.find((team) => team.id === teamId);
+    const allTeams = this.mode === "list" && teamId === "all" && teams.length > 1;
+    const inTeamTriage = this.mode === "triage" && Boolean(team);
+    const now = Date.now();
+    let waiting = this.navDrawerOpen ? 0 : teamTriageIssues(this.issues, this.ws, "all", now).active.length;
+    if (waiting && inTeamTriage) waiting -= teamTriageIssues(this.issues, this.ws, teamId, now, team.key).active.length;
+    return h_flex().id("nav-drawer-toggle").flex_1().min_w(0).h(26).pl(2).pr(6).gap(4).items_center()
+      .rounded(5).cursor_pointer().hover((style) => style.bg(p.hover))
+      .tooltip("Open teams navigation (m)").accessibility_label("Open teams navigation (m)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        this.toggleNavDrawer(cx);
+      })
+      .child(icon(team ? teamIconName(team) : allTeams ? "layers" : "linear", team ? 13 : 14, p.ink(team?.color || p.accent, p.chrome, 3)))
+      .child(div().id("workspace-label").min_w(0).flex_shrink(1).truncate().font_semibold()
+        .text_size(11.5).text_color(p.ink(p.fg, p.chrome)).child(allTeams ? "All teams" : team?.name || workspaceLabel || "Linear"))
+      .child(icon("chevron-down", 10, p.ink(p.muted, p.chrome)))
+      .when(waiting > 0, (el) => el.child(this.navDot("nav-trigger-triage-dot", waiting, p, p.chrome, inTeamTriage ? "other team Triage" : "Triage")));
+  }
+
+  renderSectionHeader(p) {
+    const mode = this.mode === "view-detail" ? "views" : this.mode === "doc-detail" ? "home" : this.mode;
+    const section = TEAM_SECTIONS.find((section) => section.mode === mode) ?? { label: "Initiatives", icon: "sparkles" };
+    const count = mode === "triage" ? teamTriageIssues(this.issues, this.ws, this.effectiveTeamId()).active.length : null;
+    return h_flex().id("active-section-header").h(25).min_w(0).pl(2).pr(6).gap(5).items_center()
+      .rounded(5).cursor_pointer().hover((s) => s.bg(p.hover)).tooltip("Open teams navigation (m)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        this.toggleNavDrawer(cx);
+      })
+      .child(icon(section.icon, 13, p.muted))
+      .child(div().min_w(0).truncate().font_semibold().text_size(12).child(section.label))
+      .when(count !== null, (el) => el.child(this.teamBadge(count, p)));
+  }
+
+  teamBadge(value, p, glass = false) {
+    return div().flex_none().px(5).py(1).rounded(5).bg(glass ? p.glass.badge : p.raised).text_size(10)
+      .text_color(glass ? p.glass.muted : p.ink(p.muted, p.raised)).child(String(value));
+  }
+
+  teamScrollRegion(id, handle, children, gap = 4, { px = 10, py = 12 } = {}) {
+    return div().flex_1().min_h(0).relative()
+      .child(v_flex().id(id).absolute().inset_0().overflow_y_scroll().track_scroll(handle)
+        .px(px).py(py).gap(gap).children(children))
+      .child(Scrollbar.vertical(id).absolute().inset_0());
+  }
+
+  renderNavDrawer(p, ws, workspaceLabel, workspaceOptions, initiatives, navItems, bare = false) {
+    const g = p.glass;
+    const teams = this.metas?.[ws]?.teams ?? [];
+    const rows = [];
+    const active = this.effectiveTeamId(ws);
+    const stopDown = (_e, cx) => cx.stop_propagation();
+    const addAction = (action, selected, rowIndex = rows.length) => {
+      const index = navItems.length;
+      const activate = (cx) => {
+        this.navFocusIdx = index;
+        action(cx);
+      };
+      navItems.push({ activate, selected, rowIndex });
+      return { activate, focused: this.navFocusVisible && this.navFocusIdx === index };
+    };
+    const addRow = (id, label, glyph, action, options = {}) => {
+      const { activate, focused } = addAction(action, options.active);
+      rows.push(this.compactNavRow(id, label, glyph, p, activate, { glass: true, focused, ...options }));
+    };
+    const workspaceLabelNode = div().flex_1().min_w(0).truncate().font_semibold().text_size(11.5)
+      .child(workspaceLabel || "Linear");
+    let label = workspaceLabelNode;
+    if (workspaceOptions.length > 1) {
+      const { activate, focused } = addAction((cx) => {
+        this.navWorkspacePickerOpen = !this.navWorkspacePickerOpen;
+        if (this.navWorkspacePickerOpen) this.navScroll.scroll_to_item(0);
+        cx.notify();
+      }, false, 0);
+      label = h_flex().id("nav-workspace-toggle").flex_1().min_w(0).h(26).px(4).items_center().gap(4)
+        .rounded(6).cursor_pointer().tooltip("Switch workspace (w)")
+        .when(focused, (el) => el.bg(g.hover)).hover((style) => style.bg(g.hover))
+        .on_mouse_down("left", stopDown).on_click((_e, cx) => { cx.stop_propagation(); activate(cx); })
+        .child(workspaceLabelNode)
+        .child(icon(this.navWorkspacePickerOpen ? "chevron-down" : "chevron-right", 10, g.muted));
+      if (this.navWorkspacePickerOpen) {
+        rows.push(this.teamHeading("Workspaces", p, g.effectiveSurface, g.muted));
+        for (const option of workspaceOptions) {
+          addRow("nav-ws-" + option.value, option.label, option.current ? "check" : option.icon,
+            (cx) => {
+              if (option.current) this.toggleNavDrawer(cx);
+              else this.selectWorkspace(option.value, cx);
+            }, { trailing: this.teamBadge(option.count, p, true) });
+        }
+      }
+    }
+    if (initiatives.length) {
+      addRow("nav-initiatives", "Initiatives", "sparkles", (cx) => {
+        this.toggleNavDrawer(cx);
+        this.openInitiativesView(cx);
+      }, { active: this.mode === "initiatives", trailing: this.teamBadge(initiatives.length, p, true) });
+    }
+    if (teams.length > 1) {
+      addRow("nav-all-teams", "All teams", "layers", (cx) => this.selectTeamSection("all", "list", cx),
+        { active: active === "all" && this.mode === "list" });
+    }
+    if (teams.length) {
+      if (rows.length) rows.push(div().h(1).flex_none().mx(6).my(4).bg(g.divider));
+      const { activate, focused } = addAction((cx) => {
+        this.teamsSectionCollapsed = !this.teamsSectionCollapsed;
+        this.savePrefs();
+        cx.notify();
+      }, this.teamsSectionCollapsed && active !== "all" && this.mode !== "initiatives");
+      rows.push(h_flex().id("nav-teams-header").min_w(0).min_h(26).flex_none().items_center().gap(4)
+        .px(6).rounded(6).cursor_pointer().text_size(11).font_medium()
+        .when(focused, (el) => el.bg(g.hover)).text_color(g.muted)
+        .hover((style) => style.bg(g.hover).text_color(g.fg))
+        .on_mouse_down("left", stopDown).on_click((_e, cx) => { cx.stop_propagation(); activate(cx); })
+        .child("Your teams")
+        .child(icon(this.teamsSectionCollapsed ? "chevron-right" : "chevron-down", 10, g.muted)));
+    }
+    const activeSectionMode = this.mode === "view-detail" ? "views" : this.mode === "doc-detail" ? "home" : this.mode;
+    for (const team of this.teamsSectionCollapsed ? [] : teams) {
+      const expanded = this.expandedTeamIds.has(team.id);
+      const triage = teamTriageIssues(this.issues, ws, team.id, Date.now(), team.key);
+      const activeCount = triage.active.length;
+      const isActiveTeam = active === team.id && this.mode !== "initiatives";
+      const selected = isActiveTeam && !expanded;
+      const { activate, focused } = addAction((cx) => {
+        if (expanded) this.expandedTeamIds.delete(team.id);
+        else this.expandedTeamIds.add(team.id);
+        this.initializedTeamWorkspaces.add(ws);
+        this.savePrefs();
+        cx.notify();
+      }, isActiveTeam);
+      const bordered = selected && !focused;
+      rows.push(
+        h_flex().id("nav-team-" + team.id).min_w(0).min_h(26).flex_none().items_center().gap(6)
+          .px(bordered ? 5 : 6).rounded(6).cursor_pointer().text_size(11.5)
+          .when(focused, (el) => el.bg(g.hover))
+          .when(bordered, (el) => el.bg(g.selected).border_1().border_color(g.activeBorder))
+          .text_color(g.fg).hover((style) => style.bg(g.hover).text_color(g.fg))
+          .on_mouse_down("left", stopDown)
+          .on_click((_e, cx) => { cx.stop_propagation(); activate(cx); })
+          .child(icon(teamIconName(team), 13, team.color ? g.ink(team.color, 3) : g.accent))
+          .child(
+            h_flex().flex_1().min_w(0).gap(4).items_center()
+              .child(div().min_w(0).flex_shrink(1).truncate().when(isActiveTeam, (el) => el.font_semibold()).child(team.name))
+              .child(icon(expanded ? "chevron-down" : "chevron-right", 10, g.muted)),
+          )
+          .when(!expanded && activeCount > 0, (el) => el.child(this.navDot("nav-team-triage-dot-" + team.id, activeCount, p, g.effectiveSurface, "Triage", g.accent))),
+      );
+      if (!expanded) continue;
+      for (const section of TEAM_SECTIONS) {
+        if (section.mode === "triage" && !team.triageEnabled && !triage.total) continue;
+        const id = "nav-team-" + team.id + "-" + section.id;
+        addRow(id, section.label, section.icon, (cx) => this.selectTeamSection(team.id, section.mode, cx), {
+          indent: 20, active: isActiveTeam && activeSectionMode === section.mode,
+          trailing: section.mode === "triage" && activeCount > 0 ? this.navDot(id + "-dot", activeCount, p, g.effectiveSurface, "Triage", g.accent) : null,
+        });
+      }
+    }
+    if (this.navFocusNeedsReset) {
+      this.navFocusNeedsReset = false;
+      this.navFocusIdx = Math.max(0, navItems.findLastIndex((item) => item.selected));
+      this.navScroll.scroll_to_item(navItems[this.navFocusIdx]?.rowIndex ?? 0);
+    } else if (navItems.length) {
+      this.navFocusIdx = Math.max(0, Math.min(this.navFocusIdx, navItems.length - 1));
+    } else {
+      this.navFocusIdx = 0;
+    }
+    return h_flex().id("nav-drawer-backdrop").absolute().inset_0().p(6).gap(6).bg(g.scrim)
+      .on_mouse_down("left", stopDown)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleNavDrawer(cx); })
+      .child(v_flex().id("linear-nav-drawer").w(228).max_w(228).min_w(0).flex_shrink(1)
+        .h_full().relative().rounded(11).overflow_hidden().border_1().border_color(g.border).bg(g.surface).shadow_xl().text_color(g.fg)
+        .on_mouse_down("left", stopDown)
+        .on_click((_e, cx) => cx.stop_propagation())
+        .child(this.acrylicGrainLayer())
+        .child(div().h(1).flex_none().bg(g.specular))
+        .child(h_flex().h(bare ? 34 : 40).flex_none().px(10).gap(6).items_center()
+          .bg(g.header).border_b(1).border_color(g.divider)
+          .child(icon("linear", 14, g.accent)).child(label)
+          .child(this.glassIconBtn("nav-drawer-close", 13, "Close teams navigation (Esc)",
+            (cx) => this.toggleNavDrawer(cx), g)))
+        .child(this.teamScrollRegion("linear-nav-scroll", this.navScroll, rows, 2, { px: 6, py: 6 })))
+      .child(div().flex_1().min_w(12).h_full());
+  }
+
+  teamMessage(text, p) {
+    return div().px(6).py(4).text_size(11.5).text_color(p.ink(p.muted, p.bg)).child(text);
+  }
+
+  teamHeading(text, p, surface = p.bg, color = p.ink(p.muted, surface)) {
+    return div().px(6).pt(6).pb(2).text_size(11).font_semibold().text_color(color).child(text);
+  }
+
+  pinnedResourceRow(resource, p) {
+    const doc = resource.document;
+    const link = resource.entityExternalLink;
+    if (doc?.id) {
+      return this.compactNavRow("team-doc-" + doc.id, doc.title || "Untitled document", "file-text", p,
+        (cx) => this.openDocument(doc, cx), {
+          trailing: doc.url ? this.rowIconBtn("team-doc-external-" + doc.id, icon("external", 11, p.muted), "Open in Linear", (cx) => openUrl(doc.url, cx), p) : null,
+        });
+    }
+    if (!link?.url) return null;
+    return this.compactNavRow("team-link-" + resource.id, link.label || link.url, "link", p, (cx) => openUrl(link.url, cx));
+  }
+
+  renderTeamHome(team, p) {
+    const rows = [];
+    if (!team) return this.teamScrollRegion("linear-home-scroll", this.homeScroll, [this.teamMessage("Choose a team.", p)]);
+    const triage = teamTriageIssues(this.issues, this.ws, team.id, Date.now(), team.key);
+    const scope = { ws: this.ws, teamId: team.id, teamKey: team.key, excludeTriage: Boolean(team.triageEnabled) };
+    const count = statusCounts(filterIssues(this.issues, scope));
+    const issuesStatus = count.doing > 0 ? "doing" : count.due > 0 ? "due" : "all";
+    const issuesBadge = count.doing > 0
+      ? count.doing + " active · " + (count.due > 0 ? count.due + " due" : count.all + " open")
+      : count.due > 0 ? count.due + " due · " + count.all + " open" : count.all;
+    const projectCounts = projectTabCounts(this.projectsForWorkspace(this.ws).filter((project) => projectMatchesTeam(project, team.id)));
+    const projectTab = projectCounts.active === 0 && projectCounts.all > 0 ? "all" : "active";
+    const viewCount = customViewsForTeam(this.metas[this.ws]?.customViews, team.id).teamViews.length;
+    rows.push(this.teamHeading("Overview", p));
+    if (team.triageEnabled || triage.total) {
+      rows.push(this.compactNavRow("home-triage", "Triage", "state-triage", p,
+        (cx) => this.selectTeamSection(team.id, "triage", cx), {
+          trailing: h_flex().gap(5).items_center()
+            .when(triage.active.length > 0, (el) => el.child(this.navDot("home-triage-dot", triage.active.length, p, p.bg)))
+            .child(this.teamBadge(triage.active.length, p)),
+        }));
+    }
+    rows.push(
+      this.compactNavRow("home-issues", "Issues", "issues", p, (cx) => {
+        this.setProjectFilter("all");
+        this.selectTeamSection(team.id, "list", cx);
+        this.setListStatus(issuesStatus, cx);
+      }, { trailing: this.teamBadge(issuesBadge, p) }),
+      this.compactNavRow("home-projects", "Projects", "cube", p,
+        (cx) => {
+          this.projectTab = projectTab;
+          this.projectSearchText = "";
+          this.projectSearchInput.set_value("");
+          this.selectTeamSection(team.id, "projects", cx);
+        }, { trailing: this.teamBadge(projectCounts[projectTab], p) }),
+      this.compactNavRow("home-views", "Views", "layers", p,
+        (cx) => this.selectTeamSection(team.id, "views", cx), { trailing: this.teamBadge(viewCount, p) }),
+    );
+    const entry = this.teamHomeCache.get(this.resourceKey(team.id));
+    if (entry?.loading || (!entry && this.loading)) rows.push(this.teamMessage("Loading team resources…", p));
+    else if (entry?.error || entry?.data?.unavailable) rows.push(this.teamMessage("Team resources unavailable.", p));
+    else {
+      const data = entry?.data;
+      const grouped = new Map((data?.sections ?? []).map((section) => [section.id, { title: section.title, rows: [] }]));
+      for (const resource of data?.pinned ?? []) {
+        const row = this.pinnedResourceRow(resource, p);
+        if (!row) continue;
+        const id = resource.section?.id ?? null;
+        if (!grouped.has(id)) grouped.set(id, { title: resource.section?.title, rows: [] });
+        grouped.get(id).rows.push(row);
+      }
+      let hasRows = false;
+      for (const group of grouped.values()) {
+        if (!group.rows.length) continue;
+        hasRows = true;
+        rows.push(this.teamHeading(group.title || "Resources", p), ...group.rows);
+      }
+      if (!hasRows) rows.push(this.teamMessage("No pinned resources in Linear yet.", p));
+    }
+    return this.teamScrollRegion("linear-home-scroll", this.homeScroll, rows);
+  }
+
+  renderTriageActions(issue, p, detail = false, stripOnly = false, surface = p.bg) {
+    const team = this.metas?.[issue.ws]?.teams?.find((team) => team.id === issue.teamId || (!issue.teamId && team.key === issue.team));
+    const accept = team?.states?.find((state) => state.id === team.defaultTodoStateId && !["triage", "completed", "canceled"].includes(state.type))
+      ?? team?.states?.find((state) => state.type === "backlog")
+      ?? null;
+    const disabled = this.busyIssueIds.has(issue.id) || !this.activeKeyFor(issue.ws);
+    const snoozed = isSnoozedTriage(issue);
+    const mutation = (input, verb, cx) => {
+      this.snoozeIssueId = null;
+      this.error = null;
+      this.mutateIssue(issue, input, verb + " " + issue.identifier, cx);
+    };
+    const actions = h_flex().gap(3).flex_none().items_center();
+    const button = (id, glyph, label, enabled, callback) => {
+      const key = "triage-" + id + "-" + issue.id;
+      if (!enabled) return;
+      actions.child(detail ? this.pillActionBtn(key, glyph, label, label, callback, p)
+        : this.rowIconBtn(key, icon(glyph, 12, p.ink(p.muted, surface)), label, callback, p));
+    };
+    if (!disabled && !stripOnly) {
+      if (snoozed) {
+        button("unsnooze", "clock", "Unsnooze", true, (cx) => mutation({ snoozedUntilAt: null }, "Unsnoozed", cx));
+      } else {
+        button("accept", "check", "Accept", Boolean(accept), (cx) => mutation({ stateId: accept.id }, "Accepted", cx));
+        button("snooze", "clock", "Snooze", true, (cx) => {
+          this.snoozeIssueId = this.snoozeIssueId === issue.id ? null : issue.id;
+          cx.notify();
+        });
+        button("decline", "x", "Decline", Boolean(team?.canceledStateId),
+          (cx) => mutation({ stateId: team.canceledStateId }, "Declined", cx));
+      }
+    }
+    if (!detail && !stripOnly) return actions;
+    const group = v_flex().gap(4);
+    if (detail) group.child(actions);
+    if (!disabled && !snoozed && this.snoozeIssueId === issue.id) {
+      group.child(h_flex().gap(4).flex_wrap().children(SNOOZE_PRESETS.filter(({ id }) => id !== "clear").map(({ id, label }) =>
+        this.pillActionBtn("triage-preset-" + id + "-" + issue.id, "clock", label, "Snooze until " + label,
+          (cx) => mutation({ snoozedUntilAt: presetSnoozeIso(id) }, "Snoozed", cx), p))));
+    }
+    return group;
+  }
+
+  renderTriageList(p, teamId) {
+    const team = this.metas?.[this.ws]?.teams?.find((t) => t.id === teamId);
+    const triage = teamTriageIssues(this.issues, this.ws, teamId, Date.now(), team?.key);
+    const row = (issue, index) => {
+      const selected = index === this.selectedIdx;
+      const surface = selected ? p.selected : p.bg;
+      const mutedInk = p.ink(p.muted, surface);
+      const snoozeIso = isSnoozedTriage(issue) ? todayIso(new Date(issue.snoozedUntilAt)) : null;
+      const created = issueCreatedDate(issue.createdAt);
+      return v_flex().id("triage-row-" + issue.id).flex_none().px(9).py(7).gap(3).rounded(8)
+        .cursor_pointer().when(selected, (el) => el.bg(p.selected)).hover((style) => style.bg(p.hover))
+        .on_click((_e, cx) => {
+          this.selectedIdx = index;
+          this.openDetail(issue, cx, "triage");
+        })
+        .child(h_flex().gap(5).items_center()
+          .child(icon(priorityIconName(issue.priority), 12, p.priorityColor(issue.priority, surface)))
+          .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(mutedInk)
+            .when(Boolean(created?.title), (el) => el.tooltip(created.title))
+            .child([issue.identifier, created?.label].filter(Boolean).join(" · ")))
+          .child(this.renderTriageActions(issue, p, false, false, surface)))
+        .child(div().min_w(0).truncate().font_medium().text_color(p.ink(p.fg, surface)).child(issue.title))
+        .when(Boolean(issue.project || issue.labels?.length), (el) => el.child(div().min_w(0).truncate().text_size(10.5)
+          .text_color(mutedInk).child([issue.project, ...(issue.labels ?? []).map((label) => label.name)].filter(Boolean).join(" · "))))
+        .when(Boolean(snoozeIso), (el) => el.child(h_flex().child(this.teamBadge("Snoozed · " + shortDate(snoozeIso), p))))
+        .when(this.snoozeIssueId === issue.id, (el) => el.child(this.renderTriageActions(issue, p, false, true, surface)));
+    };
+    const rows = triage.active.map(row);
+    if (!rows.length) rows.push(this.teamMessage("No issues waiting in Triage.", p));
+    if (triage.snoozed.length) {
+      rows.push(this.compactNavRow("triage-snoozed-toggle", "Snoozed (" + triage.snoozed.length + ")",
+        this.snoozedExpanded ? "chevron-down" : "chevron-right", p, (cx) => {
+          this.snoozedExpanded = !this.snoozedExpanded;
+          cx.notify();
+        }));
+      if (this.snoozedExpanded) rows.push(...triage.snoozed.map((issue, index) => row(issue, triage.active.length + index)));
+    }
+    return this.teamScrollRegion("linear-triage-scroll", this.triageScroll, rows);
+  }
+
+  renderViewsList(team, p) {
+    const meta = this.metas?.[this.ws];
+    const groups = customViewsForTeam(meta?.customViews, team?.id);
+    const row = (view) => {
+      const url = customViewUrl(meta?.orgSlug, view);
+      const project = String(view.modelName).toLowerCase() === "project";
+      const trailing = h_flex().items_center().gap(4).child(this.teamBadge(project ? "Projects" : "Issues", p));
+      if (url) trailing.child(this.rowIconBtn("custom-view-external-" + view.id, icon("external", 11, p.muted),
+        "Open in Linear", (cx) => openUrl(url, cx), p));
+      return v_flex().gap(2).pb(4).flex_none()
+        .child(this.compactNavRow("custom-view-" + view.id, view.name, project ? "cube" : "layers", p,
+          (cx) => this.openCustomView(view, cx), { color: view.color || p.accent, trailing }))
+        .when(Boolean(view.description), (el) => el.child(div().pl(25).pr(6).min_w(0).truncate().text_size(10.5)
+          .text_color(p.ink(p.muted, p.bg)).child(view.description)));
+    };
+    const rows = groups.teamViews.length
+      ? groups.teamViews.map(row)
+      : meta?.customViewsUnavailable && !groups.workspaceViews.length
+        ? [this.teamMessage("Saved views unavailable. Refresh to retry.", p)]
+        : [this.teamMessage(team ? "No saved views in " + team.name + "." : "No saved team views.", p)];
+    if (groups.workspaceViews.length) rows.push(this.teamHeading("Workspace views", p), ...groups.workspaceViews.map(row));
+    return this.teamScrollRegion("linear-views-scroll", this.viewsScroll, rows);
+  }
+
+  renderResourceHeader(back, title, url, p, count = null) {
+    return h_flex().flex_none().px(10).pt(12).pb(8).gap(6).items_center().min_w(0)
+      .border_b(1).border_color(p.border)
+      .child(this.pillActionBtn("team-resource-back", "back", back, "Back to " + back + " (Esc)",
+        (cx) => this.selectTeamSection(this.effectiveTeamId(), back === "Home" ? "home" : "views", cx), p))
+      .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(title))
+      .when(count !== null, (el) => el.child(this.teamBadge(count, p)))
+      .when(Boolean(url), (el) => el.child(this.headerIconBtn("team-resource-open", icon("external", 12, p.muted),
+        "Open in Linear", (cx) => openUrl(url, cx), p).bg(p.bg)));
+  }
+
+  renderDocDetail(root, p) {
+    const entry = this.docCache.get(this.resourceKey(this.activeDoc?.id));
+    const doc = entry?.data ?? this.activeDoc;
+    const rows = [];
+    if (entry?.data?.content?.trim()) {
+      rows.push(TextView.markdown("linear-team-document-" + doc.id + "-" + entry.savedAt + "-" + p.key, doc.content)
+        .raw_html(false).on_link_click((url, cx) => openUrl(url, cx)));
+    } else {
+      rows.push(this.teamMessage(entry?.loading ? "Loading document…" :
+        entry?.error ? "Document unavailable. Refresh to retry." : "No document content.", p));
+    }
+    root.child(this.renderResourceHeader("Home", doc?.title ?? "Document", doc?.url, p))
+      .child(this.teamScrollRegion("linear-doc-scroll", this.docScroll, rows));
+  }
+
+  renderViewDetail(root, p, liveMatches) {
+    const view = this.activeCustomView;
+    const meta = this.metas?.[this.ws];
+    const entry = this.customViewCache.get(this.resourceKey(view?.id));
+    const data = entry?.data;
+    const rows = [];
+    if (data?.modelName === "Project") {
+      const countByProject = new Map();
+      for (const issue of this.issues) {
+        if (issue.ws === this.ws && issue.projectId) countByProject.set(issue.projectId, (countByProject.get(issue.projectId) ?? 0) + 1);
+      }
+      const completed = completedStatusForWorkspace(meta?.projectStatuses ?? []);
+      for (const project of data.projects) {
+        const current = this.projectOverrides.get(project.id)?.patch ?? project;
+        rows.push(this.renderProjectRow(current, false, countByProject.get(current.id) ?? 0, completed, this.ws, p, "view-detail"));
+      }
+    } else if (data) {
+      for (const item of data.issues) {
+        const override = this.localOverrides.get(item.id);
+        if (override?.closed) continue;
+        const updated = override?.patch ?? this.issues.find((issue) => issue.id === item.id);
+        const current = override?.patch ?? (updated && String(updated.updatedAt) >= String(item.updatedAt) ? updated : item);
+        rows.push(this.renderRow(current, false, liveMatches.get(item.id) ?? null, p, "view-detail"));
+      }
+    }
+    const count = rows.length;
+    if (!count) rows.push(this.teamMessage(entry?.loading ? "Loading saved view…" :
+      entry?.error ? "Saved view unavailable. Refresh to retry." : "No items in this view.", p));
+    root.child(this.renderResourceHeader("Views", view?.name ?? "Saved view", customViewUrl(meta?.orgSlug, view), p,
+      data ? String(count) + (data.truncated ? "+" : "") : null))
+      .child(this.teamScrollRegion("linear-view-detail-scroll", this.viewDetailScroll, rows));
+  }
+
+  renderTeamContent(root, p, bare, context) {
+    const { effectiveWs, workspaceLabel, pickerOptions, listBannerError, liveMatches } = context;
+    const teamId = this.effectiveTeamId(effectiveWs);
+    const team = this.metas?.[effectiveWs]?.teams?.find((team) => team.id === teamId);
+    const isResourceDetail = this.mode === "view-detail" || this.mode === "doc-detail";
+    root.child(this.renderListHeader(p, bare, workspaceLabel, null, !isResourceDetail));
+    if (listBannerError) root.child(div().px(10).child(this.teamMessage(listBannerError, p)));
+    if (this.listPicker) return root.child(this.renderListPicker(pickerOptions.workspace, p));
+    const body = v_flex().flex_1().min_h(0).relative();
+    if (this.mode === "home") body.child(this.renderTeamHome(team, p));
+    else if (this.mode === "triage") body.child(this.renderTriageList(p, teamId));
+    else if (this.mode === "views") body.child(this.renderViewsList(team, p));
+    else if (this.mode === "view-detail") this.renderViewDetail(body, p, liveMatches);
+    else this.renderDocDetail(body, p);
+    return root.child(body);
   }
 
   renderListGrouping(p, id, options, selected, shortcut, onSelect) {
@@ -4359,7 +5043,7 @@ export default class Linear extends View {
       }));
   }
 
-  renderListHeader(p, bare, workspaceLabel, activeProject, grouping, hasInitiatives) {
+  renderListHeader(p, bare, workspaceLabel, grouping, showSectionRow = true) {
     const refreshIcon = icon("refresh", 13, this.loading ? p.accent : p.muted);
     const overlay = props()?.overlay;
 
@@ -4374,23 +5058,15 @@ export default class Linear extends View {
           .gap(4)
           .items_center()
           .bg(p.chrome)
-          .child(icon("linear", 14, p.accent))
-          .when(Boolean(workspaceLabel), (el) => el.child(workspaceLabel))
-          .child(div().flex_1().min_w(0))
+          .child(this.renderNavTrigger(p, workspaceLabel))
           .child(this.headerIconBtn("btn-new", icon("plus", 14, p.muted), "New Linear issue (n)", (cx) => this.openCreateForm(cx), p))
           .child(this.headerIconBtn("btn-board", icon("board", 13.5, p.muted), "Open Kanban board (b)", () => this.openBoard(), p))
-          .child(this.headerIconBtn(
-            "btn-project",
-            icon("folder", 12.5, activeProject ? p.accent : this.listProjectPaneOpen ? p.fg : p.muted),
-            "Workspaces and project filters (p)",
-            (cx) => this.toggleListProjectPane(cx), p, this.listProjectPaneOpen,
-          ))
           .child(
             this.headerIconBtn(
               "btn-refresh",
               this.loading ? refreshIcon.spin(900) : refreshIcon,
               "Refresh workspace (r)",
-              (cx) => this.refresh(cx),
+              (cx) => this.refreshSection(cx),
               p,
             ),
           )
@@ -4400,17 +5076,19 @@ export default class Linear extends View {
             ),
           ),
       )
-      .child(
-        h_flex()
-          .id("list-mode-row")
-          .px(10)
-          .pt(12)
-          .gap(6)
-          .flex_wrap()
-          .justify_between()
-          .items_center()
-          .child(this.renderNavSwitcher(p, hasInitiatives))
-          .when(Boolean(grouping), (el) => el.child(grouping)),
+      .when(showSectionRow, (el) =>
+        el.child(
+          h_flex()
+            .id("list-mode-row")
+            .px(10)
+            .pt(12)
+            .gap(6)
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .child(this.renderSectionHeader(p))
+            .when(Boolean(grouping), (g) => g.child(grouping)),
+        ),
       );
   }
 
@@ -4498,10 +5176,10 @@ export default class Linear extends View {
       ));
   }
 
-  renderInitiativesList(root, p, bare, { initiatives, allProjects, workspaceLabel, hasProjectFilter, pickerOptions }) {
+  renderInitiativesList(root, p, bare, { initiatives, allProjects, workspaceLabel, pickerOptions }) {
     const projectsById = new Map(allProjects.map((project) => [project.id, project]));
     return root
-      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, null, true))
+      .child(this.renderListHeader(p, bare, workspaceLabel, null))
       .child(
         this.listPicker ? this.renderListPicker(pickerOptions.workspace, p) : div()
           .flex_1().min_h(0).relative()
@@ -4511,13 +5189,11 @@ export default class Linear extends View {
               .px(10).py(12).gap(3)
               .children(initiatives.map((initiative) => this.renderInitiative(initiative, projectsById, p))),
           )
-          .child(Scrollbar.vertical("linear-initiatives-list").absolute().inset_0())
-          .when(this.listProjectPaneOpen, (el) =>
-            el.child(this.renderProjectPane(null, pickerOptions.project, p, pickerOptions.workspace))),
+          .child(Scrollbar.vertical("linear-initiatives-list").absolute().inset_0()),
       );
   }
 
-  renderProjectRow(project, isSelected, openIssueCount, completedStatus, targetWs, p) {
+  renderProjectRow(project, isSelected, openIssueCount, completedStatus, targetWs, p, returnMode = "projects") {
     const isHovered = this.projectHoverId === project.id;
     const rowSurface = isHovered ? p.hover : isSelected ? p.selected : p.bg;
     const stColor = p.projectStatusColor(project.statusType, rowSurface);
@@ -4550,7 +5226,7 @@ export default class Linear extends View {
           cx.notify();
         }
       })
-      .on_click((_e, cx) => this.openProjectDetail(project, cx, "projects", targetWs))
+      .on_click((_e, cx) => this.openProjectDetail(project, cx, returnMode, targetWs))
       .child(
         h_flex()
           .h(18)
@@ -4660,7 +5336,6 @@ export default class Linear extends View {
     const {
       effectiveWs,
       workspaceLabel,
-      hasProjectFilter,
       hasWs,
       wsError,
       listBannerError,
@@ -4738,7 +5413,7 @@ export default class Linear extends View {
       : null;
 
     return root
-      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, grouping, hasInitiatives))
+      .child(this.renderListHeader(p, bare, workspaceLabel, grouping))
       .child(
         v_flex()
           .flex_none()
@@ -4890,9 +5565,7 @@ export default class Linear extends View {
                     ),
                   ),
               )
-              .child(Scrollbar.vertical("linear-projects-list").absolute().inset_0())
-              .when(this.listProjectPaneOpen, (el) =>
-                el.child(this.renderProjectPane(null, pickerOptions.project, p, pickerOptions.workspace))),
+              .child(Scrollbar.vertical("linear-projects-list").absolute().inset_0()),
       );
   }
 
@@ -4985,7 +5658,9 @@ export default class Linear extends View {
             this.headerIconBtn(
               "proj-detail-back",
               icon("back", 13.5, p.muted),
-              this.projectDetailReturnMode === "detail" ? "Back to issue (Esc)" : "Back to projects (Esc)",
+              this.projectDetailReturnMode === "detail" ? "Back to issue (Esc)" :
+                this.projectDetailReturnMode === "view-detail" ? "Back to saved view (Esc)" :
+                  this.projectDetailReturnMode === "list" ? "Back to issues (Esc)" : "Back to projects (Esc)",
               (cx) => this.exitProjectDetail(cx),
               p,
             ),
@@ -5694,8 +6369,18 @@ export default class Linear extends View {
       );
   }
 
+  palette() {
+    const raw = theme();
+    const sig = themeSignature(raw);
+    if (this.paletteSig !== sig || !this.paletteCache) {
+      this.paletteSig = sig;
+      this.paletteCache = themmeyPalette(raw);
+    }
+    return this.paletteCache;
+  }
+
   render(_cx) {
-    const p = themmeyPalette(theme());
+    const p = this.palette();
     const bare = Boolean(props()?.bare);
     const liveCfg = this.liveConfig();
 
@@ -5707,7 +6392,11 @@ export default class Linear extends View {
     const hasWs = effectiveWs !== "all";
     const initiatives = hasWs ? this.initiativesForWorkspace(effectiveWs) : [];
     const hasInitiatives = initiatives.length > 0;
-    const allProjects = hasWs ? this.projectsForWorkspace(effectiveWs) : [];
+    const teamId = this.effectiveTeamId(effectiveWs);
+    const workspaceTeams = this.metas?.[effectiveWs]?.teams ?? [];
+    const activeTeam = workspaceTeams.find((team) => team.id === teamId);
+    const workspaceProjects = hasWs ? this.projectsForWorkspace(effectiveWs) : [];
+    const allProjects = this.mode === "initiatives" ? workspaceProjects : workspaceProjects.filter((project) => projectMatchesTeam(project, teamId));
     const wsIssueCount = hasWs ? (activeWorkspace?.count ?? 0) : this.issues.length;
     const wsTruncated = hasWs ? Boolean(this.metas?.[effectiveWs]?.issuesTruncated) : false;
     const wsError = hasWs ? (this.errorsByWs?.[effectiveWs] ?? null) : null;
@@ -5724,21 +6413,24 @@ export default class Linear extends View {
     const detailProject = this.currentDetailProject();
     const scope = {
       ws: effectiveWs,
+      teamId: this.mode === "initiatives" ? "all" : teamId,
+      teamKey: activeTeam?.key,
+      excludeTriage: activeTeam ? Boolean(activeTeam.triageEnabled) : workspaceTeams.some((team) => team.triageEnabled),
       repoScope: effectiveRepoScope,
       repoTeams: spaceScope.teams,
       repoProjects: spaceScope.projects,
     };
     const { projects, ungroupedCount } = projectsForScope(this.issues, this.metas, scope);
-    const exactProject = this.listProjectId
-      ? allProjects.find((project) => project.id === this.listProjectId)
-        ?? { id: this.listProjectId, name: this.project }
-      : null;
-    const exactProjectIssues = exactProject ? this.issues.filter((issue) =>
+    const exactProject = this.listProjectId ? allProjects.find((project) => project.id === this.listProjectId) : null;
+    const matchedProject = allProjects.find((project) => project.name === this.project);
+    const filterProject = this.listProjectId ? exactProject ?? { id: this.listProjectId, name: this.project } : null;
+    const chipProject = this.listProjectId ? exactProject : this.project !== "__none__" ? matchedProject : null;
+    const exactProjectIssues = filterProject ? filterIssues(this.issues, scope).filter((issue) =>
       issue.ws === effectiveWs &&
-      issue.projectId === exactProject.id,
+      issue.projectId === filterProject.id,
     ) : null;
-    if (exactProject && !projects.some((project) => project.name === exactProject.name)) {
-      projects.push({ id: exactProject.name, name: exactProject.name, count: exactProjectIssues.length });
+    if (filterProject && !projects.some((project) => project.name === filterProject.name)) {
+      projects.push({ id: filterProject.name, name: filterProject.name, count: exactProjectIssues.length });
     }
 
     const wsLoaded = hasWs
@@ -5748,18 +6440,18 @@ export default class Linear extends View {
       this.project === "__none__"
         ? ungroupedCount === 0
         : !projects.some((pr) => pr.name === this.project);
-    const effectiveProject = exactProject?.name ?? (
+    const effectiveProject = filterProject?.name ?? (
       this.project !== "all" && !this.loading && wsLoaded && projectMissing
         ? "all"
         : this.project);
 
-    const listFilters = { ...scope, project: exactProject ? "all" : effectiveProject, milestone: this.milestone };
+    const listFilters = { ...scope, project: filterProject ? "all" : effectiveProject, milestone: this.milestone };
     const issueCandidates = exactProjectIssues && this.milestone !== "all"
       ? exactProjectIssues.filter((issue) => issue.milestoneId === this.milestone)
       : exactProjectIssues ?? this.issues;
     const counts = statusCounts(filterIssues(issueCandidates, listFilters));
-    const hasProjectFilter = Boolean(exactProject) || effectiveProject !== "all";
-    const isWorkspaceTotal = effectiveRepoScope === "all" && !hasProjectFilter && this.milestone === "all";
+    const hasProjectFilter = Boolean(filterProject) || effectiveProject !== "all";
+    const isWorkspaceTotal = effectiveRepoScope === "all" && !hasProjectFilter;
     const filtered = filterIssues(issueCandidates, { ...listFilters, status: this.status, text: this.text });
     const groups = groupIssues(filtered, this.groupBy);
 
@@ -5826,23 +6518,8 @@ export default class Linear extends View {
     const clampedProjIdx =
       visibleProjectsFlat.length > 0 ? Math.min(Math.max(0, this.projectSelectedIdx), visibleProjectsFlat.length - 1) : 0;
 
-    const pickerOptions = {
-      workspace: workspaceOptions,
-      project: projectPickerOptions(projects, ungroupedCount,
-        projects.reduce((total, project) => total + project.count, ungroupedCount), effectiveWs, effectiveProject),
-    };
-    // A real project can share a name with a special filter or another project.
-    if (exactProject) {
-      for (const option of pickerOptions.project) {
-        option.current = option.id.startsWith("pf-item-") && option.value === exactProject.name;
-        if (option.current) {
-          option.projectId = exactProject.id;
-          option.count = exactProjectIssues.length;
-        }
-      }
-    }
-    const activeProject = pickerOptions.project.find((option) => option.current);
-    const projectName = exactProject?.name ?? activeProject?.label ?? effectiveProject;
+    const pickerOptions = { workspace: workspaceOptions };
+    const projectName = filterProject?.name ?? (effectiveProject === "__none__" ? "No project" : effectiveProject);
     const milestoneTarget = this.milestone !== "all" && hasProjectFilter ? this.listMilestoneTarget() : null;
     const milestoneName = milestoneTarget
       ? this.projectMilestones.get(`${milestoneTarget.ws}:${milestoneTarget.projectId}`)?.milestones
@@ -5852,12 +6529,14 @@ export default class Linear extends View {
     const projLabel = milestoneName ? `${projectName} › ${milestoneName}` : projectName;
     const issueSearchActive = Boolean(this.text.trim());
 
+    const navItems = [];
     const root = v_flex()
       .id("linear")
+      .relative()
       .size_full()
       .min_h(0)
       .track_focus(this.focusHandle)
-      .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat))
+      .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat, navItems))
       .when(!bare, (el) => el.rounded(10).overflow_hidden().border_1().border_color(p.border))
       .bg(p.bg)
       .text_color(p.fg)
@@ -5872,29 +6551,38 @@ export default class Linear extends View {
     if (this.mode === "create") {
       return root.child(this.renderCreateForm(p, bare));
     }
-    const workspaceName = this.metas?.[effectiveWs]?.orgName || wsLabel;
-    const workspaceLabel = hasWs
-      ? div()
-          .id("workspace-label")
-          .min_w(0)
-          .max_w(110)
-          .flex_shrink(1)
-          .truncate()
-          .text_size(11)
-          .text_color(p.muted)
-          .tooltip(`${workspaceName}${workspaceOptions.length > 1 ? " · Switch workspace (W)" : ""}`)
-          .child(wsLabel)
-      : null;
+    const workspaceLabel = wsLabel;
+    const body = v_flex().size_full().min_h(0);
+    root.child(this.renderTopLevel(body, p, bare, {
+      effectiveWs, workspaceLabel, pickerOptions, listBannerError, initiatives, allProjects,
+      hasProjectFilter, hasInitiatives, hasWs, wsError, tabCounts, projGroups, clampedProjIdx,
+      pages, listPage, clampedSelectedIdx, liveMatches, issueSearchActive, wsTruncated, counts,
+      projLabel, chipProject, wsIssueCount, isWorkspaceTotal, visibleFlat, hasSpaceMatch, effectiveRepoScope, spaceScope,
+    }));
+    if (this.navDrawerOpen) root.child(this.renderNavDrawer(p, effectiveWs, workspaceLabel, workspaceOptions, initiatives, navItems, bare));
+    return root;
+  }
+
+  renderTopLevel(root, p, bare, context) {
+    const {
+      effectiveWs, workspaceLabel, pickerOptions, listBannerError, initiatives, allProjects,
+      hasProjectFilter, hasInitiatives, hasWs, wsError, tabCounts, projGroups, clampedProjIdx,
+      pages, listPage, clampedSelectedIdx, liveMatches, issueSearchActive, wsTruncated, counts,
+      projLabel, chipProject, wsIssueCount, isWorkspaceTotal, visibleFlat, hasSpaceMatch, effectiveRepoScope, spaceScope,
+    } = context;
+    const wsLabel = workspaceLabel;
+    if (["home", "triage", "views", "view-detail", "doc-detail"].includes(this.mode)) {
+      return this.renderTeamContent(root, p, bare, context);
+    }
     if (this.mode === "initiatives" && hasInitiatives) {
       return this.renderInitiativesList(root, p, bare, {
-        initiatives, allProjects, workspaceLabel, hasProjectFilter, pickerOptions,
+        initiatives, allProjects, workspaceLabel, pickerOptions,
       });
     }
     if (this.mode === "projects") {
       return this.renderProjectsList(root, p, bare, {
         effectiveWs,
         workspaceLabel,
-        hasProjectFilter,
         hasWs,
         wsError,
         listBannerError,
@@ -5980,9 +6668,9 @@ export default class Linear extends View {
         .child(icon("search", 12.5, issueSearchActive ? p.accent : p.muted));
 
     return root
-      .child(this.renderListHeader(p, bare, workspaceLabel, hasProjectFilter, this.renderListGrouping(
+      .child(this.renderListHeader(p, bare, workspaceLabel, this.renderListGrouping(
         p, "group", GROUP_MODES, this.groupBy, "g to cycle", (id, _e, cx) => this.setGroupBy(id, cx),
-      ), hasInitiatives))
+      )))
       .child(
         v_flex()
           .flex_none()
@@ -6044,19 +6732,20 @@ export default class Linear extends View {
                         .text_color(p.fg)
                         .hover((s) => s.bg(p.hover))
                         .role("button")
-                        .accessibility_label(`Change project filter: ${projLabel}`)
-                        .tooltip(`Change project filter: ${projLabel} (p)`)
+                        .accessibility_label(chipProject ? "Open project details" : "View projects")
+                        .tooltip(chipProject ? "Open project details" : "View projects")
                         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                         .on_click((_e, cx) => {
                           cx.stop_propagation();
-                          this.toggleListProjectPane(cx);
+                          if (chipProject) this.openProjectDetail(chipProject, cx, "list");
+                          else this.openProjectsView(cx);
                         })
                         .child(div().flex_none().child(icon("folder", 11, p.accent)))
                         .child(div().min_w(0).truncate().child(projLabel)),
                     )
                     .child(
                       this.rowIconBtn("project-filter-clear", icon("x", 11, p.muted), "Clear project filter", (cx) =>
-                        this.pickListProject("all", "all", false, cx), p).role("button"),
+                        this.pickListProject("all", "all", cx), p).role("button"),
                     ),
                 ),
             ),
@@ -6243,9 +6932,7 @@ export default class Linear extends View {
                 ),
               ),
           )
-          .child(Scrollbar.vertical("linear-list").absolute().inset_0())
-          .when(this.listProjectPaneOpen, (el) =>
-            el.child(this.renderProjectPane(null, pickerOptions.project, p, pickerOptions.workspace))),
+          .child(Scrollbar.vertical("linear-list").absolute().inset_0()),
       );
   }
 }

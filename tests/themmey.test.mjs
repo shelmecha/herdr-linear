@@ -4,10 +4,13 @@ import assert from "node:assert/strict";
 import {
   ROLE_CONTRAST,
   SUBTLE_CONTRAST,
+  ACRYLIC_GRAIN_MAX_ALPHA,
   normalizeHex,
+  luminance,
   contrast,
   readableOn,
   themmeyPalette,
+  withAlpha,
 } from "../mods/linear/themmey.js";
 
 const DRACULA_THEMMEY = {
@@ -66,6 +69,86 @@ const SAKURA_LIGHT_THEMMEY = {
   ansi6: "#7de2f7",
   ansi9: "#e06c4f",
 };
+
+test("withAlpha sanitizes the RGB base and clamps and rounds opacity", () => {
+  assert.equal(withAlpha(" #ABC ", 0.5), "#aabbcc80");
+  assert.equal(withAlpha("#123456ff", 0.05), "#1234560d");
+  assert.equal(withAlpha("#000", -1), "#02030500");
+  assert.equal(withAlpha("#FFFFFF", 2), "#fcfdfeff");
+  assert.equal(withAlpha("invalid", NaN), "#1e1e2e00");
+});
+
+test("glass ink meets 4.5:1 on the composited drawer layers in both polarities", () => {
+  const composite = (under, fill) => {
+    const [r, g, b, alpha] = fill.slice(1).match(/../g).map((byte) => parseInt(byte, 16));
+    const channels = under.slice(1).match(/../g).map((byte) => parseInt(byte, 16));
+    return "#" + [r, g, b].map((over, index) => {
+      const base = channels[index];
+      return Math.round(base + (over - base) * (alpha / 255)).toString(16).padStart(2, "0");
+    }).join("");
+  };
+  const themes = [
+    ["Dracula", DRACULA_THEMMEY, true],
+    ["Sakura Light", SAKURA_LIGHT_THEMMEY, false],
+    ["Solarized Dark bright selection", { surface: "#002b36", canvas: "#00212b", popover: "#073642", raised: "#073642", hover: "#194854", selected: "#268bd2", foreground: "#eee8d5", accent: "#268bd2" }, true],
+    ["multi-hue adversarial dark", { surface: "#1f1c2e", canvas: "#171422", chrome: "#c02dc8", popover: "#8e6a68", raised: "#333545", hover: "#504060", selected: "#604470", foreground: "#f8f8f2", accent: "#bd93f9" }, true],
+    ["near black", { surface: "#010102", foreground: "#fff" }, true],
+    ["near white", { surface: "#fefefe", foreground: "#000" }, false],
+    ["bright dark surfaces", { surface: "#757575", canvas: "#747474", raised: "#fff", hover: "#fff", selected: "#fff" }, true],
+    ["dim light surfaces", { surface: "#777777", popover: "#000", raised: "#000", hover: "#000", selected: "#000" }, false],
+  ];
+  for (const [name, theme, isDark] of themes) {
+    const p = themmeyPalette(theme);
+    const g = p.glass;
+    assert.equal(p.isDark, isDark, name);
+    const alphaTokens = ["scrim", "surface", "header", "border", "specular", "divider", "hover", "selected", "activeBorder", "badge"];
+    for (const token of alphaTokens) {
+      assert.match(g[token], /^#[0-9a-f]{8}$/, `${name} ${token}`);
+      assert.doesNotMatch(g[token], /^#(?:000000|ffffff)/, `${name} ${token}`);
+      const alpha = parseInt(g[token].slice(-2), 16) / 255;
+      assert.ok(alpha > 0 && alpha < 0.95, `${name} ${token} must stay translucent (got ${alpha.toFixed(2)})`);
+    }
+    const scrimAlpha = parseInt(g.scrim.slice(-2), 16) / 255;
+    const surfaceAlpha = parseInt(g.surface.slice(-2), 16) / 255;
+    assert.ok(scrimAlpha < surfaceAlpha, `${name} scrim must be lighter than glass surface`);
+    const transmission = (1 - scrimAlpha) * (1 - surfaceAlpha);
+    assert.ok(transmission >= 0.04 && transmission <= 0.25, `${name} combined glass transmission out of range (${transmission.toFixed(3)})`);
+    const order = (a, b) => (isDark ? -1 : 1) * (luminance(a) - luminance(b));
+    const surfaces = [...new Set([p.bg, p.canvas, p.chrome, p.popover, p.raised, p.hover, p.selected, p.input])];
+    const [worstSurface] = [...surfaces].sort(order);
+    const candidates = [worstSurface];
+    for (const under of surfaces) {
+      const base = composite(composite(under, g.scrim), g.surface);
+      const layers = (surface) => {
+        const [header, hover, selected, badge] = [g.header, g.hover, g.selected, g.badge].map((fill) => composite(surface, fill));
+        return [surface, header, hover, selected, badge,
+          composite(header, g.hover), composite(hover, g.badge), composite(selected, g.badge)];
+      };
+      const ungrained = layers(base);
+      candidates.push(...ungrained.slice(0, 5));
+      const grained = layers(composite(base, withAlpha(isDark ? "#fcfdfe" : "#020305", ACRYLIC_GRAIN_MAX_ALPHA / 255)));
+      for (const bg of [...ungrained, ...grained]) {
+        for (const role of ["fg", "muted", "dim", "accent"]) {
+          assert.match(g[role], /^#[0-9a-f]{6}$/);
+          assert.ok(contrast(bg, g[role]) >= ROLE_CONTRAST, `${name}: ${role} ${g[role]} on ${bg}`);
+          assert.equal(luminance(g[role]) > luminance(bg), isDark, `${name}: ${role} ink polarity`);
+        }
+        // Polarity-aware glass icon solver preserves >= 3:1 across resting and stacked glass layers even for dark/pale/mid custom colors.
+        for (const iconHex of ["#262626", "#e2e2e2", "#008040", "#00aff1", "#f2994a"]) {
+          const solved = g.ink(iconHex, 3);
+          assert.match(solved, /^#[0-9a-f]{6}$/);
+          assert.ok(contrast(bg, solved) >= 3, `${name}: g.ink(${iconHex}, 3) -> ${solved} on ${bg} = ${contrast(bg, solved).toFixed(2)}`);
+          assert.equal(luminance(solved) > luminance(bg), isDark, `${name}: g.ink(${iconHex}, 3) polarity on ${bg}`);
+        }
+      }
+    }
+    assert.equal(g.effectiveSurface, candidates.sort(order)[0], name);
+  }
+  // Cache-busting key invalidates when glass-specific theme tokens change.
+  assert.notEqual(themmeyPalette({ canvas: "#111122" }).key, themmeyPalette({ canvas: "#222233" }).key);
+  assert.notEqual(themmeyPalette({ popover: "#111122" }).key, themmeyPalette({ popover: "#222233" }).key);
+  assert.notEqual(themmeyPalette({ border: "#111122" }).key, themmeyPalette({ border: "#222233" }).key);
+});
 
 test("themmeyPalette enforces WCAG contrast and avoids pure #000/#fff across Dark and Light Themmey themes", () => {
   for (const [name, rawTheme] of [

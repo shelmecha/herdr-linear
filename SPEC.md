@@ -2,6 +2,11 @@
 
 Build a best-in-class, 100% pure `gpui-kit` JS Linear integration for Herdr Desktop (`0.1.18+`) across Windows, macOS, and Linux, with zero external Go/Rust binaries and zero LLM/MCP token overhead.
 
+The left sidebar opens from the toolbar label or `m` and contains workspaces, Initiatives, and teams. Use arrows or `j`/`k` to focus a row and Enter to activate it. Team Home loads pinned
+resources on demand, and Views open read-only saved result sets. Triage has a
+separate queue with accept, snooze, and decline actions. Team selection scopes
+Issues, Projects, and the board. Workspace Initiatives stay in the drawer.
+
 ## 1. Repository Layout
 ```
 herdr-linear/
@@ -104,13 +109,13 @@ herdr-linear/
   - Once per calendar day (tracked in `localStorage` key `herdr.linear.toasted.<YYYY-MM-DD>`), if 1+ issues have `dueDate <= todayIso()`, fires a concise native Herdr `notify({ title: "Linear: Due today", body: ..., level: "warning", timeout: 7000 })` toast!
 
 ### Epic E: Project Filter, Collapsible Grouping (`None` · `Project` · `State`), Kanban Board Overlay (`⤢`), & Keyboard Nav
-- **Project pane:** Issues and Projects share New issue, Board, Folder and Refresh. Folder or `p` opens workspace choices above the project filters. Choosing a workspace keeps the current tab. Choosing a project shows matching Issues. The issue list project chip opens the same pane. Project rows show workspace and space scoped issue counts. Selecting a project keeps the pane open and clears the milestone filter. Selecting a milestone, `All milestones`, or `All projects` closes it. Project and milestone filters are persisted and synchronized on the bus. Status counts respect both filters.
+- **Toolbar and filters:** Top-level views share New issue, Board, and Refresh, plus Close in overlays. The sidebar header expands workspace choices when multiple workspaces are available. The Issues project chip opens Project Detail, where the Issues tab can be narrowed to a milestone. The chip’s × clears both project and milestone filters. List filters are persisted and synchronized on the bus, and status counts respect both filters.
 - **Group-by toggle** (`Flat` · `By Project` · `By State`) with collapsible section headers (persisted in `localStorage`)!
 - **`⤢` (`Board`) button in header:** Opens `mods/linear-board` (`1060×720` overlay dialog) sharing the exact same live bus (`globalThis[Symbol.for("herdr.linear.bus.v2")]`) so you get a full-width multi-column Kanban view (`Backlog & Triage`, `Todo`, `In Progress`, `In Review`) with Project/Workspace/Space filters, Due pills, live Agent spinners, and 1-click `Move`, `Agent`, or `Inspect`!
 - **Keyboard navigation** when `#linear` is focused (and no text input has focus): `j`/`down` & `k`/`up` select row, `Enter` opens detail, `Esc` returns to list, `Shift+P` switches between `Issues` and `Projects`, `n` opens New Issue, `b` opens Kanban Board, `g` cycles grouping (`Flat` -> `Project` -> `State` in Issues; `Status` <-> `Flat` in Projects), `r` refreshes!
 
 ### Epic F: Native Linear Projects View, Project Detail (`Overview` / `Issues`), & Project Completion
-- **Header mode switch (`Issues | Projects` / `Shift+P`):** Switch between the Issues list and the workspace's Projects list from the panel header, via `Shift+P`, or from the `"Manage projects →"` footer inside the list project pane.
+- **Issues and Projects:** Choose either view under its team in the left sidebar or switch between the two with `Shift+P`.
 - **Projects list:** Status tabs (`All`, `Active`, `Backlog`, `Completed`, `Canceled`) with live counts (`1`–`5`), instant search (`/`), collapsible `Status | Flat` grouping (`g`), progress bars, health/priority/open-issue/milestone/target-date badges, browser open (`↗`), and 1-click **Mark Completed** (`projectUpdate(id, { statusId })`).
 - **Project Detail (`Overview` & `Issues` tabs):** Open from any project row or by clicking the project name in an issue's meta line. `Overview` loads Markdown `content`, latest `projectUpdates`, and `projectMilestones` on demand, with inline **Status**, **Priority**, and **Target Date** pickers, 1-click header **Complete**, and `+ Issue` pre-filled for the project. Clicking a milestone switches to the `Issues` tab filtered to that milestone; opening an issue returns to Project Detail on Back/`Esc`.
 - **Refresh safety & peer sync:** `allProjects` preserves completed/canceled projects for the Projects view while keeping `meta.projects` strictly open-only for issue pickers, auto-scoping, and Kanban; `projectOverrides` (`reconcileRefreshedProjects`) protects local project edits and completions against slow refreshes and syncs peers cleanly.

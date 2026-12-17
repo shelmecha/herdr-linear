@@ -144,7 +144,7 @@ test("list key actions map status keys and confine navigation to an open picker"
   }
   assert.deepEqual(listKeyAction("enter", "workspace"), { type: "pick" });
   assert.deepEqual(listKeyAction("escape", "workspace"), { type: "close-picker" });
-  assert.deepEqual(listKeyAction("p", "workspace", 2), { type: "toggle-project" });
+  assert.equal(listKeyAction("p", "workspace", 2), null);
   assert.deepEqual(listKeyAction("w", "workspace", 2), { type: "toggle-picker", picker: "workspace" });
   assert.equal(listKeyAction("w", null, 1), null);
   assert.equal(listKeyAction("ctrl-1"), null);
@@ -164,7 +164,7 @@ test("status counts share the filter predicates within the supplied workspace an
   ];
   const scope = { ws: "personal", repoScope: "space", repoTeams: ["APP"] };
   const counts = statusCounts(filterIssues(base, scope));
-  assert.deepEqual(counts, { all: 4, due: 2, todo: 1, doing: 1, backlog: 2 });
+  assert.deepEqual(counts, { all: 4, due: 2, todo: 1, doing: 1, backlog: 1 });
   for (const [status, count] of Object.entries(counts)) {
     assert.equal(filterIssues(base, { ...scope, status }).length, count);
   }
@@ -1724,6 +1724,7 @@ test("project model helpers: tabs, filtering, sorting, grouping, progress, dates
   assert.deepEqual(projectListKeyAction("shift-p", null, 2), { type: "issues" });
   assert.deepEqual(projectListKeyAction("w", null, 2), { type: "toggle-picker", picker: "workspace" });
   assert.equal(projectListKeyAction("w", null, 1), null);
+  assert.equal(projectListKeyAction("p", null, 2), null);
   assert.deepEqual(projectListKeyAction("down", "workspace", 2), { type: "move-picker", delta: 1 });
   assert.deepEqual(projectListKeyAction("enter", "workspace", 2), { type: "pick" });
   assert.deepEqual(projectListKeyAction("escape", "workspace", 2), { type: "close-picker" });

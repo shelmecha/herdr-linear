@@ -155,13 +155,14 @@ const icon = (name, size = 12, color = null) => {
 const prioIcon = (p) =>
   p === 1 ? "prio-urgent" : p === 2 ? "prio-high" : p === 3 ? "prio-med" : p === 4 ? "prio-low" : "prio-none";
 
+const TRIAGE_COLUMN = { id: "triage", title: "Triage", icon: "state-triage", stateType: "triage", match: (issue) => issue.stateType === "triage" };
 const COLUMNS = [
   {
     id: "backlog",
-    title: "Backlog & Triage",
+    title: "Backlog",
     icon: "state-backlog",
     stateType: "backlog",
-    match: (i) => i.stateType === "triage" || i.stateType === "backlog",
+    match: (i) => i.stateType === "backlog",
   },
   {
     id: "todo",
@@ -841,7 +842,11 @@ export default class LinearBoard extends View {
 
     this.focusHandle = cx.focus_handle();
     this.searchInput = InputState.new({ placeholder: "Filter cards…" });
+    this.teamId = "all";
+    this.lastBusTeam = "all";
+    this.showTriage = false;
     this.colScrolls = {
+      triage: ScrollHandle.new(),
       backlog: ScrollHandle.new(),
       todo: ScrollHandle.new(),
       doing: ScrollHandle.new(),
@@ -863,6 +868,7 @@ export default class LinearBoard extends View {
     const initialBusWs = bus.ws && bus.ws !== "all" ? bus.ws : null;
     this.ws = hasLivePanel ? (initialBusWs ?? "all") : (readPrefsWs() ?? "all");
     this.lastBusWs = hasLivePanel ? initialBusWs : null;
+    this.teamId = this.lastBusTeam = hasLivePanel ? bus.teamId ?? "all" : "all";
     this.lastBusWorkspaceIds = hasLivePanel && Array.isArray(bus.workspaceIds) ? [...bus.workspaceIds] : [];
     this.lastBusErrorsByWs =
       hasLivePanel && bus.errorsByWs && typeof bus.errorsByWs === "object" ? { ...bus.errorsByWs } : {};
@@ -871,6 +877,12 @@ export default class LinearBoard extends View {
       if (!this.alive) return;
       const nowLive = Boolean(bus.actions);
       const nextBusWs = bus.ws && bus.ws !== "all" ? bus.ws : null;
+      const nextBusTeam = bus.teamId ?? "all";
+      if (nowLive && (!this.wasLiveBacked || nextBusWs !== this.lastBusWs || nextBusTeam !== this.lastBusTeam)) {
+        this.teamId = this.lastBusTeam = nextBusTeam;
+        this.repoScope = bus.repoScope ?? "all";
+        this.resetBoardScope();
+      }
       if (!this.wasLiveBacked && nowLive) {
         // Live panel just took over: invalidate any in-flight standalone fetch and adopt bus.ws.
         this.standaloneGen++;
@@ -988,18 +1000,24 @@ export default class LinearBoard extends View {
     }
   }
 
-  switchWorkspace(wk, cx) {
-    if (!wk || wk === "all") return;
-    this.ws = wk;
+  resetBoardScope() {
     this.project = "all";
     this.colLimit = 100;
     this.expandedIssueId = null;
-    this.standaloneError = null;
+    this.showTriage = false;
     this.resetColScrolls();
+  }
+
+  switchWorkspace(wk, cx) {
+    if (!wk || wk === "all") return;
+    this.ws = wk;
+    this.teamId = "all";
+    this.standaloneError = null;
+    this.resetBoardScope();
     const bus = peekBus();
     if (bus?.owner || bus?.actions) {
-      this.lastBusWs = wk;
       bus.actions?.setWorkspace?.(wk);
+      this.teamId = this.lastBusTeam = bus.teamId ?? "all";
       const syncedWs = bus.ws && bus.ws !== "all" ? bus.ws : null;
       if (syncedWs && syncedWs !== this.ws) {
         this.ws = syncedWs;
@@ -1821,8 +1839,12 @@ export default class LinearBoard extends View {
     const needle = this.text.trim().toLowerCase();
     const busy = Boolean((hasLivePanel && bus?.loading) || this.standaloneLoading);
 
+    const teams = metas?.[effectiveWs]?.teams ?? [];
+    const team = teams.find((team) => team.id === this.teamId);
+    const teamChoices = [{ id: "all", name: "All teams" }, ...teams];
     const baseScoped = sourceIssues.filter((i) => {
       if (effectiveWs && i.ws !== effectiveWs) return false;
+      if (team && (i.teamId ? i.teamId !== team.id : i.team !== team.key)) return false;
       if (projScopeSet || teamScopeSet) {
         const inProj = Boolean(projScopeSet && projScopeSet.has(String(i.project ?? "").toLowerCase()));
         const inTeam = Boolean(teamScopeSet && teamScopeSet.has(String(i.team ?? "").toUpperCase()));
@@ -1831,9 +1853,12 @@ export default class LinearBoard extends View {
       return true;
     });
 
+    const triageCount = baseScoped.filter((issue) => issue.stateType === "triage").length;
+    const showTriage = this.showTriage && triageCount > 0;
+    const boardIssues = baseScoped.filter((issue) => (issue.stateType === "triage") === showTriage);
     const projectCounts = new Map();
     let ungroupedCount = 0;
-    for (const i of baseScoped) {
+    for (const i of boardIssues) {
       if (i.project) projectCounts.set(i.project, (projectCounts.get(i.project) ?? 0) + 1);
       else ungroupedCount++;
     }
@@ -1850,7 +1875,7 @@ export default class LinearBoard extends View {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 7);
 
-    const filtered = baseScoped.filter((i) => {
+    const filtered = boardIssues.filter((i) => {
       if (effectiveProject !== "all") {
         if (effectiveProject === "__none__" && i.project) return false;
         if (effectiveProject !== "__none__" && i.project !== effectiveProject) return false;
@@ -1876,7 +1901,7 @@ export default class LinearBoard extends View {
     const activeErr = (hasLivePanel ? bus?.error : this.standaloneError) || wsErr || null;
 
     const liveMatches = matchLivePanes(sourceIssues, allSpaces, allPanes, config);
-    const activeCols = COLUMNS;
+    const activeCols = showTriage ? [TRIAGE_COLUMN] : COLUMNS;
 
     const chip = (id, label, active, onClick, iconName = null, tooltip = null) => {
       const chipSurface = active ? p.selected : p.raised;
@@ -1967,12 +1992,12 @@ export default class LinearBoard extends View {
               .text_color(p.ink(p.muted, p.raised))
               .tooltip(
                 wsTruncated
-                  ? `Showing first 1,000 open issues in ${wsLabel}`
-                  : wsLabel
-                    ? `Open issues in ${wsLabel}`
+                  ? `Showing first 1,000 open issues in ${team?.name || wsLabel}`
+                  : (team?.name || wsLabel)
+                    ? `Open issues in ${team?.name || wsLabel}`
                     : "Open issues",
               )
-              .child(`${sourceIssues.filter((i) => !effectiveWs || i.ws === effectiveWs).length}${wsTruncated ? "+" : ""}`),
+              .child(`${baseScoped.length}${wsTruncated ? "+" : ""}`),
           )
           .when(hasSpaceMatch, (el) =>
             el.child(
@@ -1986,6 +2011,18 @@ export default class LinearBoard extends View {
               ),
             ),
           )
+          .when(teams.length > 1, (el) => el.child(chip("board-team", team?.name ?? "All teams", Boolean(team), () => {
+            const index = teamChoices.findIndex((option) => option.id === (team?.id ?? "all"));
+            this.teamId = teamChoices[(index + 1) % teamChoices.length].id;
+            this.repoScope = "all";
+            this.resetBoardScope();
+          }, "layers", "Cycle team filter")))
+          .when(triageCount > 0, (el) => el.child(chip("board-triage", "Triage (" + triageCount + ")", showTriage, () => {
+            this.showTriage = !showTriage;
+            this.project = "all";
+            this.expandedIssueId = null;
+            this.resetColScrolls();
+          }, "state-triage")))
           .child(
             chip("bdue", "Due only", this.dueOnly, () => {
               this.dueOnly = !this.dueOnly;
@@ -2122,7 +2159,7 @@ export default class LinearBoard extends View {
                 .child(icon("folder", 11.5, p.dim))
                 .child("Projects:"),
             )
-            .child(chip("bproj-all", `All (${baseScoped.length})`, effectiveProject === "all", () => { this.project = "all"; }))
+            .child(chip("bproj-all", `All (${boardIssues.length})`, effectiveProject === "all", () => { this.project = "all"; }))
             .children(
               topProjects.map(([name, cnt], idx) =>
                 chip(`bproj-${effectiveWs ?? "all"}-${idx}`, `${name} (${cnt})`, effectiveProject === name, () => {

@@ -8,7 +8,7 @@ export const STATUSES = [
   { id: "due", label: "Due", types: null, dueOnly: true },
   { id: "todo", label: "Todo", types: ["unstarted"] },
   { id: "doing", label: "Active", types: ["started"] },
-  { id: "backlog", label: "Backlog", types: ["backlog", "triage"] },
+  { id: "backlog", label: "Backlog", types: ["backlog"] },
 ];
 
 export const GROUP_MODES = [
@@ -29,7 +29,6 @@ export function listKeyAction(key, picker = null, workspaceCount = 0) {
     if (key === "escape") return { type: "close-picker" };
     if (MOVE_KEYS.has(key)) return { type: "move-picker", delta: MOVE_KEYS.get(key) };
   }
-  if (key === "p") return { type: "toggle-project" };
   if (key === "w" && workspaceCount > 1) return { type: "toggle-picker", picker: "workspace" };
   if (picker) return null;
   if (MOVE_KEYS.has(key)) return { type: "move", delta: MOVE_KEYS.get(key) };
@@ -636,7 +635,7 @@ export function resolveActiveWorkspace(requestedWs, wsKeys = []) {
 export function projectsForScope(
   issues = [],
   metas = {},
-  { ws = "all", repoScope = "all", repoTeams = [], repoProjects = [] } = {},
+  { ws = "all", repoScope = "all", repoTeams = [], repoProjects = [], teamId = "all", teamKey, excludeTriage = false } = {},
 ) {
   const projScopeSet =
     repoScope === "space" && repoProjects.length
@@ -651,6 +650,7 @@ export function projectsForScope(
 
   for (const issue of issues) {
     if (ws !== "all" && issue.ws !== ws) continue;
+    if (!issueMatchesTeam(issue, teamId, teamKey) || (excludeTriage && isTriageIssue(issue))) continue;
     if (projScopeSet || teamFilter) {
       const inProj = Boolean(projScopeSet && projScopeSet.has(String(issue.project ?? "").toLowerCase()));
       const inTeam = Boolean(teamFilter && teamFilter.has(String(issue.team ?? "").toUpperCase()));
@@ -667,6 +667,7 @@ export function projectsForScope(
   for (const [wsKey, meta] of Object.entries(metas ?? {})) {
     if (ws !== "all" && wsKey !== ws) continue;
     for (const p of meta?.projects ?? []) {
+      if (!projectMatchesTeam(p, teamId)) continue;
       if (projScopeSet || teamFilter) {
         const inProj = Boolean(projScopeSet && projScopeSet.has(String(p.name ?? "").toLowerCase()));
         const inTeam = Boolean(
@@ -689,7 +690,7 @@ export function projectsForScope(
 
 export function filterIssues(
   issues = [],
-  { status = "all", text = "", ws = "all", project = "all", milestone = "all", repoScope = "all", repoTeams = [], repoProjects = [] } = {},
+  { status = "all", text = "", ws = "all", project = "all", milestone = "all", repoScope = "all", repoTeams = [], repoProjects = [], teamId = "all", teamKey, excludeTriage = false } = {},
 ) {
   const spec = STATUSES.find((s) => s.id === status);
   const dueOnly = Boolean(spec?.dueOnly);
@@ -705,6 +706,7 @@ export function filterIssues(
 
   const filtered = issues.filter((i) => {
     if (ws && ws !== "all" && i.ws !== ws) return false;
+    if (!issueMatchesTeam(i, teamId, teamKey) || (excludeTriage && isTriageIssue(i))) return false;
     if (projScopeSet || teamFilter) {
       const inProj = Boolean(projScopeSet && projScopeSet.has(String(i.project ?? "").toLowerCase()));
       const inTeam = Boolean(teamFilter && teamFilter.has(String(i.team ?? "").toUpperCase()));
@@ -1127,12 +1129,13 @@ export function projectTabCounts(projects = []) {
   );
 }
 
-export function filterProjects(projects = [], { tab = "active", text = "" } = {}) {
+export function filterProjects(projects = [], { tab = "active", text = "", teamId = "all" } = {}) {
   const spec = PROJECT_TABS.find((t) => t.id === tab) ?? null;
   const needle = String(text ?? "").trim().toLowerCase();
 
   const filtered = projects.filter((p) => {
     if (!p || typeof p !== "object") return false;
+    if (!projectMatchesTeam(p, teamId)) return false;
     if (!matchesProjectTab(p, spec)) return false;
     if (needle) {
       const healthLabel = projectHealthMeta(p.health)?.label ?? "";
@@ -1247,11 +1250,78 @@ export function projectListKeyAction(key, picker = null, workspaceCount = 0) {
     if (key === "escape") return { type: "close-picker" };
     if (MOVE_KEYS.has(key)) return { type: "move-picker", delta: MOVE_KEYS.get(key) };
   }
-  if (key === "p") return { type: "toggle-project" };
   if (key === "w" && workspaceCount > 1) return { type: "toggle-picker", picker: "workspace" };
   if (picker) return null;
   if (MOVE_KEYS.has(key)) return { type: "move", delta: MOVE_KEYS.get(key) };
   if (/^[1-5]$/.test(key)) return { type: "tab", tab: PROJECT_TABS[Number(key) - 1].id };
   const type = PROJECT_LIST_ACTIONS.get(key);
   return type ? { type } : null;
+}
+
+function issueMatchesTeam(issue, teamId, teamKey) {
+  return !teamId || teamId === "all" || (issue.teamId ? issue.teamId === teamId : Boolean(teamKey && issue.team === teamKey));
+}
+
+export function projectMatchesTeam(project, teamId) {
+  return !teamId || teamId === "all" || Boolean(
+    project?.teamIds?.includes(teamId) || project?.teams?.some((team) => team.id === teamId),
+  );
+}
+
+export function resolveActiveTeam(requestedTeamId, teams = []) {
+  if (requestedTeamId === "all" || teams.some((team) => team.id === requestedTeamId)) return requestedTeamId;
+  return teams[0]?.id ?? "all";
+}
+
+export function isTriageIssue(issue) {
+  return issue?.stateType === "triage";
+}
+
+export function isSnoozedTriage(issue, nowMs = Date.now()) {
+  return isTriageIssue(issue) && Date.parse(issue.snoozedUntilAt) > nowMs;
+}
+
+export function teamTriageIssues(issues, ws, teamId, nowMs = Date.now(), teamKey) {
+  const active = [];
+  const snoozed = [];
+  for (const issue of issues) {
+    if (!isTriageIssue(issue) || !issueMatchesTeam(issue, teamId, teamKey) || (ws !== "all" && issue.ws !== ws)) continue;
+    (isSnoozedTriage(issue, nowMs) ? snoozed : active).push(issue);
+  }
+  const priority = (issue) => issue.priority > 0 ? issue.priority : 99;
+  active.sort((a, b) => priority(a) - priority(b) || String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
+  snoozed.sort((a, b) => Date.parse(a.snoozedUntilAt) - Date.parse(b.snoozedUntilAt));
+  return { active, snoozed, total: active.length + snoozed.length };
+}
+
+export const SNOOZE_PRESETS = [
+  { id: "tomorrow", label: "Tomorrow" },
+  { id: "plus_3d", label: "+3d" },
+  { id: "next_mon", label: "Next Mon" },
+  { id: "clear", label: "Unsnooze" },
+];
+
+export function presetSnoozeIso(presetId, now = new Date()) {
+  if (!["tomorrow", "plus_3d", "next_mon"].includes(presetId)) return null;
+  const date = presetId === "plus_3d" ? addDaysIso(now, 3) : presetDueDate(presetId, now);
+  if (!date) return null;
+  return new Date(date + "T09:00:00").toISOString();
+}
+
+export function customViewsForTeam(customViews = [], teamId = "all") {
+  return {
+    teamViews: customViews.filter((view) => view.teamId === teamId),
+    workspaceViews: customViews.filter((view) => !view.teamId),
+  };
+}
+
+export function teamIconName(team) {
+  const name = String(team?.icon ?? "").toLowerCase();
+  if (name === "avatarempty" || name === "user") return "user";
+  if (name === "ethereum") return "ethereum";
+  return name.includes("diamond") ? "diamond" : "layers";
+}
+
+export function customViewUrl(orgSlug, view) {
+  return orgSlug && view?.slugId ? "https://linear.app/" + encodeURIComponent(orgSlug) + "/view/" + encodeURIComponent(view.slugId) : null;
 }

@@ -1,7 +1,7 @@
 import test, { after, afterEach, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import module from "node:module";
-import { contrast } from "../mods/linear/themmey.js";
+import { contrast, themmeyPalette } from "../mods/linear/themmey.js";
 
 const BUS_SYM = Symbol.for("herdr.linear.bus.v2");
 const HARNESS_SYM = Symbol.for("herdr.linear.test.harness.v1");
@@ -260,6 +260,7 @@ const VIRTUAL_GPUI_KIT = `
   export class View {}
   export const div = () => H().makeEl("div");
   export const svg = (src) => H().makeEl("svg", { _svg: src });
+  export const image = (src) => H().makeEl("image", { _image: src });
 `;
 
 const VIRTUAL_GPUI_BASE = `
@@ -688,6 +689,20 @@ function clickNode(tree, id, cx) {
   el._onClick({ stop_propagation() {} }, cx);
 }
 
+function assertGlassFill(node, expected) {
+  assert.match(node._bg, /^#[0-9a-f]{8}$/);
+  assert.ok(!["00", "ff"].includes(node._bg.slice(-2)));
+  assert.equal(node._bg, expected);
+}
+
+function navigate(inst, cx, section) {
+  if (!inst.navDrawerOpen) clickNode(inst.render(cx), "nav-drawer-toggle", cx);
+  if (section === "initiatives") return clickNode(inst.render(cx), "nav-initiatives", cx);
+  const team = inst.effectiveTeamId();
+  if (!inst.expandedTeamIds.has(team)) clickNode(inst.render(cx), "nav-team-" + team, cx);
+  clickNode(inst.render(cx), "nav-team-" + team + "-" + section, cx);
+}
+
 let hookHandle = null;
 let origFetch;
 let hadOrigLocalStorage;
@@ -797,13 +812,24 @@ test("the detail project pane is a body overlay and responds to click, p, and Es
   view.key("p");
   await flushTasks(activeHarness);
   tree = view.render();
-  assert.ok(collectText(findById(tree, "detail-project-pane")).includes("No milestones"));
+  const pane = findById(tree, "detail-project-pane");
+  assert.ok(collectText(pane).includes("No milestones"));
   const catcher = findById(tree, "detail-project-catcher");
+  const g = themmeyPalette(DEFAULT_THEME).glass;
+  assertGlassFill(catcher, g.scrim);
+  assertGlassFill(pane, g.surface);
+  assertGlassFill(findById(pane, "detail-project-pr-core"), g.selected);
+  assert.equal(findById(pane, "detail-project-clear")._bg, null);
+  assert.equal(findById(pane, "detail-project-close")._bg, null);
   let stopped = 0;
   const eventCx = { ...view.cx, stop_propagation: () => { stopped++; } };
+  pane._onMouseDown({}, eventCx);
+  pane._onClick({}, eventCx);
+  assert.equal(stopped, 2);
+  assert.equal(view.inst.detailPicker, "project");
   catcher._onMouseDown({}, eventCx);
   catcher._onClick({}, eventCx);
-  assert.equal(stopped, 2);
+  assert.equal(stopped, 4);
   assert.equal(view.inst.detailPicker, null);
   view.inst.commentInput.focus();
   view.key("p");
@@ -1002,17 +1028,6 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   // Header badge shows 3 for personal
   assert.ok(collectText(tree).includes("3"));
 
-  // Open project menu on personal -> must list Core & Empty Personal, never Acme Roadmap
-  assert.equal(findById(tree, "project-filter-btn"), null);
-  clickNode(tree, "btn-project", cx);
-  tree = inst.render(cx);
-  const persProjMenu = collectText(findById(tree, "list-project-pane")).join(" | ");
-  assert.match(persProjMenu, /Core/);
-  assert.match(persProjMenu, /Empty Personal/);
-  assert.doesNotMatch(persProjMenu, /Acme Roadmap/);
-
-  // Close the folder pane, then open the workspace menu with W.
-  press("escape");
   press("w");
   assert.equal(inst.listPicker, "workspace");
   tree = inst.render(cx);
@@ -1035,21 +1050,8 @@ test("Linear repeatedly switches personal <-> work with accurate counts, zero cr
   assert.ok(findById(tree, "issue-c-2"));
   assert.equal(findById(tree, "issue-p-1"), null);
 
-  // Project menu on work must list Acme Roadmap (workspace-qualified pf-item-work-*), never Core
-  assert.equal(findById(tree, "project-filter-btn"), null);
-  clickNode(tree, "btn-project", cx);
-  tree = inst.render(cx);
-  const workProjMenu = collectText(findById(tree, "list-project-pane")).join(" | ");
-  assert.match(workProjMenu, /Acme Roadmap/);
-  assert.doesNotMatch(workProjMenu, /Core/);
-  assert.doesNotMatch(workProjMenu, /Empty Personal/);
-
   // Enabling "This space" while cwd is personal's APP repo must NOT show "This space · APP" on work
   assert.equal(findById(tree, "scope-toggle"), null);
-
-  // Clicking status chip closes open project/ws menu
-  clickNode(tree, "status-todo", cx);
-  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
 
   // Switch back to personal, then return to work.
   inst.status = "all";
@@ -1085,57 +1087,29 @@ test("Linear list connects shortcuts and picker navigation without acting on hid
   press("1");
   assert.equal(inst.status, "all");
   assert.equal(findById(inst.render(cx), "status-todo")._tooltip, "Show Todo (3)");
-  const tree = inst.render(cx);
-  const projectButton = findById(tree, "btn-project");
-  const header = findAll(tree, (node) => node._children.includes(projectButton))[0];
-  const idx = header._children.indexOf(projectButton);
-  assert.deepEqual(header._children.slice(idx - 2, idx + 2).map((child) => child._id),
-    ["btn-new", "btn-board", "btn-project", "btn-refresh"]);
-  assert.equal(projectButton._tooltip, "Workspaces and project filters (p)");
-
-  for (const trigger of [() => clickNode(inst.render(cx), "btn-project", cx), () => press("p")]) {
-    trigger();
-    const open = inst.render(cx);
-    const layer = findAll(open, (node) => node._children.some((child) => child?._id === "list-project-pane"))[0];
-    const body = findAll(open, (node) => node._children.includes(layer))[0];
-    assert.equal(body._children[0]._id, "linear-list");
-    assert.equal(body._children.at(-1), layer);
-    assert.notEqual(findById(open, "btn-project")._bg, projectButton._bg);
-    assert.equal(findById(open, "linear-list-picker"), null);
-    press("escape");
-    assert.equal(findById(inst.render(cx), "list-project-pane"), null);
-  }
-
   press("p");
-  for (const key of ["j", "k", "up", "down", "enter", "o", "a", "1", "2", "3", "4", "5", "g", "/", "n", "b"]) press(key);
-  assert.equal(inst.mode, "list");
-  assert.equal(inst.status, "all");
-  assert.equal(inst.groupBy, "none");
   assert.equal(inst.listPicker, null);
-  assert.equal(inst.focusedInputs.size, 0);
-  assert.equal(activeHarness.openOverlays.length, 0);
-  assert.equal(activeHarness.openedUrls.length, 0);
-  assert.equal(inst.selectedIdx, 0);
-
-  inst.refresh(cx, { keepPicker: true });
-  await flushTasks(activeHarness);
-  const catcher = findById(inst.render(cx), "list-project-catcher");
-  let stopped = 0;
-  const eventCx = { ...cx, stop_propagation: () => stopped++ };
-  catcher._onMouseDown({}, eventCx);
-  catcher._onClick({}, eventCx);
-  assert.equal(stopped, 2);
-  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
-
-  press("p");
+  assert.equal(inst.mode, "list");
+  press("m");
+  inst.render(cx);
+  const active = inst.navFocusIdx;
+  press("up");
+  assert.equal(inst.navFocusIdx, Math.max(0, active - 1));
+  press("down");
+  assert.equal(inst.navFocusIdx, active);
+  press("k");
+  press("j");
+  assert.equal(inst.navFocusIdx, active);
+  assert.ok(inst.navScroll.scrollToItemCalls.length > 0);
+  press("n");
+  assert.equal(inst.mode, "list");
+  press("escape");
+  assert.equal(inst.navDrawerOpen, false);
   press("w");
-  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
   assert.ok(findById(inst.render(cx), "linear-list-picker"));
   press("down");
   press("enter");
   assert.equal(inst.ws, "work");
-  press("p");
-  press("escape");
   assert.ok(findById(inst.render(cx), "linear-list"));
   clickNode(inst.render(cx), "group-state", cx);
   assert.equal(inst.groupBy, "state");
@@ -1177,58 +1151,24 @@ test("Drawer shares a wrapping navigation and grouping row above the filters in 
   await flushTasks(activeHarness);
 
   const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
-  const checkHeader = (tree, filterId, groupId, name = "Personal", fullName = "Personal Org") => {
+  const checkHeader = (tree, filterId, groupId, name = "App") => {
     const parent = (child) => findAll(tree, el => el._children.includes(child))[0];
     const modeRow = findById(tree, "list-mode-row");
-    const nav = findById(tree, "nav-mode");
-    const grouping = groupId ? findById(tree, groupId) : null;
-    const header = parent(modeRow);
-    const [topRow] = header._children;
-    assert.deepEqual(header._children, [topRow, modeRow]);
-    assert.deepEqual(modeRow._children.map(el => el._id), groupId ? ["nav-mode", groupId] : ["nav-mode"]);
-    assert.equal(modeRow._layout.flex_wrap, true);
-    assert.equal(modeRow._layout.justify_between, true);
+    const topRow = findById(tree, "list-toolbar");
+    const trigger = findById(tree, "nav-drawer-toggle");
+    assert.deepEqual(modeRow._children.map(el => el._id), ["active-section-header", ...(groupId ? [groupId] : [])]);
     assert.equal(modeRow._layout.pt, 12);
     assert.equal(modeRow._layout.px, topRow._layout.px);
-    assert.equal(nav._layout.flex_none, true);
-    assert.ok(nav._children.every(tab => tab._layout.h === 24));
-    if (grouping) {
-      assert.equal(grouping._layout.flex_none, true);
-      assert.equal(grouping._layout.ml_auto, undefined);
-      assert.deepEqual(collectText(grouping), groupId === "group-control" ? ["Flat", "Project", "State"] : ["Status", "Flat"]);
-      assert.ok(grouping._children.every(button => button._layout.h === 24));
-      for (const tab of nav._children) {
-        const secondary = grouping._children[0]._layout;
-        assert.ok(tab._layout.px > secondary.px);
-        assert.ok(tab._layout.text_size > secondary.text_size);
-        assert.equal(tab._layout.font_semibold, true);
-      }
-    }
-    assert.equal(topRow._children[0]._svg, "mods/linear/icons/linear.svg");
-    const label = topRow._children[1];
-    assert.equal(label._id, "workspace-label");
-    assert.deepEqual(label._children, [name]);
-    assert.equal(label._tooltip, `${fullName} · Switch workspace (W)`);
-    assert.equal(label._onClick, null);
-    assert.equal(label._onMouseDown, null);
-    assert.equal(label._hoverStyle, null);
-    assert.equal(label._onHover, null);
-    assert.equal(label._cursorPointer, false);
-    assert.equal(label._bg, null);
-    assert.deepEqual(collectText(topRow), [name]);
-    assert.equal(topRow._id, "list-toolbar");
-    assert.equal(topRow._layout.flex_none, true);
-    assert.deepEqual(topRow._children.slice(2).map(el => el._id),
-      [null, "btn-new", "btn-board", "btn-project", "btn-refresh", "overlay-close"]);
+    assert.deepEqual(collectText(trigger), [name]);
+    assert.equal(trigger._tooltip, "Open teams navigation (m)");
+    assert.equal(findById(trigger, "workspace-label")._layout.flex_shrink, 1);
+    assert.deepEqual(topRow._children.map(el => el._id),
+      ["nav-drawer-toggle", "btn-new", "btn-board", "btn-refresh", "overlay-close"]);
+    const header = parent(modeRow);
     const siblings = parent(header)._children;
     const filters = siblings[siblings.indexOf(header) + 1];
     assert.ok(findById(filters, filterId));
     assert.equal(filters._layout.px, modeRow._layout.px);
-    if (filterId.startsWith("proj-tab-")) {
-      const search = findById(tree, "project-search-field");
-      assert.equal(parent(search), filters);
-      assert.equal(search._layout.w_full, true);
-    }
   };
 
   let tree = inst.render(cx);
@@ -1250,7 +1190,7 @@ test("Drawer shares a wrapping navigation and grouping row above the filters in 
   assert.equal(emptyIssues._tooltip, allIssues._tooltip);
 
   inst.project = "all";
-  clickNode(inst.render(cx), "nav-projects", cx);
+  navigate(inst, cx, "projects");
   tree = inst.render(cx);
   checkHeader(tree, "proj-tab-all", "proj-group-control");
   assert.deepEqual(collectText(findById(tree, "proj-tab-all")), ["All", "4"]);
@@ -1268,7 +1208,7 @@ test("Drawer shares a wrapping navigation and grouping row above the filters in 
   assert.equal(inst.mode, "projects");
   tree = inst.render(cx);
   assert.equal(findById(tree, "ws-opt-work"), null);
-  checkHeader(tree, "proj-tab-all", "proj-group-control", "AC", "Acme Org");
+  checkHeader(tree, "proj-tab-all", "proj-group-control", inst.metas.work.teams[0].name);
 });
 
 test("A single workspace label omits the unavailable W shortcut", async () => {
@@ -1281,27 +1221,42 @@ test("A single workspace label omits the unavailable W shortcut", async () => {
   await flushTasks(activeHarness);
 
   const tree = inst.render(cx);
-  assert.equal(findById(tree, "workspace-label")._tooltip, "Personal Org");
+  assert.equal(findById(tree, "nav-drawer-toggle")._tooltip, "Open teams navigation (m)");
   tree._onKeyDown({ keystroke: "w" }, cx);
   assert.equal(inst.listPicker, null);
+  clickNode(tree, "nav-drawer-toggle", cx);
+  assert.equal(findById(inst.render(cx), "nav-workspace-toggle"), null);
 });
 
 test("Projects, Issues and selected filters keep the selection fill under the pointer", async () => {
-  const { render, click, key } = await mountProjectDetail();
+  const { inst, cx, render, click, key } = await mountProjectDetail();
   const checkNav = (active, inactive) => {
+    click("nav-drawer-toggle");
     const tree = render();
-    for (const [id, opacity] of [[active, 1], [inactive, 0]]) {
-      const tab = findById(tree, id);
-      const layer = findAll(tab, el => el._transition?.property === "opacity")[0];
-      assert.ok(layer?._id, id);
-      assert.equal(layer._bg, DEFAULT_THEME.selected);
-      assert.equal(layer._opacity, opacity);
-      assert.equal(layer._transition.policy.duration, 140);
-      // The pointer stays over the same base while the opaque selected child fades above it.
-      assert.equal(tab._hoverStyle?._bg, DEFAULT_THEME.hover);
-      assert.equal(tab._children[0], layer);
-      assert.equal(layer._hoverStyle, null);
-    }
+    const g = themmeyPalette(DEFAULT_THEME).glass;
+    const backdrop = findById(tree, "nav-drawer-backdrop");
+    const drawer = findById(backdrop, "linear-nav-drawer");
+    assertGlassFill(backdrop, g.scrim);
+    assertGlassFill(drawer, g.surface);
+    assert.equal(findById(drawer, "nav-drawer-close")._bg, null);
+    const row = (section) => findById(tree, "nav-team-t-app-" + section);
+    assertGlassFill(row(active), g.selected);
+    assert.equal(row(inactive)._bg, null);
+    assertGlassFill(row(active)._hoverStyle, g.hover);
+    let stopped = 0;
+    const eventCx = { ...cx, stop_propagation: () => { stopped++; } };
+    drawer._onMouseDown({}, eventCx);
+    drawer._onClick({}, eventCx);
+    assert.equal(stopped, 2);
+    assert.equal(inst.navDrawerOpen, true);
+    key("down");
+    const focusedRows = findAll(findById(render(), "linear-nav-drawer"), (node) => node._id && node._bg === g.hover);
+    assert.equal(focusedRows.length, 1);
+    assertGlassFill(focusedRows[0], g.hover);
+    backdrop._onMouseDown({}, eventCx);
+    backdrop._onClick({}, eventCx);
+    assert.equal(stopped, 4);
+    assert.equal(inst.navDrawerOpen, false);
   };
   const checkSelected = id => {
     click(id);
@@ -1319,17 +1274,17 @@ test("Projects, Issues and selected filters keep the selection fill under the po
     assert.ok(contrast(active._bg, inactive._hoverStyle._bg) >= 1.2, id);
     assert.ok(contrast(active._textColor, active._bg) >= 4.5, id);
   };
-  checkNav("nav-issues", "nav-projects");
+  checkNav("issues", "projects");
   checkGrouping("group-project", "group-control");
   checkSelected("status-todo");
-  click("nav-projects");
-  checkNav("nav-projects", "nav-issues");
+  navigate(inst, cx, "projects");
+  checkNav("projects", "issues");
   checkSelected("proj-tab-all");
   checkGrouping("proj-group-status", "proj-group-control");
-  click("nav-issues");
-  checkNav("nav-issues", "nav-projects");
+  navigate(inst, cx, "issues");
+  checkNav("issues", "projects");
   key("shift-p");
-  checkNav("nav-projects", "nav-issues");
+  checkNav("projects", "issues");
 
   activeHarness.theme = {
     background: "#fbfbfc",
@@ -1339,12 +1294,12 @@ test("Projects, Issues and selected filters keep the selection fill under the po
     foreground: "#23252b",
   };
   checkGrouping("proj-group-none", "proj-group-control");
-  click("nav-issues");
+  navigate(inst, cx, "issues");
   checkGrouping("group-state", "group-control");
 });
 
 test("Project filters match the outlined Issue filters in both selection states", async () => {
-  const { render, click } = await mountProjectDetail();
+  const { inst, cx, render, click } = await mountProjectDetail();
   const style = (chip) => ({
     layout: chip._layout,
     outlined: chip._outlined,
@@ -1361,7 +1316,7 @@ test("Project filters match the outlined Issue filters in both selection states"
   assert.equal(issueAll._layout.px, 5);
   assert.equal(issueAll._outlined, true);
 
-  click("nav-projects");
+  navigate(inst, cx, "projects");
   for (const selected of ["all", "active"]) {
     click(`proj-tab-${selected}`);
     const projects = render();
@@ -1449,38 +1404,16 @@ test("Clicking the magnifier again hides empty or filtered search without leavin
   assert.equal(inst.searchInput.value(), "");
 });
 
-test("both lists share toolbar actions and navigation without writing to Linear", async () => {
-  const fx = makeWorkspaceFixtures();
-  fx.personal.issues[0].projectMilestone = { id: "phase-1", name: "Phase 1" };
-  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson({
-    personal: { label: "Personal", apiKey: "test_personal_key" },
-    work: { label: "AC", apiKey: "test_work_key" },
-  }));
-  const mutations = [];
-  const milestoneRequests = [];
-  activeHarness.fetchHandler = makeGraphqlResponder({ test_personal_key: fx.personal, test_work_key: fx.work }, {
-    onRequest: (_token, { query }) => {
-      if (/^\s*mutation\b/.test(query)) mutations.push(query);
-      if (query.includes("ProjectMilestones")) {
-        return new Promise((resolve) => milestoneRequests.push(resolve));
-      }
-    },
-  });
-  const { inst, cx } = mountView(Linear);
-  await flushTasks(activeHarness);
-  const node = (id) => findById(inst.render(cx), id);
-  const click = (id) => clickNode(inst.render(cx), id, cx);
-  const key = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
-  const pane = () => node("list-project-pane");
-  const core = "list-project-pf-item-personal-Core";
-  const toolbar = ["btn-new", "btn-board", "btn-project", "btn-refresh"];
-
+test("Issues and Projects share toolbar actions and the sidebar switches workspaces", async () => {
+  const { inst, cx, render, click, key } = await mountProjectDetail();
+  const node = (id) => findById(render(), id);
+  const toolbar = ["btn-new", "btn-board", "btn-refresh"];
   for (const [tab, mode, input] of [
-    ["nav-issues", "list", inst.searchInput],
-    ["nav-projects", "projects", inst.projectSearchInput],
+    ["issues", "list", inst.searchInput],
+    ["projects", "projects", inst.projectSearchInput],
   ]) {
-    click(tab);
-    assert.deepEqual(node("list-toolbar")._children.slice(-4).map((el) => el._id), toolbar);
+    navigate(inst, cx, tab);
+    assert.deepEqual(node("list-toolbar")._children.map((el) => el._id), ["nav-drawer-toggle", ...toolbar]);
     assert.ok(toolbar.every((id) => node(id)._layout.flex_none && node(id)._layout.size === 24));
     assert.equal(node("workspace-label")._layout.flex_shrink, 1);
     click("btn-new");
@@ -1497,181 +1430,95 @@ test("both lists share toolbar actions and navigation without writing to Linear"
     assert.deepEqual(activeHarness.openOverlays.slice(overlays).map(({ mod }) => mod), ["linear-board", "linear-board"]);
     assert.equal(inst.mode, mode);
 
-    click("btn-project");
-    assert.equal(pane()._layout.max_w, 264);
-    assert.equal(pane()._layout.flex_shrink, 1);
-    const scroll = node("list-project-scroll");
-    assert.equal(scroll._layout.overflow_y_scroll, true);
-    assert.equal(collectText(pane())[0], "Workspaces");
-    assert.deepEqual(collectText(scroll).slice(0, 3), ["Personal", "AC", "Projects"]);
-    key("p");
-    assert.equal(pane(), null);
-    key("w");
-    assert.ok(node("ws-opt-work"));
-    key("p");
-    assert.equal(node("ws-opt-work"), null);
-    assert.ok(pane());
-    assert.equal(node("list-ws-opt-personal")._children.at(-1)._svg, "mods/linear/icons/check.svg");
-    assert.equal(node("list-ws-opt-work")._tooltip, "Switch to AC");
-    click("list-ws-opt-work");
+    click("nav-drawer-toggle");
+    assert.equal(node("nav-ws-work"), null);
+    click("nav-workspace-toggle");
+    assert.equal(node("nav-ws-personal")._children[0]._svg, "mods/linear/icons/check.svg");
+    assert.deepEqual(collectText(node("nav-ws-work")), ["Work", "2"]);
+    if (mode === "list") click("nav-ws-work");
+    else {
+      key("down");
+      key("down");
+      key("enter");
+    }
     assert.deepEqual([inst.mode, inst.ws, inst.project], [mode, "work", "all"]);
-    assert.equal(pane(), null);
-    assert.deepEqual(collectText(node("workspace-label")), ["AC"]);
-    click("btn-project");
+    assert.equal(inst.navWorkspacePickerOpen, false);
+    assert.equal(node("linear-nav-drawer"), null);
     key("w");
-    assert.equal(pane(), null);
-    assert.ok(node("ws-opt-personal"));
     key("up");
     key("enter");
     assert.deepEqual([inst.mode, inst.ws], [mode, "personal"]);
 
     if (mode === "list") key("/");
     input.focus();
-    click("btn-project");
+    click("nav-drawer-toggle");
     assert.equal(inst.focusedInputs.size, 0);
-    input.focus();
-    assert.equal(pane(), null);
-    click("btn-project");
-    click("list-project-close");
-    assert.equal(pane(), null);
-    click("btn-project");
     key("escape");
-    assert.equal(pane(), null);
-    click("btn-project");
+    assert.equal(node("linear-nav-drawer"), null);
     const generation = inst.generation;
     click("btn-refresh");
     assert.equal(inst.generation, generation + 1);
-    assert.equal(pane(), null);
     await flushTasks(activeHarness);
   }
-
-  click("btn-project");
-  key("shift-p");
-  assert.equal(inst.mode, "list");
-  assert.equal(pane(), null);
-  key("p");
-  key("shift-p");
-  assert.equal(inst.mode, "projects");
-  assert.equal(pane(), null);
-  click("proj-tab-active");
-  click("btn-project");
-  assert.equal(node(core)._tooltip, "Show issues: Core");
-  click(core);
-  assert.deepEqual([inst.mode, inst.ws, inst.project], ["list", "personal", "Core"]);
-  assert.equal(inst.projectTab, "active");
-  assert.ok(node("issue-p-1"));
-  assert.equal(node("issue-p-2"), null);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(milestoneRequests.length, 1);
-  click("list-ws-opt-work");
-  milestoneRequests.shift()(milestoneResponse([{ id: "phase-1", name: "Phase 1" }]));
-  await flushTasks(activeHarness);
-  assert.deepEqual([inst.mode, inst.ws, inst.project, inst.milestone], ["list", "work", "all", "all"]);
-  assert.equal(inst.projectMilestones.has("personal:pr-core"), false);
-  assert.equal(pane(), null);
-  assert.deepEqual(mutations, []);
 });
 
-test("list project and milestone picks filter issues, preserve scoped counts, and close at the right time", async () => {
-  const view = await mountProjectDetail(({ query, variables }) => query.includes("ProjectMilestones") &&
-    milestoneResponse(variables.id === "pr-core"
-      ? [{ id: "phase-1", name: "Phase 1", targetDate: "2026-12-20" }, { id: "empty-phase", name: "Empty phase" }]
-      : []));
-  const { inst, click, render, key } = view;
-  const core = "list-project-pf-item-personal-Core";
-  const empty = "list-project-pf-item-personal-Empty%20Personal";
-  key("1");
-  key("p");
-  assert.deepEqual(collectText(findById(render(), core)), ["Core", "2"]);
-  assert.deepEqual(collectText(findById(render(), empty)), ["Empty Personal"]);
-  assert.deepEqual(collectText(findById(render(), "list-project-pf-all")), ["All projects", "3"]);
-  click(core);
-  assert.equal(inst.project, "Core");
-  assert.equal(inst.milestone, "all");
-  assert.ok(findById(render(), "list-project-pane"));
-  assert.equal(findById(render(), "issue-p-2"), null);
-  assert.ok(collectText(findById(render(), "list-project-pane")).includes("Loading milestones…"));
+test("A milestone-scoped Issues chip opens Project Detail and clears both filters", async () => {
+  const { inst, cx, render, click } = await mountProjectDetail(({ query }) => {
+    if (query.includes("ProjectMilestones")) return milestoneResponse([{ id: "phase-1", name: "Phase 1" }]);
+  });
+  const node = (id) => findById(render(), id);
+  inst.setListStatus("all", cx);
+  inst.pickListProject("Core", "phase-1", cx, "pr-core");
   await flushTasks(activeHarness);
-  assert.deepEqual(collectText(findById(render(), "list-milestone-phase-1")), ["Phase 1", "Dec 20"]);
-  click("list-milestone-phase-1");
-  assert.equal(inst.milestone, "phase-1");
-  assert.equal(findById(render(), "list-project-pane"), null);
-  assert.equal(findById(render(), "issue-p-3"), null);
-  assert.ok(findById(render(), "issue-p-1"));
-  assert.deepEqual(collectText(findById(render(), "project-filter-btn")), ["Core › Phase 1"]);
-  assert.equal(findById(render(), "btn-project")._tooltip, "Workspaces and project filters (p)");
-  assert.deepEqual(collectText(findById(render(), "status-todo")), ["Todo", "1"]);
-  assert.deepEqual(collectText(findById(render(), "status-doing")), ["Active"]);
-  assert.deepEqual(collectText(findById(render(), "status-all")), ["All", "1"]);
+  assert.deepEqual(collectText(node("project-filter-btn")), ["Core › Phase 1"]);
+  assert.equal(node("project-filter-btn")._tooltip, "Open project details");
+  assert.ok(node("issue-p-1"));
+  assert.equal(node("issue-p-3"), null);
+  assert.deepEqual(collectText(node("status-all")), ["All", "1"]);
 
   click("project-filter-btn");
-  assert.deepEqual(collectText(findById(render(), core)), ["Core", "2"]);
-  click("list-milestone-clear");
-  assert.equal(inst.project, "Core");
-  assert.equal(inst.milestone, "all");
-  assert.equal(findById(render(), "list-project-pane"), null);
-
-  key("p");
-  click("list-milestone-empty-phase");
-  click("reset-filters");
-  assert.deepEqual([inst.project, inst.milestone], ["all", "all"]);
-
-  key("p");
-  click(core);
-  click("list-milestone-phase-1");
-  key("p");
-  click(empty);
-  assert.deepEqual([inst.project, inst.milestone], ["Empty Personal", "all"]);
-  await flushTasks(activeHarness);
-  assert.ok(collectText(findById(render(), "list-project-pane")).includes("No milestones"));
-  click(core);
-  click("list-milestone-phase-1");
-  key("p");
-  click("list-project-pf-all");
-  assert.deepEqual([inst.project, inst.milestone], ["all", "all"]);
-  assert.equal(findById(render(), "list-project-pane"), null);
-  key("p");
-  click(core);
-  click("list-milestone-phase-1");
+  assert.deepEqual([inst.mode, inst.detailProjectId], ["project-detail", "pr-core"]);
+  click("proj-detail-back");
+  assert.equal(inst.mode, "list");
   click("project-filter-clear");
-  assert.deepEqual([inst.project, inst.milestone], ["all", "all"]);
-  assert.equal(findById(render(), "project-filter-btn"), null);
-  assert.equal(findById(render(), "project-filter-clear"), null);
-  assert.equal(findById(render(), "list-project-pane"), null);
-  assert.equal(inst.selectedIdx, 0);
-  const saved = JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY));
-  assert.equal(saved.project, "all");
-  key("p");
-  view.open("p-1");
-  assert.equal(inst.listProjectPaneOpen, false);
+  assert.deepEqual([inst.project, inst.milestone, inst.listProjectId], ["all", "all", null]);
+  assert.equal(node("project-filter-btn"), null);
+  assert.ok(node("issue-p-3"));
+
+  inst.pickListProject("Unknown project", "all", cx, "unknown");
+  assert.equal(node("project-filter-btn")._tooltip, "View projects");
+  click("project-filter-btn");
+  assert.equal(inst.mode, "projects");
+  inst.pickListProject("__none__", "all", cx);
+  assert.equal(node("project-filter-btn")._tooltip, "View projects");
+  click("project-filter-btn");
+  assert.equal(inst.mode, "projects");
 });
 
-test("the list pane ignores milestone responses from a previous project", async () => {
+test("the list ignores milestone responses from a previous project", async () => {
   const previous = Promise.withResolvers();
-  const { click, key, render } = await mountProjectDetail(({ query, variables }) => {
+  const { inst, cx } = await mountProjectDetail(({ query, variables }) => {
     if (!query.includes("ProjectMilestones")) return;
     if (variables.id === "pr-core") return previous.promise;
     return milestoneResponse([{ id: "current", name: "Current phase" }]);
   });
-  key("p");
-  click("list-project-pf-item-personal-Core");
-  click("list-project-pf-item-personal-Empty%20Personal");
+  inst.pickListProject("Core", "previous", cx, "pr-core");
+  inst.pickListProject("Empty Personal", "current", cx, "pr-empty-pers");
   previous.resolve(milestoneResponse([{ id: "previous", name: "Previous phase" }]));
   await flushTasks(activeHarness);
-  assert.equal(findById(render(), "list-milestone-previous"), null);
-  assert.ok(findById(render(), "list-milestone-current"));
+  assert.equal(inst.projectMilestones.has("personal:pr-core"), false);
+  assert.equal(inst.projectMilestones.get("personal:pr-empty-pers").milestones[0].id, "current");
+  assert.equal(inst.milestone, "current");
 });
 
 test("milestone filters round-trip through preferences and synchronize between list instances", async () => {
   const view = await mountProjectDetail(({ query }) => query.includes("ProjectMilestones") &&
     milestoneResponse([{ id: "phase-1", name: "Phase 1" }]));
-  const { inst, click, key } = view;
+  const { inst, cx } = view;
   const { inst: peer } = mountView(Linear);
   await flushTasks(activeHarness);
-  key("p");
-  click("list-project-pf-item-personal-Core");
+  inst.pickListProject("Core", "phase-1", cx);
   await flushTasks(activeHarness);
-  click("list-milestone-phase-1");
   const prefs = JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY));
   assert.deepEqual([prefs.project, prefs.milestone], ["Core", "phase-1"]);
   assert.deepEqual([peer.project, peer.milestone], ["Core", "phase-1"]);
@@ -1679,10 +1526,10 @@ test("milestone filters round-trip through preferences and synchronize between l
 
   inst.close();
   peer.close();
-  const { inst: restored, cx } = mountView(Linear);
+  const { inst: restored, cx: restoredCx } = mountView(Linear);
   await flushTasks(activeHarness);
   assert.deepEqual([restored.project, restored.milestone], ["Core", "phase-1"]);
-  restored.selectWorkspace("work", cx);
+  restored.selectWorkspace("work", restoredCx);
   assert.deepEqual([restored.project, restored.milestone], ["all", "all"]);
 
   const bus = globalThis[BUS_SYM];
@@ -1699,7 +1546,7 @@ test("a successful milestone fetch drops a missing saved filter without opening 
   assert.deepEqual([inst.project, inst.milestone], ["Core", "all"]);
   assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).milestone, "all");
   assert.equal(globalThis[BUS_SYM].milestone, "all");
-  assert.equal(findById(render(), "list-project-pane"), null);
+  assert.equal(findById(render(), "linear-nav-drawer"), null);
   assert.ok(findById(render(), "issue-p-1"));
 
   activeHarness.localStorageMock.setItem(PREFS_KEY, JSON.stringify({ project: "Empty Personal" }));
@@ -2988,20 +2835,20 @@ test("Projects view: Issues <-> Projects navigation, tabs, search, status groupi
   const press = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
 
   // Switch Issues -> Projects via nav-projects and back via nav-issues and shift-p
-  clickNode(inst.render(cx), "nav-projects", cx);
+  navigate(inst, cx, "projects");
   assert.equal(inst.mode, "projects");
-  clickNode(inst.render(cx), "nav-issues", cx);
+  navigate(inst, cx, "issues");
   assert.equal(inst.mode, "list");
   press("shift-p");
   assert.equal(inst.mode, "projects");
   press("shift-p");
   assert.equal(inst.mode, "list");
 
-  // Switching list tabs dismisses the navigation pane.
-  clickNode(inst.render(cx), "btn-project", cx);
-  clickNode(inst.render(cx), "nav-projects", cx);
+  // Selecting a section dismisses the navigation drawer.
+  clickNode(inst.render(cx), "nav-drawer-toggle", cx);
+  navigate(inst, cx, "projects");
   assert.equal(inst.mode, "projects");
-  assert.equal(findById(inst.render(cx), "list-project-pane"), null);
+  assert.equal(findById(inst.render(cx), "linear-nav-drawer"), null);
 
   // Active tab shows In Progress (Core) and Planned (Empty Personal) grouped by status
   let tree = inst.render(cx);
@@ -3310,14 +3157,16 @@ test("Initiatives show only with data, keep the toolbar and drill down to matchi
     }
   });
   const node = (id) => findById(render(), id);
+  click("nav-drawer-toggle");
   assert.equal(node("nav-initiatives"), null);
+  key("escape");
   inst.metas.personal.initiatives = [
     { id: "one", name: "Launch", status: "Active", projectIds: ["pr-core", "pr-empty-pers", "missing"] },
     { id: "empty", name: "Idea", status: "Planned", projectIds: [] },
   ];
-  click("nav-projects");
-  click("nav-initiatives");
-  for (const id of ["btn-new", "btn-board", "btn-project", "btn-refresh"]) assert.ok(node(id), id);
+  navigate(inst, cx, "projects");
+  navigate(inst, cx, "initiatives");
+  for (const id of ["btn-new", "btn-board", "btn-refresh"]) assert.ok(node(id), id);
   assert.match(collectText(node("initiative-one")).join(" "), /50%/);
   assert.equal(node("initiative-one-project-pr-core"), null);
   click("initiative-empty");
@@ -3327,8 +3176,7 @@ test("Initiatives show only with data, keep the toolbar and drill down to matchi
   key("enter");
   assert.equal(inst.mode, "initiatives");
   key("p");
-  assert.ok(node("list-project-pane"));
-  key("escape");
+  assert.equal(inst.mode, "initiatives");
   key("n");
   assert.equal(inst.mode, "create");
   key("escape");
@@ -3341,7 +3189,7 @@ test("Initiatives show only with data, keep the toolbar and drill down to matchi
   assert.equal(inst.status, "all");
   assert.equal(inst.project, "Core");
   assert.match(collectText(render()).join(" "), /APP-101/);
-  click("nav-initiatives");
+  navigate(inst, cx, "initiatives");
   key("w");
   key("down");
   key("enter");
@@ -3352,7 +3200,7 @@ test("Initiatives show only with data, keep the toolbar and drill down to matchi
 });
 
 test("Initiative project identity survives a milestone, a peer and a remount with duplicate names", async () => {
-  const { inst, render, click, key } = await mountProjectDetail(({ query }, fx) => {
+  const { inst, cx, render, click, key } = await mountProjectDetail(({ query }, fx) => {
     if (query.includes("ProjectMilestones")) return milestoneResponse([{ id: "phase-1", name: "Phase 1" }]);
     if (query.includes("WorkspaceMeta") && fx.projects.length === 2) {
       fx.projects[0].progress = 0.6;
@@ -3370,55 +3218,51 @@ test("Initiative project identity survives a milestone, a peer and a remount wit
   });
   const { inst: peer } = mountView(Linear);
   await flushTasks(activeHarness);
-  click("nav-initiatives");
+  navigate(inst, cx, "initiatives");
   assert.match(collectText(render()).join(" "), /60%/);
   click("initiative-launch");
   click("initiative-launch-project-pr-core");
   assert.match(collectText(render()).join(" "), /APP-901/);
   assert.doesNotMatch(collectText(render()).join(" "), /APP-900/);
-  key("p");
+  inst.pickListProject("Core", "phase-1", cx, inst.listProjectId);
   await flushTasks(activeHarness);
-  click("list-milestone-phase-1");
   assert.equal(peer.listProjectId, "pr-core");
   assert.equal(peer.milestone, "phase-1");
   assert.doesNotMatch(collectText(render()).join(" "), /APP-90[01]/);
   inst.close();
   peer.close();
-  const { inst: restored, cx } = mountView(Linear);
+  const { inst: restored, cx: restoredCx } = mountView(Linear);
   await flushTasks(activeHarness);
   assert.equal(restored.listProjectId, "pr-core");
-  assert.match(collectText(restored.render(cx)).join(" "), /APP-101/);
-  assert.doesNotMatch(collectText(restored.render(cx)).join(" "), /APP-90[01]/);
+  assert.match(collectText(restored.render(restoredCx)).join(" "), /APP-101/);
+  assert.doesNotMatch(collectText(restored.render(restoredCx)).join(" "), /APP-90[01]/);
   restored.validateListMilestone({ milestones: [] });
   assert.equal(restored.listProjectId, "pr-core");
   assert.equal(restored.milestone, "all");
   const meta = restored.metas.personal;
   meta.allProjects = meta.allProjects.filter((project) => project.id !== "pr-core");
-  assert.match(collectText(restored.render(cx)).join(" "), /APP-901/);
-  assert.doesNotMatch(collectText(restored.render(cx)).join(" "), /APP-900/);
+  assert.match(collectText(restored.render(restoredCx)).join(" "), /APP-901/);
+  assert.doesNotMatch(collectText(restored.render(restoredCx)).join(" "), /APP-900/);
   for (const name of ["all", "__none__"]) {
     restored.setProjectFilter(name, "phase-1", "pr-core");
     assert.equal(restored.listMilestoneTarget().projectId, "pr-core");
     assert.equal(restored.milestone, "phase-1");
-    assert.ok(findById(restored.render(cx), "project-filter-clear"));
-    restored.toggleListProjectPane(cx);
+    assert.ok(findById(restored.render(restoredCx), "project-filter-clear"));
+    restored.syncProjectMilestones(restoredCx);
     await flushTasks(activeHarness);
-    assert.equal(findAll(restored.render(cx), (el) => el._id === "list-milestone-phase-1").length, 1);
-    clickNode(restored.render(cx), "list-project-pf-item-personal-" + name, cx);
     assert.equal(restored.listProjectId, "pr-core");
-    clickNode(restored.render(cx), "list-milestone-phase-1", cx);
-    assert.doesNotMatch(collectText(restored.render(cx)).join(" "), /APP-90[01]/);
+    assert.doesNotMatch(collectText(restored.render(restoredCx)).join(" "), /APP-90[01]/);
   }
-  restored.selectWorkspace("work", cx);
+  restored.selectWorkspace("work", restoredCx);
   assert.equal(restored.listProjectId, null);
 });
 
 test("Initiative progress distinguishes missing data from zero, partial and complete averages", async () => {
-  const { inst, click, render } = await mountProjectDetail();
+  const { inst, cx, click, render } = await mountProjectDetail();
   const meta = inst.metas.personal;
   meta.initiatives = [{ id: "sample", name: "Launch", status: "Active", projectIds: ["pr-core"] }];
   const project = meta.allProjects.find((row) => row.id === "pr-core");
-  click("nav-initiatives");
+  navigate(inst, cx, "initiatives");
   const node = (suffix) => findById(render(), "initiative-sample-" + suffix);
   assert.equal(node("fill"), null);
   assert.doesNotMatch(collectText(render()).join(" "), /Avg project progress|0%/i);
@@ -3476,3 +3320,426 @@ for (const retiredOwner of [false, true]) {
     assert.equal(bus.actions, bus.instances.get(inst));
   });
 }
+
+test("Team drawer, Home documents, Triage, saved views and Board share team scope", async () => {
+  const fixtures = makeWorkspaceFixtures();
+  const personal = fixtures.personal;
+  const team = personal.teams[0];
+  team.icon = "AvatarEmpty";
+  team.triageEnabled = true;
+  const triage = { id: "triage", name: "Triage", type: "triage" };
+  const canceled = { id: "canceled", name: "Canceled", type: "canceled" };
+  team.states.nodes.push(triage, canceled);
+  personal.teams.push({ id: "plt", key: "PLT", name: "Platform", icon: "Ethereum", triageEnabled: true, states: { nodes: [] } });
+  const source = personal.issues[0];
+  const waiting = ["accept", "snooze", "decline"].map((id) => ({
+    ...source, id, identifier: id.toUpperCase(), state: triage, snoozedUntilAt: null,
+  }));
+  personal.issues.push(...waiting, {
+    ...source, id: "plt-only", identifier: "PLT-1", team: personal.teams[1],
+  });
+  const mutations = [];
+  const requests = [];
+  const data = (payload) => ({ ok: true, status: 200, text: async () => JSON.stringify({ data: payload }) });
+  const page = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({ test_personal_key: personal, test_work_key: fixtures.work }, {
+    onRequest(token, { query, variables }) {
+      requests.push({ token, query, variables });
+      if (query.includes("WorkspaceCustomViews")) {
+        return data({ customViews: page(token === "test_personal_key" ? [
+          { id: "issue-view", name: "Idea Inbox", modelName: "Issue", team },
+          { id: "project-view", name: "Timeline", modelName: "Project", team },
+          { id: "shared-view", name: "Shared", modelName: "Issue" },
+        ] : []) });
+      }
+      if (query.includes("TeamHome")) return data({
+        teamResourceSections: [{ id: "res", title: "Resources", sortOrder: 0 }],
+        teamPinnedResources: [{ id: "pin", section: { id: "res" }, document: { id: "doc", title: "Blockers" } }],
+      });
+      if (query.includes("DocumentDetail")) return data({ document: { id: "doc", title: "Blockers", content: "Resolve the dependency" } });
+      if (query.includes("CustomViewItems")) return data({
+        customView: variables.id === "project-view" ? { projects: page([personal.projects[0]]) } : { issues: page([source]) },
+      });
+      if (query.includes("mutation UpdateIssue")) {
+        const { id, input } = variables;
+        mutations.push({ id, input });
+        const issue = waiting.find((issue) => issue.id === id);
+        const state = team.states.nodes.find((state) => state.id === input.stateId) ?? triage;
+        const snoozedUntilAt = "snoozedUntilAt" in input ? input.snoozedUntilAt : issue.snoozedUntilAt;
+        return data({ issueUpdate: { success: true, issue: { ...issue, snoozedUntilAt, state } } });
+      }
+    },
+  });
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+  const node = (id) => findById(inst.render(cx), id);
+  const click = (id) => clickNode(inst.render(cx), id, cx);
+  const key = (keystroke) => inst.render(cx)._onKeyDown({ keystroke }, cx);
+  const app = "nav-team-t-app";
+  assert.equal(inst.teamId, team.id);
+  click("nav-drawer-toggle");
+  assert.ok(node("linear-nav-drawer"));
+  assert.notEqual(node(app)._bg, node(app + "-issues")._bg);
+  assert.ok(node(app + "-triage-dot"));
+  assert.equal(node("nav-team-plt-triage-dot-plt"), null);
+  const triageBackground = node(app + "-triage")._bg;
+  key("up");
+  assert.notEqual(node(app + "-triage")._bg, triageBackground);
+  key("enter");
+  assert.equal(inst.mode, "triage");
+  assert.equal(inst.navDrawerOpen, false);
+  key("m");
+  click("nav-all-teams");
+  assert.deepEqual(collectText(node("workspace-label")), ["All teams"]);
+  assert.equal(node("nav-trigger-triage-dot")._tooltip, "3 waiting in Triage");
+  key("m");
+  click("nav-teams-header");
+  assert.equal(node(app), null);
+  click("nav-teams-header");
+  click(app);
+  assert.ok(node("nav-team-triage-dot-t-app"));
+  assert.equal(node(app + "-home"), null);
+  click(app);
+  inst.repoScope = "space";
+  click(app + "-home");
+  assert.equal(inst.repoScope, "all");
+  assert.equal(inst.mode, "home");
+  await flushTasks(activeHarness);
+  click("team-doc-doc");
+  await flushTasks(activeHarness);
+  assert.ok(node("linear-doc-scroll"));
+  assert.ok(requests.some(({ query, variables }) => query.includes("DocumentDetail") && variables.id === "doc"));
+  key("escape");
+  assert.equal(inst.mode, "home");
+  assert.equal(requests.filter(({ query }) => query.includes("TeamHome")).length, 1);
+
+  key("m");
+  click(app + "-triage");
+  assert.equal(node("nav-trigger-triage-dot"), null);
+  const otherTriage = { ...inst.issues.find((issue) => issue.id === "plt-only"), stateType: "triage" };
+  inst.issues.push(otherTriage);
+  assert.equal(node("nav-trigger-triage-dot")._tooltip, "1 waiting in other team Triage");
+  inst.issues.pop();
+  key("down");
+  assert.equal(inst.selectedIdx, 1);
+  key("up");
+  assert.equal(inst.selectedIdx, 0);
+  key("j");
+  assert.equal(inst.selectedIdx, 1);
+  key("k");
+  assert.equal(inst.selectedIdx, 0);
+  const triageRowText = collectText(node("triage-row-accept")).join(" ");
+  assert.doesNotMatch(triageRowText, /\[object Object\]/);
+  click("triage-accept-accept");
+  await flushTasks(activeHarness);
+  assert.equal(node("triage-row-accept"), null);
+  click("triage-snooze-snooze");
+  click("triage-preset-tomorrow-snooze");
+  await flushTasks(activeHarness);
+  assert.equal(node("triage-row-snooze"), null);
+  click("triage-snoozed-toggle");
+  click("triage-unsnooze-snooze");
+  await flushTasks(activeHarness);
+  assert.ok(node("triage-row-snooze"));
+  click("triage-row-decline");
+  const detailNotifyBefore = cx.notifyCount;
+  click("triage-snooze-decline");
+  assert.ok(cx.notifyCount > detailNotifyBefore);
+  assert.ok(node("triage-preset-tomorrow-decline"));
+  click("triage-decline-decline");
+  await flushTasks(activeHarness);
+  assert.equal(inst.mode, "triage");
+  assert.equal(node("triage-row-decline"), null);
+  assert.deepEqual(mutations.map(({ id, input }) => [id, input.stateId ?? Boolean(input.snoozedUntilAt)]),
+    [["accept", "st-p-todo"], ["snooze", true], ["snooze", false], ["decline", "canceled"]]);
+
+  navigate(inst, cx, "issues");
+  click("status-all");
+  assert.equal(node("issue-snooze"), null);
+  navigate(inst, cx, "projects");
+  assert.ok(node("proj-row-pr-core"));
+  navigate(inst, cx, "views");
+  click("custom-view-issue-view");
+  await flushTasks(activeHarness);
+  const issueRow = findAll(node("linear-view-detail-scroll"), (el) => el._id?.endsWith("-" + source.id))
+    .find((el) => el._onClick);
+  assert.ok(issueRow);
+  click(issueRow._id);
+  assert.equal(inst.mode, "detail");
+  key("escape");
+  assert.equal(inst.mode, "view-detail");
+  key("escape");
+  click("custom-view-project-view");
+  await flushTasks(activeHarness);
+  click("proj-row-pr-core");
+  assert.equal(inst.mode, "project-detail");
+  key("escape");
+  assert.equal(inst.mode, "view-detail");
+  key("escape");
+  key("m");
+  click("nav-team-plt-issues");
+  assert.equal(globalThis[BUS_SYM].teamId, "plt");
+  click("btn-new");
+  assert.equal(inst.createTeamId, "plt");
+  key("escape");
+  const { inst: board, cx: boardCx } = mountView(LinearBoard);
+  assert.equal(board.teamId, "plt");
+  assert.ok(collectText(findById(board.render(boardCx), "board-team")).includes("Platform"));
+  inst.selectWorkspace("work", cx);
+  assert.equal(board.teamId, fixtures.work.teams[0].id);
+  assert.equal(inst.customViewCache.size, 0);
+});
+
+test("Council ripple guards: multi-team initiative drill-down, live saved-view refetch, peer team sync, and unavailable views message", async () => {
+  const fixtures = makeWorkspaceFixtures();
+  const personal = fixtures.personal;
+  const t1 = personal.teams[0];
+  const t2 = { id: "plt", key: "PLT", name: "Platform", icon: "Ethereum", triageEnabled: false, states: { nodes: t1.states.nodes } };
+  personal.teams.push(t2);
+  const sharedProj = { ...personal.projects[0], id: "pr-shared", name: "Shared Rollout", teams: { nodes: [t1, t2] } };
+  personal.projects.push(sharedProj);
+  const i1 = { ...personal.issues[0], id: "i-t1", identifier: "APP-11", project: { id: "pr-shared", name: "Shared Rollout" }, team: t1 };
+  const i2 = { ...personal.issues[0], id: "i-t2", identifier: "PLT-22", project: { id: "pr-shared", name: "Shared Rollout" }, team: t2 };
+  personal.issues = [i1, i2];
+  let viewFetches = 0;
+  let viewsAvailable = true;
+  const data = (payload) => ({ ok: true, status: 200, text: async () => JSON.stringify({ data: payload }) });
+  const page = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
+  activeHarness.files.set("C:/Users/demo/.config/herdr-app/linear.json", defaultConfigJson());
+  activeHarness.fetchHandler = makeGraphqlResponder({ test_personal_key: personal, test_work_key: fixtures.work }, {
+    onRequest(token, { query, variables }) {
+      if (query.includes("WorkspaceInitiatives")) {
+        return data({ initiatives: page(token === "test_personal_key" ? [{ id: "init-1", name: "Cross-Team", status: "Active", projects: page([{ id: "pr-shared" }]) }] : []) });
+      }
+      if (query.includes("WorkspaceCustomViews")) {
+        if (!viewsAvailable) return { ok: false, status: 403, text: async () => JSON.stringify({ errors: [{ message: "Forbidden" }] }) };
+        return data({ customViews: page(token === "test_personal_key" ? [{ id: "v-live", name: "Now", modelName: "Issue", team: t1 }] : []) });
+      }
+      if (query.includes("CustomViewItems")) {
+        viewFetches++;
+        return data({ customView: { issues: page(viewFetches === 1 ? [i1, i2] : [i2]) } });
+      }
+      if (query.includes("mutation UpdateIssue")) {
+        const doneState = t1.states.nodes.find((s) => s.type === "completed") ?? { id: "st-p-done", name: "Done", type: "completed" };
+        return data({ issueUpdate: { success: true, issue: { ...i1, state: doneState } } });
+      }
+    },
+  });
+
+  const { inst, cx } = mountView(Linear);
+  await flushTasks(activeHarness);
+
+  // 1. Multi-team initiative drill-down keeps BOTH teams' issues visible.
+  inst.openInitiativeProjectIssues(inst.metas.personal.allProjects.find((p) => p.id === "pr-shared"), cx);
+  assert.equal(inst.teamId, "all");
+  const drillTree = inst.render(cx);
+  assert.ok(findById(drillTree, "issue-i-t1"));
+  assert.ok(findById(drillTree, "issue-i-t2"));
+
+  // 2. Peer instance seeds active team from owner and stays in sync on team + project switch.
+  const { inst: peer, cx: peerCx } = mountView(Linear);
+  assert.equal(peer.effectiveTeamId("personal"), "all");
+  inst.selectTeamSection("plt", "list", cx);
+  assert.equal(peer.effectiveTeamId("personal"), "plt");
+  inst.pickListProject("Shared Rollout", "all", cx, "pr-shared");
+  assert.equal(peer.effectiveTeamId("personal"), "plt");
+  assert.ok(findById(peer.render(peerCx), "issue-i-t2"));
+
+  // 3. Mutating an issue in a live saved view preserves remaining items without empty flash and triggers immediate refetch.
+  inst.selectTeamSection(t1.id, "views", cx);
+  clickNode(inst.render(cx), "custom-view-v-live", cx);
+  await flushTasks(activeHarness);
+  assert.equal(viewFetches, 1);
+  assert.ok(findById(inst.render(cx), "issue-i-t1"));
+  assert.ok(findById(inst.render(cx), "issue-i-t2"));
+  inst.completeIssue(inst.issues.find((i) => i.id === "i-t1"), cx);
+  await flushTasks(activeHarness);
+  assert.equal(viewFetches, 2);
+  const viewTextAfter = collectText(findById(inst.render(cx), "linear-view-detail-scroll")).join(" ");
+  assert.doesNotMatch(viewTextAfter, /No items in this view/);
+  assert.ok(findById(inst.render(cx), "issue-i-t2"));
+  assert.equal(findById(inst.render(cx), "issue-i-t1"), null);
+
+  // 4. Revoked/failed customViews access displays "Saved views unavailable" instead of "No saved views".
+  viewsAvailable = false;
+  inst.refresh(cx);
+  await flushTasks(activeHarness);
+  inst.selectTeamSection(t1.id, "views", cx);
+  const unavailText = collectText(findById(inst.render(cx), "linear-views-scroll")).join(" ");
+  assert.match(unavailText, /Saved views unavailable/);
+});
+
+test("All top-level sections have three toolbar actions and an optional overlay close", async () => {
+  const { inst, cx, render } = await mountProjectDetail();
+  inst.metas.personal.teams[0].triageEnabled = true;
+  inst.metas.personal.initiatives = [{ id: "launch", name: "Launch", projectIds: [] }];
+  for (const overlay of [undefined, "test-overlay"]) {
+    activeHarness.props.overlay = overlay;
+    for (const section of ["home", "triage", "issues", "projects", "views", "initiatives"]) {
+      navigate(inst, cx, section);
+      const toolbar = findById(render(), "list-toolbar");
+      assert.deepEqual(toolbar._children.map((node) => node._id), [
+        "nav-drawer-toggle", "btn-new", "btn-board", "btn-refresh", ...(overlay ? ["overlay-close"] : []),
+      ], section);
+    }
+  }
+});
+
+test("Home counts match the Issues and Projects tabs they open", async () => {
+  const { inst, cx, click, render } = await mountProjectDetail();
+  const node = (id) => findById(render(), id);
+  const personal = inst.issues.filter((issue) => issue.ws === "personal");
+  for (const issue of personal) {
+    issue.stateType = "unstarted";
+    issue.dueDate = issue.id === "p-1" ? "2020-01-01" : null;
+  }
+  navigate(inst, cx, "home");
+  assert.deepEqual(collectText(node("home-issues")), ["Issues", "1 due · 3 open"]);
+  inst.setProjectFilter("__none__");
+  click("home-issues");
+  assert.deepEqual([inst.mode, inst.status, inst.project], ["list", "due", "all"]);
+  assert.ok(node("issue-p-1"));
+
+  personal.find((issue) => issue.id === "p-1").dueDate = null;
+  navigate(inst, cx, "home");
+  assert.deepEqual(collectText(node("home-issues")), ["Issues", "3"]);
+  click("home-issues");
+  assert.equal(inst.status, "all");
+
+  personal[0].stateType = "started";
+  navigate(inst, cx, "home");
+  assert.deepEqual(collectText(node("home-issues")), ["Issues", "1 active · 3 open"]);
+  click("home-issues");
+  assert.equal(inst.status, "doing");
+
+  navigate(inst, cx, "home");
+  assert.deepEqual(collectText(node("home-projects")), ["Projects", "2"]);
+  inst.projectTab = "completed";
+  click("home-projects");
+  assert.equal(inst.projectTab, "active");
+  inst.metas.personal.allProjects = inst.metas.personal.allProjects.map((project) => ({ ...project, statusType: "completed" }));
+  navigate(inst, cx, "home");
+  assert.deepEqual(collectText(node("home-projects")), ["Projects", "2"]);
+  click("home-projects");
+  assert.equal(inst.projectTab, "all");
+  assert.ok(node("proj-row-pr-core"));
+});
+
+test("All teams Issues view excludes triage when workspace teams use Triage", async () => {
+  const { inst, cx, render } = await mountProjectDetail();
+  inst.metas.personal.teams[0].triageEnabled = true;
+  inst.metas.personal.teams.push({ id: "t-plt", key: "PLT", name: "Platform", triageEnabled: true, states: [] });
+  inst.issues.push({ ...inst.issues[0], id: "p-triage", identifier: "P-99", stateType: "triage", state: "Triage", teamId: inst.metas.personal.teams[0].id });
+  inst.selectTeamSection("all", "list", cx);
+  const tree = render();
+  const allCount = Number(collectText(findById(tree, "status-all"))[1]);
+  const sum = ["status-todo", "status-doing", "status-backlog"]
+    .map((id) => Number(collectText(findById(tree, id))[1] ?? 0))
+    .reduce((a, b) => a + b, 0);
+  assert.equal(allCount, sum);
+  assert.equal(findById(tree, "issue-p-triage"), null);
+});
+
+function assertAcrylicGrain(drawer, glass) {
+  const [grain, highlight] = drawer._children;
+  assert.equal(grain.tag, "v_flex");
+  assert.equal(grain._children.length, 8);
+  for (const tile of grain._children) {
+    assert.equal(tile.tag, "image");
+    assert.equal(tile._image, "mods/linear/assets/acrylic-grain.png");
+  }
+  for (const layer of [grain, ...grain._children]) {
+    assert.equal(layer._onClick, null);
+    assert.equal(layer._onMouseDown, null);
+  }
+  assert.equal(highlight._bg, glass.specular);
+}
+
+test("Glass drawers adapt to light themes, solve dark team icons, and preserve focus/badge/border tokens", async () => {
+  const { inst, cx, render, click, key, open } = await mountProjectDetail();
+  const lightTheme = {
+    ...DEFAULT_THEME,
+    background: "#faf4f7",
+    surface: "#faf4f7",
+    canvas: "#f3e9ef",
+    chrome: "#f1e4ec",
+    popover: "#f5eaf0",
+    raised: "#efe1e9",
+    hover: "#e8d6e0",
+    selected: "#dfcad7",
+    border: "#d5bccb",
+    input: "#f5eaf0",
+    foreground: "#2d222b",
+    muted: "#6e5868",
+    dim: "#927b8c",
+    accent: "#d45d95",
+  };
+  activeHarness.theme = lightTheme;
+  inst.metas.personal.teams[0].color = "#e2e2e2";
+  inst.metas.personal.initiatives = [{ id: "init-1", name: "Q4", status: "Active", projects: [] }];
+  inst.metas.work = { label: "Work", teams: [{ id: "t-work", key: "WRK", name: "Work", states: [] }], projects: [], allProjects: [] };
+  inst.issues.push({ ...inst.issues[0], id: "w-1", ws: "work", identifier: "WRK-1", teamId: "t-work", team: "WRK" });
+  const g = themmeyPalette(lightTheme).glass;
+
+  click("nav-drawer-toggle");
+  let tree = render();
+  const backdrop = findById(tree, "nav-drawer-backdrop");
+  const drawer = findById(backdrop, "linear-nav-drawer");
+  assertGlassFill(backdrop, g.scrim);
+  assertGlassFill(drawer, g.surface);
+  assertAcrylicGrain(drawer, g);
+  assert.equal(drawer._borderColor, g.border);
+  assert.equal(findById(drawer, "nav-drawer-close")._bg, null);
+
+  const activeIssues = findById(drawer, "nav-team-t-app-issues");
+  assertGlassFill(activeIssues, g.selected);
+  assert.equal(activeIssues._borderColor, g.activeBorder);
+
+  const initBadge = findAll(findById(drawer, "nav-initiatives"), (n) => n._bg === g.badge);
+  assert.equal(initBadge.length, 1);
+
+  const teamRow = findById(drawer, "nav-team-t-app");
+  assert.equal(teamRow._bg, null);
+  const teamIcon = findAll(teamRow, (n) => n.tag === "svg")[0];
+  assert.equal(teamIcon._textColor, g.ink("#e2e2e2", 3));
+
+  // Focus moves cleanly onto nav-teams-header and nav-workspace-toggle with g.hover
+  const focusUntil = (targetId) => {
+    for (let i = 0; i < 12; i++) {
+      key("up");
+      const target = findById(render(), targetId);
+      if (target?._bg === g.hover) return target;
+    }
+    return null;
+  };
+  assert.ok(focusUntil("nav-teams-header"), "nav-teams-header should receive glass hover focus fill");
+  assert.ok(focusUntil("nav-workspace-toggle"), "nav-workspace-toggle should receive glass hover focus fill");
+  click("nav-drawer-close");
+  assert.equal(inst.navDrawerOpen, false);
+
+  // Detail project pane uses matching light glass tokens with transparent resting rows and bordered active row
+  open("p-1");
+  await flushTasks(activeHarness);
+  key("p");
+  tree = render();
+  const catcher = findById(tree, "detail-project-catcher");
+  const pane = findById(catcher, "detail-project-pane");
+  assertGlassFill(catcher, g.scrim);
+  assertGlassFill(pane, g.surface);
+  assertAcrylicGrain(pane, g);
+  assert.equal(pane._borderColor, g.border);
+  assert.equal(findById(pane, "detail-project-close")._bg, null);
+  assert.equal(findById(pane, "detail-project-clear")._bg, null);
+  const selectedProj = findById(pane, "detail-project-pr-core");
+  assertGlassFill(selectedProj, g.selected);
+  assert.equal(selectedProj._borderColor, g.activeBorder);
+
+  // Palette memoizes across renders for the same theme and rebuilds immediately on theme token change
+  const cachedPalette = inst.paletteCache;
+  render();
+  assert.equal(inst.paletteCache, cachedPalette);
+  activeHarness.theme = { ...lightTheme, popover: "#efe0ea" };
+  render();
+  assert.notEqual(inst.paletteCache, cachedPalette);
+});
