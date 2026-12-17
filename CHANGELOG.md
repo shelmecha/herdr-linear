@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0 — 2026-12-17
+
+- Team Home adds Overview and Documents tabs, pinned cards, collapsible resources, and recently edited documents.
+- Triage and Issues use compact full-width rows with author or assignee badges. Projects align counts and progress in columns and show the next milestone.
+- Saved Views separate issues and projects and show owners alongside each view.
+
 ## 0.9.0 — 2026-12-17
 
 - The floating team sidebar and project pane use translucent acrylic with fine frosted grain, a denser tint, and a crisp 1 px top highlight in light and dark themes.

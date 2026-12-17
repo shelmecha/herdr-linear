@@ -3327,6 +3327,8 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
   const team = personal.teams[0];
   team.icon = "AvatarEmpty";
   team.triageEnabled = true;
+  team.members = { nodes: [{ id: "member" }] };
+  Object.assign(personal.projects[0], { progress: 0.25, projectMilestones: { nodes: [{ id: "phase", name: "First release" }] } });
   const triage = { id: "triage", name: "Triage", type: "triage" };
   const canceled = { id: "canceled", name: "Canceled", type: "canceled" };
   team.states.nodes.push(triage, canceled);
@@ -3334,6 +3336,7 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
   const source = personal.issues[0];
   const waiting = ["accept", "snooze", "decline"].map((id) => ({
     ...source, id, identifier: id.toUpperCase(), state: triage, snoozedUntilAt: null,
+    creator: { displayName: "Alex" }, createdAt: new Date(Date.now() - 5 * 60_000).toISOString(),
   }));
   personal.issues.push(...waiting, {
     ...source, id: "plt-only", identifier: "PLT-1", team: personal.teams[1],
@@ -3348,11 +3351,14 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
       requests.push({ token, query, variables });
       if (query.includes("WorkspaceCustomViews")) {
         return data({ customViews: page(token === "test_personal_key" ? [
-          { id: "issue-view", name: "Idea Inbox", modelName: "Issue", team },
+          { id: "issue-view", name: "Idea Inbox", modelName: "Issue", team, owner: { displayName: "Alex" } },
           { id: "project-view", name: "Timeline", modelName: "Project", team },
           { id: "shared-view", name: "Shared", modelName: "Issue" },
         ] : []) });
       }
+      if (query.includes("TeamDocuments")) return data({ documents: page([
+        { id: "recent", title: "Release notes", updatedAt: new Date().toISOString(), creator: { name: "Alex" } },
+      ]) });
       if (query.includes("TeamHome")) return data({
         teamResourceSections: [{ id: "res", title: "Resources", sortOrder: 0 }],
         teamPinnedResources: [{ id: "pin", section: { id: "res" }, document: { id: "doc", title: "Blockers" } }],
@@ -3406,6 +3412,18 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
   assert.equal(inst.repoScope, "all");
   assert.equal(inst.mode, "home");
   await flushTasks(activeHarness);
+  assert.ok(node("home-tab-overview"));
+  assert.ok(node("home-pinned-empty"));
+  assert.ok(collectText(node("linear-home-scroll")).includes("1 member"));
+  assert.ok(collectText(node("home-recent-doc-recent")).includes("alex"));
+  click("home-section-recent");
+  assert.equal(node("home-recent-doc-recent"), null);
+  click("home-tab-documents");
+  assert.ok(node("home-doc-col-header"));
+  assert.ok(node("home-recent-doc-doc"));
+  assert.ok(node("home-recent-doc-recent"));
+  assert.equal(node("home-pinned-empty"), null);
+  click("home-tab-overview");
   click("team-doc-doc");
   await flushTasks(activeHarness);
   assert.ok(node("linear-doc-scroll"));
@@ -3430,6 +3448,7 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
   key("k");
   assert.equal(inst.selectedIdx, 0);
   const triageRowText = collectText(node("triage-row-accept")).join(" ");
+  assert.match(triageRowText, /alex.*5m ago/);
   assert.doesNotMatch(triageRowText, /\[object Object\]/);
   click("triage-accept-accept");
   await flushTasks(activeHarness);
@@ -3457,9 +3476,24 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
   navigate(inst, cx, "issues");
   click("status-all");
   assert.equal(node("issue-snooze"), null);
+  navigate(inst, cx, "triage");
+  click("triage-accept-snooze");
+  await flushTasks(activeHarness);
+  assert.ok(collectText(node("linear-triage-scroll")).includes("No issues to triage"));
+  click("triage-empty-create");
+  assert.equal(inst.mode, "create");
+  assert.equal(inst.createStateId, "triage");
+  key("escape");
   navigate(inst, cx, "projects");
-  assert.ok(node("proj-row-pr-core"));
+  assert.ok(node("projects-col-header"));
+  assert.ok(collectText(node("proj-row-pr-core")).includes("First release"));
+  assert.ok(collectText(node("proj-row-pr-core")).includes("25%"));
   navigate(inst, cx, "views");
+  assert.ok(node("views-tab-issues"));
+  assert.ok(node("views-tab-projects"));
+  assert.ok(node("views-col-header"));
+  assert.ok(collectText(node("custom-view-issue-view")).includes("alex"));
+  assert.equal(node("custom-view-project-view"), null);
   click("custom-view-issue-view");
   await flushTasks(activeHarness);
   const issueRow = findAll(node("linear-view-detail-scroll"), (el) => el._id?.endsWith("-" + source.id))
@@ -3470,6 +3504,8 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
   key("escape");
   assert.equal(inst.mode, "view-detail");
   key("escape");
+  click("views-tab-projects");
+  assert.equal(node("custom-view-issue-view"), null);
   click("custom-view-project-view");
   await flushTasks(activeHarness);
   click("proj-row-pr-core");
@@ -3489,6 +3525,9 @@ test("Team drawer, Home documents, Triage, saved views and Board share team scop
   inst.selectWorkspace("work", cx);
   assert.equal(board.teamId, fixtures.work.teams[0].id);
   assert.equal(inst.customViewCache.size, 0);
+  navigate(inst, cx, "views");
+  assert.ok(collectText(node("linear-views-scroll")).includes(
+    "Create custom views using filters to show only the projects you want to see."));
 });
 
 test("Council ripple guards: multi-team initiative drill-down, live saved-view refetch, peer team sync, and unavailable views message", async () => {
@@ -3742,4 +3781,126 @@ test("Glass drawers adapt to light themes, solve dark team icons, and preserve f
   activeHarness.theme = { ...lightTheme, popover: "#efe0ea" };
   render();
   assert.notEqual(inst.paletteCache, cachedPalette);
+});
+
+test("Compact width, single-line projects, and group header create presets stay responsive", async () => {
+  const { inst, cx, render, click } = await mountProjectDetail();
+  const teamId = inst.metas.personal.teams[0].id;
+  const recentDoc = { id: "doc-1", title: "Roadmap", updatedAt: "2026-12-16T00:00:00Z", ownerName: "alex" };
+  inst.teamHomeCache.set(inst.resourceKey(teamId), {
+    data: { sections: [], pinned: [], documents: [recentDoc] },
+    loading: false,
+    error: null,
+    savedAt: Date.now(),
+  });
+
+  // Home document table adapts cleanly between wide (454dp) and compact (210dp) widths
+  inst.selectTeamSection(teamId, "home", cx);
+  let tree = render();
+  assert.deepEqual(collectText(findById(tree, "home-doc-col-header")), ["Name", "Last edited", "Owner"]);
+  assert.ok(collectText(findById(tree, "home-recent-doc-doc-1")).includes("alex"));
+  tree._onSizeChange({ width: 210, height: 600 }, cx);
+  tree = render();
+  assert.deepEqual(collectText(findById(tree, "home-doc-col-header")), ["Name", "Edited"]);
+  assert.equal(collectText(findById(tree, "home-recent-doc-doc-1")).includes("alex"), false);
+  tree._onSizeChange({ width: 454, height: 600 }, cx);
+  tree = render();
+  assert.deepEqual(collectText(findById(tree, "home-doc-col-header")), ["Name", "Last edited", "Owner"]);
+
+  // Single-line project rows (no milestone/health/priority/target) still expose inline actions when selected
+  navigate(inst, cx, "projects");
+  inst.metas.personal.projectStatuses = [{ id: "ps-done", name: "Completed", type: "completed" }];
+  const bareProject = inst.metas.personal.allProjects.find((pr) => pr.id === "pr-core");
+  bareProject.milestones = [];
+  bareProject.health = null;
+  bareProject.priority = 0;
+  bareProject.targetDate = null;
+  inst.projectSelectedIdx = 0;
+  tree = render();
+  const bareRow = findById(tree, "proj-row-pr-core");
+  assert.equal(bareRow._children.length, 1);
+  assert.ok(findById(bareRow, "proj-ext-pr-core"));
+  assert.ok(findById(bareRow, "proj-complete-pr-core"));
+  // At compact width (210dp), selected actions move below Line 1 so the project name stays readable
+  tree._onSizeChange({ width: 210, height: 600 }, cx);
+  tree = render();
+  const compactBareRow = findById(tree, "proj-row-pr-core");
+  assert.equal(compactBareRow._children.length, 2);
+  assert.ok(findById(compactBareRow, "proj-ext-pr-core"));
+  tree._onSizeChange({ width: 454, height: 600 }, cx);
+
+  // Clicking + on a state or project group header pre-fills the matching state/project in Create form
+  navigate(inst, cx, "issues");
+  click("group-state");
+  tree = render();
+  const statePlus = findAll(tree, (el) => el._id?.startsWith("grp-new-state:"))[0];
+  assert.ok(statePlus);
+  click(statePlus._id);
+  assert.equal(inst.mode, "create");
+  assert.ok(inst.createStateId);
+  inst.cancelCreateForm(cx);
+
+  click("group-project");
+  tree = render();
+  const projPlus = findAll(tree, (el) => el._id?.startsWith("grp-new-proj:") && !el._id.includes("No project"))[0];
+  assert.ok(projPlus);
+  click(projPlus._id);
+  assert.equal(inst.mode, "create");
+  assert.equal(inst.createProjectId, "pr-core");
+  inst.cancelCreateForm(cx);
+
+  // Clicking + on the "No project" group clears any default space project preset
+  inst.issues.push({ ...inst.issues[0], id: "no-proj-1", identifier: "APP-99", projectId: null, project: null });
+  tree = render();
+  const nonePlus = findById(tree, "grp-new-proj:No project");
+  assert.ok(nonePlus);
+  click(nonePlus._id);
+  assert.equal(inst.mode, "create");
+  assert.equal(inst.createProjectId, null);
+  inst.cancelCreateForm(cx);
+
+  // Project row picks the next/incomplete milestone over a done one, and Home shows "50+ members" when truncated
+  bareProject.milestones = [
+    { id: "m-done", name: "Phase 0", status: "done", sortOrder: 0 },
+    { id: "m-next", name: "Phase 1", status: "next", sortOrder: 1 },
+  ];
+  navigate(inst, cx, "projects");
+  const milestoneRowText = collectText(findById(render(), "proj-row-pr-core"));
+  assert.ok(milestoneRowText.includes("Phase 1"));
+  assert.equal(milestoneRowText.includes("Phase 0"), false);
+
+  // Saved project view excludes completed/canceled issues from its open issue count
+  const projView = { id: "pv-1", name: "All projects", modelName: "Project", teamId };
+  inst.customViewCache.set(inst.resourceKey(projView.id), {
+    data: { modelName: "Project", projects: [bareProject], issues: [], truncated: false },
+    loading: false,
+    error: null,
+    savedAt: Date.now(),
+  });
+  const openCountBefore = inst.issues.filter((i) => i.ws === "personal" && i.projectId === "pr-core"
+    && !["completed", "canceled"].includes(i.stateType)).length;
+  inst.issues.push({ ...inst.issues[0], id: "done-in-core", projectId: "pr-core", stateType: "completed" });
+  inst.openCustomView(projView, cx);
+  const viewTree = render();
+  assert.ok(findById(viewTree, "view-projects-col-header"));
+  assert.ok(collectText(findById(viewTree, "proj-row-pr-core")).includes(String(openCountBefore)));
+
+  // Multi-team project create preset preserves the active team when it belongs to the project
+  const secondTeam = { id: "t-second", key: "SEC", name: "Second", states: [{ id: "st-sec-todo", name: "Todo", type: "unstarted", position: 1 }], defaultTodoStateId: "st-sec-todo" };
+  inst.metas.personal.teams.push(secondTeam);
+  const sharedProj = { ...bareProject, id: "pr-shared", name: "Shared", teamIds: [teamId, secondTeam.id] };
+  inst.metas.personal.projects.push(sharedProj);
+  inst.metas.personal.allProjects.push(sharedProj);
+  inst.selectTeamSection(secondTeam.id, "list", cx);
+  inst.openCreateForm(cx, { ws: "personal", project: sharedProj });
+  assert.equal(inst.createTeamId, secondTeam.id);
+  assert.equal(inst.createProjectId, sharedProj.id);
+  inst.cancelCreateForm(cx);
+
+  // Truncated team member lists render "50+ members" instead of an inaccurate exact count
+  const activeTeam = inst.metas.personal.teams[0];
+  activeTeam.memberCount = 50;
+  activeTeam.membersTruncated = true;
+  inst.selectTeamSection(teamId, "home", cx);
+  assert.ok(collectText(findById(render(), "linear-home-scroll")).includes("50+ members"));
 });

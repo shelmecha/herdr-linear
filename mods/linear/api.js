@@ -41,6 +41,7 @@ export const METADATA_QUERY = `query WorkspaceMeta($teamsAfter: String, $project
     pageInfo { hasNextPage endCursor }
     nodes {
       id key name icon color triageEnabled description
+      members(first: 50) { pageInfo { hasNextPage } nodes { id } }
       states(first: 50) { nodes { id name type color position } }
     }
   }
@@ -58,6 +59,7 @@ export const TEAMS_PAGE_QUERY = `query TeamsPage($after: String!) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id key name icon color triageEnabled description
+      members(first: 50) { pageInfo { hasNextPage } nodes { id } }
       states(first: 50) { nodes { id name type color position } }
     }
   }
@@ -73,6 +75,7 @@ export const PROJECTS_PAGE_QUERY = `query ProjectsPage($after: String!) {
 }`;
 
 const ISSUE_FIELDS = `id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
+      creator { name displayName }
       assignee { id isMe name }
       project { id name }
       projectMilestone { id name }
@@ -168,6 +171,7 @@ export const CREATE_ISSUE_MUTATION = `mutation CreateIssue($input: IssueCreateIn
     success
     issue {
       id identifier title url branchName priority priorityLabel createdAt updatedAt dueDate snoozedUntilAt description
+      creator { name displayName }
       assignee { id isMe name }
       project { id name }
       parent { id identifier title url }
@@ -405,6 +409,8 @@ function normalizeTeamNode(t) {
     color: t.color ?? null,
     triageEnabled: Boolean(t.triageEnabled),
     description: t.description ?? "",
+    memberCount: Array.isArray(t.members?.nodes) ? t.members.nodes.length : (Number.isFinite(t.memberCount) ? t.memberCount : null),
+    membersTruncated: Boolean(t.members?.pageInfo?.hasNextPage ?? t.membersTruncated),
     triageStateId: states.find((s) => s.type === "triage")?.id ?? null,
     backlogStateId: states.find((s) => s.type === "backlog")?.id ?? null,
     canceledStateId: states.find((s) => s.type === "canceled")?.id ?? null,
@@ -513,6 +519,12 @@ export function parseWorkspaceMeta(json, wsKey = "personal", fallbackLabel = nul
   };
 }
 
+function issueCreatorName(n) {
+  if (typeof n.creator?.displayName === "string" && n.creator.displayName) return n.creator.displayName;
+  if (typeof n.creator?.name === "string" && n.creator.name) return n.creator.name;
+  return typeof n.creatorName === "string" ? n.creatorName : null;
+}
+
 export function normalizeIssueNode(n, wsKey = "personal", meta = null) {
   if (!n || typeof n !== "object" || !n.id) return null;
   const teamKey = n.team?.key ?? "";
@@ -542,6 +554,7 @@ export function normalizeIssueNode(n, wsKey = "personal", meta = null) {
     isMe: Boolean(n.assignee?.isMe),
     assigneeId: n.assignee?.id ?? null,
     assigneeName: n.assignee?.name ?? null,
+    creatorName: issueCreatorName(n),
     projectId: n.project?.id ?? null,
     project: n.project?.name ?? null,
     milestoneId: n.projectMilestone?.id ?? null,
@@ -1084,6 +1097,7 @@ function sanitizeCachedIssue(i) {
     isMe: Boolean(i.isMe),
     assigneeId: i.assigneeId ?? null,
     assigneeName: i.assigneeName ?? null,
+    creatorName: issueCreatorName(i),
     projectId: i.projectId ?? null,
     project: typeof i.project === "string" && i.project ? i.project : null,
     milestoneId: i.milestoneId ?? null,
@@ -1209,6 +1223,7 @@ export function cleanCustomViews(rows) {
       modelName: value(row.modelName, "Issue"),
       shared: Boolean(row.shared),
       slugId: value(row.slugId),
+      ownerName: value(row.owner?.displayName) || value(row.owner?.name) || value(row.ownerName),
       teamId: value(row.team?.id ?? row.teamId),
       teamKey: value(row.team?.key ?? row.teamKey),
       teamName: value(row.team?.name ?? row.teamName),
@@ -1238,7 +1253,7 @@ async function collectViewPages(load, limit) {
 const CUSTOM_VIEWS_QUERY = `query WorkspaceCustomViews($after: String) {
   customViews(first: 50, after: $after) {
     pageInfo { hasNextPage endCursor }
-    nodes { id name description icon color modelName shared slugId team { id key name } }
+    nodes { id name description icon color modelName shared slugId owner { name displayName } team { id key name } }
   }
 }`;
 
@@ -1289,17 +1304,38 @@ const TEAM_HOME_QUERY = `query TeamHome($teamId: String!) {
   }
 }`;
 
+const TEAM_DOCUMENTS_QUERY = `query TeamDocuments($teamId: ID!) {
+  documents(first: 10, orderBy: updatedAt, filter: { team: { id: { eq: $teamId } } }) {
+    nodes { id title url updatedAt creator { name displayName } }
+  }
+}`;
+
+async function fetchTeamDocuments(apiKey, teamId, fetchImpl, scheduleTimeout) {
+  const { data } = await graphqlRequest(apiKey, TEAM_DOCUMENTS_QUERY, { teamId }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout);
+  const rows = data?.documents?.nodes;
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((doc) => doc?.id).map((doc) => ({
+    id: doc.id,
+    title: doc.title || "Untitled document",
+    url: doc.url ?? null,
+    updatedAt: doc.updatedAt ?? null,
+    ownerName: doc.creator?.displayName || doc.creator?.name || null,
+  })).sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+}
+
 export async function fetchTeamHome(apiKey, teamId, fetchImpl = fetch, scheduleTimeout = null) {
   try {
-    const { data } = await graphqlRequest(apiKey, TEAM_HOME_QUERY, { teamId }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout);
+    const home = graphqlRequest(apiKey, TEAM_HOME_QUERY, { teamId }, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout);
+    const documents = fetchTeamDocuments(apiKey, teamId, fetchImpl, scheduleTimeout).catch(() => []);
+    const { data } = await home;
     if (!Array.isArray(data?.teamResourceSections) || !Array.isArray(data?.teamPinnedResources)) {
       throw new Error("Invalid team resources response");
     }
     const sorted = (rows) => rows.filter((row) => row?.id)
       .sort((a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0));
-    return { sections: sorted(data.teamResourceSections), pinned: sorted(data.teamPinnedResources) };
+    return { sections: sorted(data.teamResourceSections), pinned: sorted(data.teamPinnedResources), documents: await documents };
   } catch {
-    return { sections: [], pinned: [], unavailable: true };
+    return { sections: [], pinned: [], documents: [], unavailable: true };
   }
 }
 

@@ -286,6 +286,24 @@ export function dueInfo(dueDate, today = todayIso()) {
   return { kind: "upcoming", label: `Due ${shortDate(dueDate)}` };
 }
 
+export function relativeAge(iso, now = Date.now()) {
+  if (typeof iso !== "string" || !/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(iso) || !isValidIsoDate(iso.slice(0, 10))) return "";
+  const elapsed = now - Date.parse(iso);
+  if (!Number.isFinite(elapsed)) return "";
+  const minute = 60_000;
+  const day = 1440 * minute;
+  const units = [[365 * day, "y"], [30 * day, "mo"], [7 * day, "w"], [day, "d"], [60 * minute, "h"], [minute, "m"]];
+  for (const [size, suffix] of units) {
+    if (elapsed >= size) return Math.floor(elapsed / size) + suffix + " ago";
+  }
+  return "just now";
+}
+
+export function avatarInitial(name) {
+  const first = typeof name === "string" ? Array.from(name.trim().replace(/^@/, ""))[0] : null;
+  return first ? Array.from(first.toUpperCase())[0] : "?";
+}
+
 export function ago(iso, now = Date.now()) {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";

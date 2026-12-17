@@ -79,6 +79,8 @@ import {
   reconcileRefreshedIssues,
   shortDate,
   issueCreatedDate,
+  relativeAge,
+  avatarInitial,
   shortTargetDate,
   sortMilestones,
   dueInfo,
@@ -371,6 +373,9 @@ export default class Linear extends View {
     this.teamsSectionCollapsed = false;
     this.expandedTeamIds = new Set();
     this.initializedTeamWorkspaces = new Set();
+    this.resetHome();
+    this.viewsTab = "issues";
+    this.panelCompact = false;
     this.teamHomeCache = new Map();
     this.customViewCache = new Map();
     this.docCache = new Map();
@@ -807,6 +812,7 @@ export default class Linear extends View {
       const busWs = resolveActiveWorkspace(bus.ws, this.knownWorkspaceKeys());
       if (busWs && busWs !== this.ws) {
         this.ws = busWs;
+        this.resetHome();
         this.navWorkspacePickerOpen = false;
         this.navFocusNeedsReset = this.navDrawerOpen;
         this.navFocusVisible = false;
@@ -831,6 +837,7 @@ export default class Linear extends View {
         const busTeam = bus.teamId !== undefined ? resolveActiveTeam(bus.teamId, this.metas?.[busWs]?.teams ?? []) : null;
         if (busTeam && busTeam !== this.effectiveTeamId(busWs)) {
           this.teamId = busTeam;
+          this.resetHome();
           this.resetListSelection();
           this.loadActiveResource(cx);
         }
@@ -1928,6 +1935,9 @@ export default class Linear extends View {
     if (preset?.project?.id) {
       const teams = this.metas?.[defaultWs]?.teams ?? [];
       const projTeam =
+        (preset.project.teamIds?.includes(this.createTeamId)
+          ? teams.find((tm) => tm.id === this.createTeamId)
+          : null) ??
         (preset.project.teamIds?.length ? teams.find((tm) => preset.project.teamIds.includes(tm.id)) : null) ??
         teams[0] ??
         null;
@@ -2493,6 +2503,7 @@ export default class Linear extends View {
     if (!nextWs || nextWs === "all") return;
     const changedWorkspace = this.ws !== nextWs;
     this.ws = nextWs;
+    if (changedWorkspace) this.resetHome();
     this.reconcileTeam();
     this.navDrawerOpen = false;
     this.navWorkspacePickerOpen = false;
@@ -2899,7 +2910,7 @@ export default class Linear extends View {
       .child(label);
   }
 
-  dueBadge(issue, p) {
+  dueBadge(issue, p, compact = false) {
     const info = dueInfo(issue.dueDate);
     const hasFutureReminder = Boolean(issue.reminderAt && Date.parse(issue.reminderAt) > Date.now());
     if (!info && !hasFutureReminder) return null;
@@ -2914,8 +2925,9 @@ export default class Linear extends View {
     const text = info ? info.label : "Reminder";
     const leadIcon = hasFutureReminder ? "bell" : "calendar";
     return h_flex()
-      .flex_none()
-      .h(19)
+      .when(compact, (el) => el.min_w(0).tooltip(text))
+      .when(!compact, (el) => el.flex_none())
+      .h(compact ? 18 : 19)
       .px(5.5)
       .gap(3.5)
       .items_center()
@@ -2926,10 +2938,10 @@ export default class Linear extends View {
       .text_size(9.5)
       .text_color(inkHex)
       .child(icon(leadIcon, 10, inkHex))
-      .child(text);
+      .child(compact ? div().min_w(0).truncate().child(text) : text);
   }
 
-  liveMatchPill(issue, match, p) {
+  liveMatchPill(issue, match, p, compact = false) {
     if (!match) return null;
     const st = match.status;
     const isWorking = st === "working";
@@ -2953,8 +2965,9 @@ export default class Linear extends View {
             : "Tab";
     return h_flex()
       .id(`live-${issue.id}`)
-      .flex_none()
-      .h(19)
+      .when(compact, (el) => el.min_w(0))
+      .when(!compact, (el) => el.flex_none())
+      .h(compact ? 18 : 19)
       .px(5.5)
       .gap(4)
       .items_center()
@@ -2965,7 +2978,7 @@ export default class Linear extends View {
       .bg(bgHex)
       .text_size(9.5)
       .text_color(inkHex)
-      .hover((s) => s.bg(p.hover))
+      .hover((s) => s.bg(p.hover).text_color(p.ink(inkHex, p.hover)))
       .tooltip(`Jump to active Herdr tab (${match.tabName || match.branch || "open"})`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
@@ -2974,7 +2987,7 @@ export default class Linear extends View {
       })
       .when(isWorking, (el) => el.child(icon("spinner", 10, inkHex).spin(900)))
       .when(!isWorking, (el) => el.child(icon("terminal", 10, inkHex)))
-      .child(label);
+      .child(compact ? div().min_w(0).truncate().child(label) : label);
   }
 
   renderListPicker(options, p) {
@@ -3062,19 +3075,21 @@ export default class Linear extends View {
     const rowSurface = isHovered ? p.hover : isSelected ? p.selected : p.bg;
     const stateColor = p.stateColor(issue.stateType, issue.state, rowSurface);
     const stIcon = stateIconName(issue.stateType, issue.state);
-    const badge = this.dueBadge(issue, p);
-    const livePill = this.liveMatchPill(issue, match, p);
+    const badge = this.dueBadge(issue, p, true);
+    const livePill = this.liveMatchPill(issue, match, p, true);
     const doneBusy = this.completingIds.has(issue.id);
     const created = issueCreatedDate(issue.createdAt);
 
     return v_flex()
       .id(`issue-${issue.id}`)
       .flex_none()
-      .h(48)
-      .px(9)
+      .min_h(44)
+      .px(10)
+      .py(6)
       .justify_center()
       .gap(2)
-      .rounded(8)
+      .border_b(1)
+      .border_color(p.border)
       .cursor_pointer()
       .when(isSelected, (el) => el.bg(p.selected))
       .hover((s) => s.bg(p.hover))
@@ -3088,38 +3103,38 @@ export default class Linear extends View {
       .on_click((_e, cx) => this.openDetail(issue, cx, detailReturnMode))
       .child(
         h_flex()
-          .h(16)
-          .gap(4.5)
+          .h(18)
+          .gap(6)
           .items_center()
+          .child(icon(priorityIconName(issue.priority), 11, p.priorityColor(issue.priority, rowSurface)))
           .child(
-            div().id(`st-ico-${issue.id}`).size(13.5).flex_none()
-              .tooltip(issue.state).child(icon(stIcon, 13.5, stateColor)),
+            div().id("st-ico-" + issue.id).size(13).flex_none()
+              .tooltip(issue.state).child(icon(stIcon, 13, stateColor)),
           )
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(p.fg).child(issue.title)),
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(p.ink(p.fg, rowSurface)).child(issue.title))
+          .when(Boolean(created), (el) => el.child(
+            div().id("created-" + issue.id).flex_none().text_size(10.5).text_color(p.ink(p.dim, rowSurface))
+              .tooltip(created.tooltip).child(created.label),
+          )),
       )
       .child(
         h_flex()
-          .h(20)
-          .pl(18)
-          .gap(4)
+          .h(18)
+          .pl(36)
+          .gap(5)
           .items_center()
           .text_size(10.5)
-          .child(div().flex_none().font_medium().text_color(p.accent).child(issue.identifier))
-          .when(Boolean(created), (el) => el.child(
-            div().id(`created-${issue.id}`).flex_none().text_color(p.ink(p.dim, rowSurface))
-              .tooltip(created.tooltip).child(created.label),
-          ))
-          .when(issue.priority === 1 || issue.priority === 2, (el) =>
-            el.child(icon(priorityIconName(issue.priority), 10.5, p.priorityColor(issue.priority, rowSurface))),
-          )
+          .child(div().flex_none().text_color(p.ink(p.muted, rowSurface)).child(issue.identifier))
           .when(Boolean(badge), (el) => el.child(badge))
           .when(Boolean(livePill), (el) => el.child(livePill))
           .child(
-            div().flex_1().min_w(0).truncate().text_color(p.dim)
+            div().flex_1().min_w(0).truncate().text_color(p.ink(p.dim, rowSurface))
               .when(Boolean(issue.project) && this.groupBy !== "project", (el) => el.child(issue.project)),
           )
           .child(
-            h_flex().w(64).h(20).flex_none().gap(2).items_center().justify_end()
+            h_flex().h(18).flex_none().gap(2).items_center().justify_end()
+              .when(!isHovered && !isSelected && Boolean(issue.assigneeName), (el) =>
+                el.child(this.avatarBadge(issue.assigneeName, p).tooltip(issue.assigneeName)))
               .when(isHovered || isSelected, (el) =>
                 el
                   .child(this.rowIconBtn(`ext-${issue.id}`, icon("external", 10.5, p.muted), "Open in Linear browser", (cx) => openUrl(issue.url, cx), p))
@@ -4358,7 +4373,9 @@ export default class Linear extends View {
   reconcileTeam() {
     const teams = this.metas?.[this.ws]?.teams ?? [];
     if (!teams.length) return;
-    this.teamId = this.effectiveTeamId();
+    const teamId = this.effectiveTeamId();
+    if (this.teamId !== teamId) this.resetHome();
+    this.teamId = teamId;
     if (this.initializedTeamWorkspaces.has(this.ws)) return;
     for (const team of teams) {
       if (teams.length <= 3 || team.id === this.teamId) this.expandedTeamIds.add(team.id);
@@ -4461,6 +4478,7 @@ export default class Linear extends View {
     this.error = null;
     this.snoozeIssueId = null;
     if (changedTeam) {
+      this.resetHome();
       this.snoozedExpanded = false;
       const matches = this.projectsForWorkspace(this.ws).some((project) =>
         (this.listProjectId ? project.id === this.listProjectId : project.name === this.project) &&
@@ -4765,9 +4783,136 @@ export default class Linear extends View {
     return this.compactNavRow("team-link-" + resource.id, link.label || link.url, "link", p, (cx) => openUrl(link.url, cx));
   }
 
+  resetHome() {
+    this.homeTab = "overview";
+    this.homeCollapsedSections = {};
+  }
+
+  avatarBadge(name, p) {
+    return div().size(15).flex_none().flex().items_center().justify_center().rounded(999)
+      .bg(p.raised).border_1().border_color(p.border)
+      .text_size(8.5).font_semibold().text_color(p.ink(p.muted, p.raised)).child(avatarInitial(name));
+  }
+
+  avatarChip(name, p, surface = p.bg) {
+    return h_flex().flex_1().min_w(0).gap(4).items_center().tooltip(name)
+      .child(this.avatarBadge(name, p))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(p.ink(p.muted, surface))
+        .child(name.toLowerCase()));
+  }
+
+  teamColumnHeader(id, p, columns, gap = 6, px = 10) {
+    return h_flex().id(id).h(26).flex_none().px(px).gap(gap).items_center()
+      .border_b(1).border_color(p.border).text_size(10.5).text_color(p.dim)
+      .children(columns.map(([label, width]) => width
+        ? div().w(width).flex_none().whitespace_nowrap().text_right().child(label)
+        : div().flex_1().min_w(0).whitespace_nowrap().child(label)));
+  }
+
+  teamTabs(id, tabs, active, p, onChange) {
+    return h_flex().id(id + "-tab-bar").px(10).py(8).gap(4).flex_none().items_center()
+      .border_b(1).border_color(p.border)
+      .children(tabs.map(([tab, label, count]) =>
+        statusFilterChip(p, { id: id + "-tab-" + tab, label, count, active: active === tab })
+          .on_click((_e, cx) => {
+            onChange(tab);
+            cx.notify();
+          })));
+  }
+
+  homeSection(key, title, rows, p) {
+    const collapsed = Boolean(this.homeCollapsedSections[key]);
+    return v_flex().flex_none().pt(4).gap(2)
+      .child(h_flex().id("home-section-" + key).h(26).px(6).gap(5).items_center()
+        .text_size(11.5).font_semibold().text_color(p.fg).cursor_pointer().hover((style) => style.bg(p.hover))
+        .on_click((_e, cx) => {
+          this.homeCollapsedSections[key] = !collapsed;
+          cx.notify();
+        })
+        .child(title).child(icon(collapsed ? "chevron-right" : "chevron-down", 11, p.dim)))
+      .when(!collapsed, (el) => el.children(rows));
+  }
+
+  homeDocumentTable(documents, p) {
+    const compact = this.panelCompact;
+    const editedW = compact ? 54 : 80;
+    const ownerW = 74;
+    const cols = compact ? [["Name"], ["Edited", editedW]] : [["Name"], ["Last edited", editedW], ["Owner", ownerW]];
+    return v_flex().flex_none()
+      .child(this.teamColumnHeader("home-doc-col-header", p, cols, 6, 6))
+      .children(documents.map((doc) => {
+        const age = relativeAge(doc.updatedAt);
+        const rowTip = compact && doc.ownerName ? [age, doc.ownerName].filter(Boolean).join(" · ") : null;
+        return h_flex().id("home-recent-doc-" + doc.id).h(34).px(6).gap(6)
+          .items_center().border_b(1).border_color(p.border).cursor_pointer().hover((style) => style.bg(p.hover))
+          .when(Boolean(rowTip), (el) => el.tooltip(rowTip))
+          .on_click((_e, cx) => this.openDocument(doc, cx))
+          .child(icon("file-text", 13, p.muted))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(p.fg).child(doc.title || "Untitled document"))
+          .child(div().w(editedW).flex_none().whitespace_nowrap().text_right().text_size(10.5).text_color(p.dim).child(age))
+          .when(!compact, (el) => el.child(h_flex().w(ownerW).flex_none().when(Boolean(doc.ownerName), (c) => c.child(this.avatarChip(doc.ownerName, p)))));
+      }));
+  }
+
   renderTeamHome(team, p) {
+    const scroll = (rows) => this.teamScrollRegion("linear-home-scroll", this.homeScroll, rows, 8, { px: 10, py: 8 });
+    if (!team) return scroll([this.teamMessage("Choose a team.", p)]);
+    const entry = this.teamHomeCache.get(this.resourceKey(team.id));
+    const data = entry?.data;
+    const documents = data?.documents ?? [];
+    const pinned = data?.pinned ?? [];
+    const allDocuments = new Map(documents.map((doc) => [doc.id, doc]));
+    for (const { document } of pinned) {
+      if (document?.id && !allDocuments.has(document.id)) allDocuments.set(document.id, document);
+    }
+    const tabs = this.teamTabs("home", [["overview", "Overview"], ["documents", "Documents", allDocuments.size]],
+      this.homeTab, p, (tab) => {
+        this.homeTab = tab;
+        this.homeScroll.scroll_to_item(0);
+      });
     const rows = [];
-    if (!team) return this.teamScrollRegion("linear-home-scroll", this.homeScroll, [this.teamMessage("Choose a team.", p)]);
+    if (this.homeTab === "overview") rows.push(this.renderHomeHero(team, p));
+    if (entry?.loading || (!entry && this.loading)) rows.push(this.teamMessage("Loading team resources…", p));
+    else if (entry?.error || data?.unavailable) rows.push(this.teamMessage("Team resources unavailable.", p));
+    else if (this.homeTab === "documents") {
+      rows.push(allDocuments.size
+        ? this.homeDocumentTable([...allDocuments.values()], p)
+        : v_flex().py(36).px(16).items_center().child(this.teamMessage("No documents in this team yet.", p)));
+    } else if (data) {
+      const isCard = (resource) => resource.showAsCard === true && resource.document?.id;
+      const cards = pinned.filter(isCard);
+      rows.push(...cards.map((resource) => v_flex().rounded(8).border_1().border_color(p.border)
+        .bg(p.raised).px(10).py(8).child(this.pinnedResourceRow(resource, p))));
+      if (!cards.length) {
+        rows.push(v_flex().id("home-pinned-empty").rounded(10).border_1().border_color(p.border)
+          .bg(p.canvas).px(14).py(20).items_center().gap(4)
+          .child(icon("file-text", 15, p.ink(p.muted, p.canvas)))
+          .child(div().font_semibold().text_size(11.5).text_color(p.ink(p.fg, p.canvas)).child("Pinned documents"))
+          .child(div().text_center().text_size(10.5).text_color(p.ink(p.muted, p.canvas))
+            .child("Keep the documents your team uses most at the top")));
+      }
+      const grouped = new Map((data.sections ?? []).map((section) => [section.id, { title: section.title, rows: [] }]));
+      for (const resource of pinned) {
+        if (isCard(resource)) continue;
+        const row = this.pinnedResourceRow(resource, p);
+        if (!row) continue;
+        const id = resource.section?.id ?? "";
+        if (!grouped.has(id)) grouped.set(id, { title: resource.section?.title, rows: [] });
+        grouped.get(id).rows.push(row);
+      }
+      const resources = [];
+      for (const [id, group] of grouped) {
+        if (!group.rows.length) continue;
+        if (!group.title || group.title === "Resources") resources.push(...group.rows);
+        else resources.push(this.homeSection("resource-" + id, group.title, group.rows, p));
+      }
+      if (resources.length) rows.push(this.homeSection("resources", "Resources", resources, p));
+      if (documents.length) rows.push(this.homeSection("recent", "Recently updated", [this.homeDocumentTable(documents, p)], p));
+    }
+    return v_flex().flex_1().min_h(0).child(tabs).child(scroll(rows));
+  }
+
+  renderHomeHero(team, p) {
     const triage = teamTriageIssues(this.issues, this.ws, team.id, Date.now(), team.key);
     const scope = { ws: this.ws, teamId: team.id, teamKey: team.key, excludeTriage: Boolean(team.triageEnabled) };
     const count = statusCounts(filterIssues(this.issues, scope));
@@ -4778,53 +4923,36 @@ export default class Linear extends View {
     const projectCounts = projectTabCounts(this.projectsForWorkspace(this.ws).filter((project) => projectMatchesTeam(project, team.id)));
     const projectTab = projectCounts.active === 0 && projectCounts.all > 0 ? "all" : "active";
     const viewCount = customViewsForTeam(this.metas[this.ws]?.customViews, team.id).teamViews.length;
-    rows.push(this.teamHeading("Overview", p));
-    if (team.triageEnabled || triage.total) {
-      rows.push(this.compactNavRow("home-triage", "Triage", "state-triage", p,
-        (cx) => this.selectTeamSection(team.id, "triage", cx), {
-          trailing: h_flex().gap(5).items_center()
-            .when(triage.active.length > 0, (el) => el.child(this.navDot("home-triage-dot", triage.active.length, p, p.bg)))
-            .child(this.teamBadge(triage.active.length, p)),
-        }));
-    }
-    rows.push(
-      this.compactNavRow("home-issues", "Issues", "issues", p, (cx) => {
-        this.setProjectFilter("all");
-        this.selectTeamSection(team.id, "list", cx);
-        this.setListStatus(issuesStatus, cx);
-      }, { trailing: this.teamBadge(issuesBadge, p) }),
-      this.compactNavRow("home-projects", "Projects", "cube", p,
-        (cx) => {
+    const pill = (id, label, glyph, value, onClick) =>
+      h_flex().id(id).h(22).px(6.5).gap(4).rounded(6).border_1().border_color(p.border)
+        .items_center().bg(p.raised).hover((style) => style.bg(p.hover)).flex_none().cursor_pointer()
+        .on_click((_e, cx) => onClick(cx)).text_size(10).text_color(p.fg)
+        .child(icon(glyph, 10.5, p.muted)).child(label)
+        .child(div().text_color(p.muted).child(String(value)));
+    return v_flex().flex_none().px(4).pt(6).pb(10).gap(6)
+      .child(icon(teamIconName(team), 20, p.ink(team.color || p.accent, p.bg, 3)))
+      .child(div().text_size(17).font_semibold().text_color(p.fg).child(team.name))
+      .child(div().text_size(11.5).text_color(team.description ? p.muted : p.dim).child(team.description || "No team description"))
+      .when(team.memberCount > 0, (el) => el.child(h_flex().gap(5).items_center()
+        .child(div().size(14).flex_none().flex().items_center().justify_center().rounded(999)
+          .bg(p.raised).border_1().border_color(p.border).child(icon("user", 9, p.ink(p.muted, p.raised))))
+        .child(div().text_size(11).text_color(p.muted).child(
+          team.memberCount + (team.membersTruncated ? "+ members" : team.memberCount === 1 ? " member" : " members")))))
+      .child(h_flex().flex_wrap().gap(5).pt(2)
+        .when(Boolean(team.triageEnabled || triage.total), (el) => el.child(
+          pill("home-triage", "Triage", "state-triage", triage.active.length, (cx) => this.selectTeamSection(team.id, "triage", cx))))
+        .child(pill("home-issues", "Issues", "issues", issuesBadge, (cx) => {
+          this.setProjectFilter("all");
+          this.selectTeamSection(team.id, "list", cx);
+          this.setListStatus(issuesStatus, cx);
+        }))
+        .child(pill("home-projects", "Projects", "cube", projectCounts[projectTab], (cx) => {
           this.projectTab = projectTab;
           this.projectSearchText = "";
           this.projectSearchInput.set_value("");
           this.selectTeamSection(team.id, "projects", cx);
-        }, { trailing: this.teamBadge(projectCounts[projectTab], p) }),
-      this.compactNavRow("home-views", "Views", "layers", p,
-        (cx) => this.selectTeamSection(team.id, "views", cx), { trailing: this.teamBadge(viewCount, p) }),
-    );
-    const entry = this.teamHomeCache.get(this.resourceKey(team.id));
-    if (entry?.loading || (!entry && this.loading)) rows.push(this.teamMessage("Loading team resources…", p));
-    else if (entry?.error || entry?.data?.unavailable) rows.push(this.teamMessage("Team resources unavailable.", p));
-    else {
-      const data = entry?.data;
-      const grouped = new Map((data?.sections ?? []).map((section) => [section.id, { title: section.title, rows: [] }]));
-      for (const resource of data?.pinned ?? []) {
-        const row = this.pinnedResourceRow(resource, p);
-        if (!row) continue;
-        const id = resource.section?.id ?? null;
-        if (!grouped.has(id)) grouped.set(id, { title: resource.section?.title, rows: [] });
-        grouped.get(id).rows.push(row);
-      }
-      let hasRows = false;
-      for (const group of grouped.values()) {
-        if (!group.rows.length) continue;
-        hasRows = true;
-        rows.push(this.teamHeading(group.title || "Resources", p), ...group.rows);
-      }
-      if (!hasRows) rows.push(this.teamMessage("No pinned resources in Linear yet.", p));
-    }
-    return this.teamScrollRegion("linear-home-scroll", this.homeScroll, rows);
+        }))
+        .child(pill("home-views", "Views", "layers", viewCount, (cx) => this.selectTeamSection(team.id, "views", cx))));
   }
 
   renderTriageActions(issue, p, detail = false, stripOnly = false, surface = p.bg) {
@@ -4879,59 +5007,96 @@ export default class Linear extends View {
       const mutedInk = p.ink(p.muted, surface);
       const snoozeIso = isSnoozedTriage(issue) ? todayIso(new Date(issue.snoozedUntilAt)) : null;
       const created = issueCreatedDate(issue.createdAt);
-      return v_flex().id("triage-row-" + issue.id).flex_none().px(9).py(7).gap(3).rounded(8)
+      const author = issue.creatorName || issue.assigneeName;
+      const summary = [issue.project, ...(issue.labels ?? []).map((label) => label.name)].filter(Boolean).join(" · ");
+      return v_flex().id("triage-row-" + issue.id).flex_none().px(10).py(8).gap(4)
+        .border_b(1).border_color(p.border)
         .cursor_pointer().when(selected, (el) => el.bg(p.selected)).hover((style) => style.bg(p.hover))
         .on_click((_e, cx) => {
           this.selectedIdx = index;
           this.openDetail(issue, cx, "triage");
         })
-        .child(h_flex().gap(5).items_center()
-          .child(icon(priorityIconName(issue.priority), 12, p.priorityColor(issue.priority, surface)))
-          .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(mutedInk)
-            .when(Boolean(created?.title), (el) => el.tooltip(created.title))
-            .child([issue.identifier, created?.label].filter(Boolean).join(" · ")))
-          .child(this.renderTriageActions(issue, p, false, false, surface)))
-        .child(div().min_w(0).truncate().font_medium().text_color(p.ink(p.fg, surface)).child(issue.title))
-        .when(Boolean(issue.project || issue.labels?.length), (el) => el.child(div().min_w(0).truncate().text_size(10.5)
-          .text_color(mutedInk).child([issue.project, ...(issue.labels ?? []).map((label) => label.name)].filter(Boolean).join(" · "))))
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(p.ink(p.fg, surface)).child(issue.title))
+          .child(div().flex_none().text_size(11).text_color(mutedInk).child(issue.identifier)))
+        .child(h_flex().gap(6).items_center()
+          .child(author ? this.avatarChip(author, p, surface) :
+            div().flex_1().min_w(0).truncate().text_size(10.5).text_color(mutedInk).child(summary))
+          .child(h_flex().flex_none().items_center().gap(5)
+            .when(issue.priority > 0, (el) => el.child(icon(priorityIconName(issue.priority), 11, p.priorityColor(issue.priority, surface))))
+            .when(Boolean(created), (el) => el.child(div().text_size(10.5).text_color(p.ink(p.dim, surface))
+              .tooltip(created.tooltip || created.title).child(relativeAge(issue.createdAt) || created.label)))
+            .child(this.renderTriageActions(issue, p, false, false, surface))))
         .when(Boolean(snoozeIso), (el) => el.child(h_flex().child(this.teamBadge("Snoozed · " + shortDate(snoozeIso), p))))
         .when(this.snoozeIssueId === issue.id, (el) => el.child(this.renderTriageActions(issue, p, false, true, surface)));
     };
     const rows = triage.active.map(row);
-    if (!rows.length) rows.push(this.teamMessage("No issues waiting in Triage.", p));
+    if (!rows.length) rows.push(v_flex().py(36).px(16).items_center().gap(8)
+      .child(icon("state-triage", 24, p.muted))
+      .child(div().font_semibold().text_size(12.5).text_color(p.fg).child("No issues to triage"))
+      .child(this.pillActionBtn("triage-empty-create", "plus", "Create triage issue", "Create triage issue",
+        (cx) => {
+          this.openCreateForm(cx);
+          this.createStateId = team?.triageStateId ?? this.createStateId;
+        }, p)));
     if (triage.snoozed.length) {
       rows.push(this.compactNavRow("triage-snoozed-toggle", "Snoozed (" + triage.snoozed.length + ")",
         this.snoozedExpanded ? "chevron-down" : "chevron-right", p, (cx) => {
           this.snoozedExpanded = !this.snoozedExpanded;
           cx.notify();
-        }));
+        }, { indent: 10 }));
       if (this.snoozedExpanded) rows.push(...triage.snoozed.map((issue, index) => row(issue, triage.active.length + index)));
     }
-    return this.teamScrollRegion("linear-triage-scroll", this.triageScroll, rows);
+    return this.teamScrollRegion("linear-triage-scroll", this.triageScroll, rows, 0, { px: 0, py: 0 });
   }
 
   renderViewsList(team, p) {
     const meta = this.metas?.[this.ws];
     const groups = customViewsForTeam(meta?.customViews, team?.id);
+    const isProject = (view) => String(view.modelName).toLowerCase() === "project";
+    const views = [...groups.teamViews, ...groups.workspaceViews];
+    const projectCount = views.filter(isProject).length;
+    const projects = this.viewsTab === "projects";
+    const teamViews = groups.teamViews.filter((view) => isProject(view) === projects);
+    const workspaceViews = groups.workspaceViews.filter((view) => isProject(view) === projects);
+    const tabs = this.teamTabs("views", [["issues", "Issues", views.length - projectCount], ["projects", "Projects", projectCount]],
+      this.viewsTab, p, (tab) => {
+        this.viewsTab = tab;
+        this.viewsScroll.scroll_to_item(0);
+      });
+    const ownerW = this.panelCompact ? 84 : 104;
     const row = (view) => {
       const url = customViewUrl(meta?.orgSlug, view);
-      const project = String(view.modelName).toLowerCase() === "project";
-      const trailing = h_flex().items_center().gap(4).child(this.teamBadge(project ? "Projects" : "Issues", p));
-      if (url) trailing.child(this.rowIconBtn("custom-view-external-" + view.id, icon("external", 11, p.muted),
-        "Open in Linear", (cx) => openUrl(url, cx), p));
-      return v_flex().gap(2).pb(4).flex_none()
-        .child(this.compactNavRow("custom-view-" + view.id, view.name, project ? "cube" : "layers", p,
-          (cx) => this.openCustomView(view, cx), { color: view.color || p.accent, trailing }))
-        .when(Boolean(view.description), (el) => el.child(div().pl(25).pr(6).min_w(0).truncate().text_size(10.5)
-          .text_color(p.ink(p.muted, p.bg)).child(view.description)));
+      return h_flex().id("custom-view-" + view.id).px(10).py(9).gap(8).items_center().flex_none()
+        .border_b(1).border_color(p.border).cursor_pointer().hover((style) => style.bg(p.hover))
+        .on_click((_e, cx) => this.openCustomView(view, cx))
+        .child(icon(projects ? "cube" : "layers", 15, p.ink(view.color || p.accent, p.bg, 3)))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div().truncate().text_size(12).font_medium().text_color(p.fg).child(view.name))
+          .when(Boolean(view.description), (el) => el.child(div().truncate().text_size(11).text_color(p.muted).child(view.description))))
+        .child(h_flex().w(ownerW).flex_none().items_center().gap(4)
+          .child(view.ownerName ? this.avatarChip(view.ownerName, p) : div().flex_1())
+          .when(Boolean(url), (el) => el.child(this.rowIconBtn("custom-view-external-" + view.id, icon("external", 11, p.muted),
+            "Open in Linear", (cx) => openUrl(url, cx), p))));
     };
-    const rows = groups.teamViews.length
-      ? groups.teamViews.map(row)
-      : meta?.customViewsUnavailable && !groups.workspaceViews.length
-        ? [this.teamMessage("Saved views unavailable. Refresh to retry.", p)]
-        : [this.teamMessage(team ? "No saved views in " + team.name + "." : "No saved team views.", p)];
-    if (groups.workspaceViews.length) rows.push(this.teamHeading("Workspace views", p), ...groups.workspaceViews.map(row));
-    return this.teamScrollRegion("linear-views-scroll", this.viewsScroll, rows);
+    const hasViews = teamViews.length + workspaceViews.length > 0;
+    const rows = teamViews.map(row);
+    if (workspaceViews.length) rows.push(this.teamHeading("Workspace views", p).px(10), ...workspaceViews.map(row));
+    if (!hasViews) {
+      rows.push(meta?.customViewsUnavailable && !views.length
+        ? this.teamMessage("Saved views unavailable. Refresh to retry.", p).px(10).py(10)
+        : v_flex().py(36).px(18).items_center().gap(8)
+          .child(icon("layers", 26, p.muted))
+          .child(div().font_semibold().text_size(12.5).text_color(p.fg).child("Views"))
+          .child(div().max_w(280).text_center().text_size(11).text_color(p.muted).child(
+            "Create custom views using filters to show only the " + this.viewsTab + " you want to see."))
+          .when(Boolean(meta?.orgSlug), (el) => el.child(this.pillActionBtn("views-empty-open", "external",
+            "Open in Linear", "Open Views in Linear",
+            (cx) => openUrl("https://linear.app/" + encodeURIComponent(meta.orgSlug) + "/views", cx), p))));
+    }
+    return v_flex().flex_1().min_h(0).child(tabs)
+      .when(hasViews, (el) => el.child(this.teamColumnHeader("views-col-header", p, [["Name ↓"], ["Owner", ownerW]], 8)))
+      .child(this.teamScrollRegion("linear-views-scroll", this.viewsScroll, rows, 0, { px: 0, py: 0 }));
   }
 
   renderResourceHeader(back, title, url, p, count = null) {
@@ -4968,13 +5133,17 @@ export default class Linear extends View {
     const rows = [];
     if (data?.modelName === "Project") {
       const countByProject = new Map();
+      const countByName = new Map();
       for (const issue of this.issues) {
-        if (issue.ws === this.ws && issue.projectId) countByProject.set(issue.projectId, (countByProject.get(issue.projectId) ?? 0) + 1);
+        if (issue.ws !== this.ws || ["completed", "canceled"].includes(issue.stateType)) continue;
+        if (issue.projectId) countByProject.set(issue.projectId, (countByProject.get(issue.projectId) ?? 0) + 1);
+        else if (issue.project) countByName.set(issue.project, (countByName.get(issue.project) ?? 0) + 1);
       }
       const completed = completedStatusForWorkspace(meta?.projectStatuses ?? []);
       for (const project of data.projects) {
         const current = this.projectOverrides.get(project.id)?.patch ?? project;
-        rows.push(this.renderProjectRow(current, false, countByProject.get(current.id) ?? 0, completed, this.ws, p, "view-detail"));
+        const openCount = (countByProject.get(current.id) ?? 0) + (countByName.get(current.name) ?? 0);
+        rows.push(this.renderProjectRow(current, false, openCount, completed, this.ws, p, "view-detail"));
       }
     } else if (data) {
       for (const item of data.issues) {
@@ -4990,7 +5159,10 @@ export default class Linear extends View {
       entry?.error ? "Saved view unavailable. Refresh to retry." : "No items in this view.", p));
     root.child(this.renderResourceHeader("Views", view?.name ?? "Saved view", customViewUrl(meta?.orgSlug, view), p,
       data ? String(count) + (data.truncated ? "+" : "") : null))
-      .child(this.teamScrollRegion("linear-view-detail-scroll", this.viewDetailScroll, rows));
+      .when(data?.modelName === "Project" && count > 0, (el) => el.child(
+        this.teamColumnHeader("view-projects-col-header", p, [["Name"], ["Issues", 46], ["Status", 58]])))
+      .child(this.teamScrollRegion("linear-view-detail-scroll", this.viewDetailScroll, rows, 0,
+        count ? { px: 0, py: 0 } : { px: 10, py: 10 }));
   }
 
   renderTeamContent(root, p, bare, context) {
@@ -5199,23 +5371,33 @@ export default class Linear extends View {
     const stColor = p.projectStatusColor(project.statusType, rowSurface);
     const stIcon = projectStatusIconName(project.statusType);
     const pct = projectProgressPercent(project.progress);
-    const fillW = Math.round(32 * Math.max(0, Math.min(1, project.progress ?? 0)));
-    const barColor = project.statusType === "completed" ? p.info : p.accent;
     const healthMeta = projectHealthMeta(project.health);
-    const msCount = project.milestones?.length ?? 0;
+    const milestone = (project.milestones?.find((m) => m.status === "next")
+      ?? project.milestones?.find((m) => m.status !== "done"))?.name;
     const targetLabel = shortTargetDate(project.targetDate);
     const overdue = isProjectOverdue(project);
     const canComplete = project.statusType !== "completed" && Boolean(completedStatus);
     const completing = this.completingProjectIds.has(project.id);
 
+    const hasSubline = Boolean(milestone || healthMeta || project.priority === 1 || project.priority === 2 || targetLabel);
+    const showSubline = hasSubline || (this.panelCompact && (isHovered || isSelected));
+    const rowActions = () => h_flex().flex_none().gap(2).items_center()
+      .child(this.rowIconBtn("proj-ext-" + project.id, icon("external", 10.5, p.muted),
+        "Open project in Linear browser", (cx) => openUrl(project.url, cx), p))
+      .when(canComplete, (actions) => actions.child(this.rowIconBtn("proj-complete-" + project.id,
+        completing ? icon("refresh", 10.5, p.warning).spin(900) : icon("check", 11, p.muted),
+        "Mark Completed", (cx) => this.completeProject(project, cx, targetWs), p)));
+
     return v_flex()
       .id(`proj-row-${project.id}`)
       .flex_none()
-      .h(54)
-      .px(9)
+      .min_h(showSubline ? 44 : 36)
+      .px(10)
+      .py(showSubline ? 7 : 6)
       .justify_center()
-      .gap(3)
-      .rounded(8)
+      .gap(2)
+      .border_b(1)
+      .border_color(p.border)
       .cursor_pointer()
       .when(isSelected, (el) => el.bg(p.selected))
       .hover((s) => s.bg(p.hover))
@@ -5229,7 +5411,7 @@ export default class Linear extends View {
       .on_click((_e, cx) => this.openProjectDetail(project, cx, returnMode, targetWs))
       .child(
         h_flex()
-          .h(18)
+          .h(20)
           .gap(6)
           .items_center()
           .child(
@@ -5238,98 +5420,32 @@ export default class Linear extends View {
               .size(13.5)
               .flex_none()
               .tooltip(project.statusName || project.statusType || "Project")
-              .child(icon(stIcon, 13.5, stColor)),
+              .child(icon("cube", 13.5, project.color ? p.ink(project.color, rowSurface, 3) : stColor)),
           )
-          .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(p.fg).child(project.name))
-          .child(
-            h_flex()
-              .flex_none()
-              .gap(5)
-              .items_center()
-              .child(
-                h_flex()
-                  .w(32)
-                  .h(4)
-                  .rounded(2)
-                  .bg(p.border)
-                  .overflow_hidden()
-                  .when(fillW > 0, (tr) => tr.child(div().w(fillW).h_full().rounded(2).bg(barColor))),
-              )
-              .child(div().w(26).text_right().text_size(10).text_color(p.muted).child(`${pct}%`)),
-          ),
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(p.ink(p.fg, rowSurface)).child(project.name))
+          .when(!showSubline && (isHovered || isSelected), (el) => el.child(rowActions()))
+          .child(div().w(46).text_right().flex_none().whitespace_nowrap().text_size(11).font_medium().text_color(p.ink(p.fg, rowSurface)).child(String(openIssueCount)))
+          .child(h_flex().w(58).flex_none().justify_end().items_center().gap(4)
+            .child(icon(stIcon, 12, stColor))
+            .child(div().whitespace_nowrap().text_size(10.5).text_color(p.ink(p.muted, rowSurface)).child(pct + "%"))),
       )
-      .child(
-        h_flex()
-          .h(20)
-          .pl(19.5)
-          .gap(5)
-          .items_center()
-          .text_size(10.5)
+      .when(showSubline, (rowEl) => rowEl.child(
+        h_flex().h(18).pl(19.5).gap(6).items_center().text_size(10.5)
+          .child(h_flex().flex_1().min_w(0).gap(3).items_center()
+            .when(Boolean(milestone), (el) => el.child(icon("diamond", 9.5, p.ink(p.warning, rowSurface, 3)))
+              .child(div().min_w(0).truncate().text_color(p.ink(p.muted, rowSurface)).tooltip(milestone).child(milestone))))
           .when(Boolean(healthMeta), (el) => {
-            const hColor = p.projectHealthColor(project.health, rowSurface);
-            return el.child(
-              h_flex()
-                .flex_none()
-                .gap(3)
-                .items_center()
-                .text_color(hColor)
-                .child(icon("activity", 10, hColor))
-                .child(healthMeta.label),
-            );
+            const color = p.ink(p.projectHealthColor(project.health, rowSurface), rowSurface);
+            return el.child(h_flex().flex_none().gap(3).items_center().text_color(color).tooltip(healthMeta.label)
+              .child(icon("activity", 10, color))
+              .when(!isHovered && !isSelected, (badge) => badge.child(healthMeta.label)));
           })
           .when(project.priority === 1 || project.priority === 2, (el) =>
-            el.child(icon(priorityIconName(project.priority), 10.5, p.priorityColor(project.priority, rowSurface))),
-          )
-          .child(div().flex_none().text_color(p.muted).child(`${openIssueCount} open`))
-          .when(msCount > 0, (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .gap(2.5)
-                .items_center()
-                .text_color(p.dim)
-                .child(icon("diamond", 9.5, p.dim))
-                .child(`${msCount}`),
-            ),
-          )
+            el.child(icon(priorityIconName(project.priority), 10.5, p.priorityColor(project.priority, rowSurface))))
           .when(Boolean(targetLabel), (el) =>
-            el.child(div().flex_none().text_color(overdue ? p.danger : p.dim).child(targetLabel)),
-          )
-          .child(div().flex_1().min_w(0))
-          .child(
-            h_flex()
-              .w(44)
-              .h(20)
-              .flex_none()
-              .gap(2)
-              .items_center()
-              .justify_end()
-              .when(isHovered || isSelected, (el) =>
-                el
-                  .child(
-                    this.rowIconBtn(
-                      `proj-ext-${project.id}`,
-                      icon("external", 10.5, p.muted),
-                      "Open project in Linear browser",
-                      (cx) => openUrl(project.url, cx),
-                      p,
-                    ),
-                  )
-                  .when(canComplete, (actions) =>
-                    actions.child(
-                      this.rowIconBtn(
-                        `proj-complete-${project.id}`,
-                        completing ? icon("refresh", 10.5, p.warning).spin(900) : icon("check", 11, p.muted),
-                        "Mark Completed",
-                        (cx) => this.completeProject(project, cx, targetWs),
-                        p,
-                      ),
-                    ),
-                  )
-                  .when(!canComplete, (actions) => actions.child(div().size(20).flex_none())),
-              ),
-          ),
-      );
+            el.child(div().flex_none().text_color(p.ink(overdue ? p.danger : p.dim, rowSurface)).child(targetLabel)))
+          .when(isHovered || isSelected, (el) => el.child(rowActions())),
+      ));
   }
 
   renderProjectsList(root, p, bare, ctx) {
@@ -5350,7 +5466,7 @@ export default class Linear extends View {
     const openCountByProjId = new Map();
     const openCountByProjName = new Map();
     for (const issue of this.issues) {
-      if (hasWs && issue.ws !== effectiveWs) continue;
+      if ((hasWs && issue.ws !== effectiveWs) || ["completed", "canceled"].includes(issue.stateType)) continue;
       if (issue.projectId) openCountByProjId.set(issue.projectId, (openCountByProjId.get(issue.projectId) ?? 0) + 1);
       else if (issue.project) openCountByProjName.set(issue.project, (openCountByProjName.get(issue.project) ?? 0) + 1);
     }
@@ -5364,12 +5480,15 @@ export default class Linear extends View {
         projectListChildren.push(
           h_flex()
             .id(`proj-grp-${grp.key}`)
-            .h(26)
-            .px(7)
+            .h(30)
+            .px(10)
+            .bg(p.chrome)
+            .border_t(1)
+            .border_b(1)
+            .border_color(p.border)
             .gap(5)
             .flex_none()
             .items_center()
-            .rounded(6)
             .cursor_pointer()
             .hover((s) => s.bg(p.hover))
             .on_click((_e, cx) => {
@@ -5380,7 +5499,7 @@ export default class Linear extends View {
             })
             .child(icon(collapsed ? "chevron-right" : "chevron-down", 11.5, p.dim))
             .child(icon(projectStatusIconName(grp.statusType), 12, p.projectStatusColor(grp.statusType)))
-            .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(p.muted).child(grp.label))
+            .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(p.fg).child(grp.label))
             .child(div().text_size(10).text_color(p.dim).child(`${grp.projects.length}`)),
         );
       }
@@ -5503,6 +5622,8 @@ export default class Linear extends View {
             .child(div().flex_1().min_w(0).truncate().child(listBannerError)),
         ),
       )
+      .when(!this.listPicker && projectListChildren.length > 0, (el) => el.child(
+        this.teamColumnHeader("projects-col-header", p, [["Name"], ["Issues", 46], ["Status", 58]])))
       .child(
         this.listPicker
           ? this.renderListPicker(pickerOptions.workspace, p)
@@ -5517,9 +5638,9 @@ export default class Linear extends View {
                   .inset_0()
                   .overflow_y_scroll()
                   .track_scroll(this.projectsScroll)
-                  .px(10)
-                  .py(12)
-                  .gap(3)
+                  .px(0)
+                  .py(0)
+                  .gap(0)
                   .children(projectListChildren)
                   .when(!projectListChildren.length, (e) =>
                     e.child(
@@ -6536,6 +6657,13 @@ export default class Linear extends View {
       .size_full()
       .min_h(0)
       .track_focus(this.focusHandle)
+      .on_size_change((size, cx) => {
+        const compact = Boolean(size?.width > 0 && size.width < 290);
+        if (compact !== this.panelCompact) {
+          this.panelCompact = compact;
+          cx.notify();
+        }
+      })
       .on_key_down((e, cx) => this.handleKeyDown(e, visibleFlat, pickerOptions, cx, visibleProjectsFlat, navItems))
       .when(!bare, (el) => el.rounded(10).overflow_hidden().border_1().border_color(p.border))
       .bg(p.bg)
@@ -6606,17 +6734,25 @@ export default class Linear extends View {
       const { grp, collapsed } = entry;
       {
         const isStateGrp = grp.key.startsWith("state:");
-        const grpIconName = isStateGrp ? stateIconName(grp.stateType, grp.label) : "folder";
-        const grpIconColor = isStateGrp ? p.stateColor(grp.stateType, grp.label) : p.muted;
+        const projectId = grp.issues[0]?.projectId;
+        const groupProject = !isStateGrp && !grp.isNone
+          ? allProjects.find((project) => projectId ? project.id === projectId : project.name === grp.label)
+          : null;
+        const grpIconName = isStateGrp ? stateIconName(grp.stateType, grp.label) : grp.isNone ? "folder" : "cube";
+        const grpIconColor = isStateGrp ? p.stateColor(grp.stateType, grp.label, p.chrome)
+          : p.ink(groupProject?.color || p.muted, p.chrome, 3);
         listChildren.push(
           h_flex()
             .id(`grp-${grp.key}`)
-            .h(26)
-            .px(7)
+            .h(30)
+            .px(10)
+            .bg(p.chrome)
+            .border_t(1)
+            .border_b(1)
+            .border_color(p.border)
             .gap(5)
             .flex_none()
             .items_center()
-            .rounded(6)
             .cursor_pointer()
             .hover((s) => s.bg(p.hover))
             .on_click((_e, cx) => {
@@ -6627,8 +6763,24 @@ export default class Linear extends View {
             })
             .child(icon(collapsed ? "chevron-right" : "chevron-down", 11.5, p.dim))
             .child(icon(grpIconName, 12, grpIconColor))
-            .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(p.muted).child(grp.label))
-            .child(div().text_size(10).text_color(p.dim).child(`${grp.issues.length}`)),
+            .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(p.fg).child(grp.label))
+            .child(div().text_size(10).text_color(p.dim).child(String(grp.issues.length)))
+            .child(this.rowIconBtn("grp-new-" + grp.key, icon("plus", 12, p.muted), "New issue",
+              (cx) => {
+                if (groupProject) {
+                  this.openCreateForm(cx, { ws: effectiveWs, project: groupProject });
+                } else {
+                  this.openCreateForm(cx);
+                  if (isStateGrp) {
+                    const createTeam = this.metas?.[this.createWs]?.teams?.find((tm) => tm.id === this.createTeamId);
+                    const targetState = createTeam?.states?.find((st) => st.name === grp.label)
+                      ?? createTeam?.states?.find((st) => st.type === grp.stateType);
+                    if (targetState) this.createStateId = targetState.id;
+                  } else if (grp.isNone) {
+                    this.createProjectId = null;
+                  }
+                }
+              }, p)),
         );
       }
     }
@@ -6871,9 +7023,9 @@ export default class Linear extends View {
               .inset_0()
               .overflow_y_scroll()
               .track_scroll(this.listScroll)
-              .px(10)
-              .py(10)
-              .gap(3)
+              .px(0)
+              .py(0)
+              .gap(0)
               .children(listChildren)
               .when(!listChildren.length, (e) =>
                 e.child(
