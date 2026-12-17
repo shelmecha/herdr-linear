@@ -1165,20 +1165,37 @@ export function filterProjects(projects = [], { tab = "active", text = "", teamI
     return true;
   });
 
-  return filtered.sort((a, b) => {
-    const ra = PROJECT_STATUS_RANK[projectStatusTypeOf(a)] ?? 6;
-    const rb = PROJECT_STATUS_RANK[projectStatusTypeOf(b)] ?? 6;
-    if (ra !== rb) return ra - rb;
-    const pa = a.priority > 0 ? a.priority : 99;
-    const pb = b.priority > 0 ? b.priority : 99;
-    if (pa !== pb) return pa - pb;
-    if (a.targetDate && !b.targetDate) return -1;
-    if (!a.targetDate && b.targetDate) return 1;
-    if (a.targetDate && b.targetDate && a.targetDate !== b.targetDate) {
-      return String(a.targetDate).localeCompare(String(b.targetDate));
-    }
-    return String(a.name ?? "").localeCompare(String(b.name ?? ""));
-  });
+  return filtered.sort(compareProjectsByStatus);
+}
+
+function compareProjectsByStatus(a, b) {
+  const ra = PROJECT_STATUS_RANK[projectStatusTypeOf(a)] ?? 6;
+  const rb = PROJECT_STATUS_RANK[projectStatusTypeOf(b)] ?? 6;
+  if (ra !== rb) return ra - rb;
+  const pa = a.priority > 0 ? a.priority : 99;
+  const pb = b.priority > 0 ? b.priority : 99;
+  if (pa !== pb) return pa - pb;
+  if (a.targetDate && !b.targetDate) return -1;
+  if (!a.targetDate && b.targetDate) return 1;
+  if (a.targetDate && b.targetDate && a.targetDate !== b.targetDate) {
+    return String(a.targetDate).localeCompare(String(b.targetDate));
+  }
+  return String(a.name ?? "").localeCompare(String(b.name ?? ""));
+}
+
+export const INITIATIVE_PROJECT_SORTS = [
+  { id: "status", label: "Status", icon: "proj-started" },
+  { id: "name", label: "Name" },
+];
+
+/** Orders an initiative's linked projects; "status" keeps completed and canceled work last. */
+export function sortInitiativeProjects(projects = [], sort = "status") {
+  const list = (projects ?? []).filter((project) => project && typeof project === "object");
+  if (sort === "name") {
+    return list.sort((a, b) =>
+      String(a.name ?? "").localeCompare(String(b.name ?? ""), undefined, { sensitivity: "base" }) || compareProjectsByStatus(a, b));
+  }
+  return list.sort(compareProjectsByStatus);
 }
 
 export function groupProjectsByStatus(projects = [], groupBy = "status") {

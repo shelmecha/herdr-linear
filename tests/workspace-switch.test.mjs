@@ -3147,6 +3147,37 @@ test("Project Detail: opens from row & Issue Detail meta, loads detail, edits st
   assert.ok(collectText(inst.render(cx)).includes("No projects"));
 });
 
+test("Initiative projects sort by status (completed and canceled last) with a persisted Status|Name toggle", async () => {
+  const { inst, cx, render, click, key } = await mountProjectDetail();
+  const projects = [
+    { id: "pr-done", name: "Alpha Done", statusType: "completed", statusName: "Completed", teamIds: ["t-app"] },
+    { id: "pr-cxl", name: "Beta Canceled", statusType: "canceled", statusName: "Canceled", teamIds: ["t-app"] },
+    { id: "pr-back", name: "Delta Backlog", statusType: "backlog", statusName: "Backlog", teamIds: ["t-app"] },
+    { id: "pr-go", name: "Zulu Started", statusType: "started", statusName: "In Progress", teamIds: ["t-app"] },
+  ];
+  inst.metas.personal.allProjects = projects;
+  inst.metas.personal.projects = projects.filter((p) => !["completed", "canceled"].includes(p.statusType));
+  inst.metas.personal.initiatives = [
+    { id: "mix", name: "Mixed", status: "Active", projectIds: ["pr-done", "pr-cxl", "pr-back", "pr-go"] },
+  ];
+  navigate(inst, cx, "initiatives");
+  click("initiative-mix");
+  const order = () => findAll(render(), (n) => /^initiative-mix-project-/.test(n._id ?? ""))
+    .map((n) => n._id.replace("initiative-mix-project-", ""));
+  assert.deepEqual(order(), ["pr-go", "pr-back", "pr-done", "pr-cxl"]);
+  const statusOption = findById(render(), "initiative-sort-status");
+  assert.ok(statusOption, "sort control renders in the initiatives header");
+  assert.equal(findAll(statusOption, (n) => /proj-started\.svg$/.test(n._svg ?? "")).length, 1, "Status option shows a status icon");
+  assert.equal(findAll(findById(render(), "initiative-sort-name"), (n) => n.tag === "svg").length, 0);
+  click("initiative-sort-name");
+  assert.deepEqual(order(), ["pr-done", "pr-cxl", "pr-back", "pr-go"]);
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).initiativeProjectSort, "name");
+  key("g");
+  assert.deepEqual(order(), ["pr-go", "pr-back", "pr-done", "pr-cxl"]);
+  assert.equal(JSON.parse(activeHarness.localStorageMock.getItem(PREFS_KEY)).initiativeProjectSort, "status");
+  assert.equal(inst.mode, "initiatives");
+});
+
 test("Initiatives show only with data, keep the toolbar and drill down to matching issues", async () => {
   const mutations = [];
   const { inst, cx, render, click, key } = await mountProjectDetail(({ query }, fx) => {

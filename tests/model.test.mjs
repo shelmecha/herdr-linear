@@ -74,6 +74,7 @@ import {
   completedStatusForWorkspace,
   reconcileRefreshedProjects,
   projectListKeyAction,
+  sortInitiativeProjects,
 } from "../mods/linear/model.js";
 
 test("sortMilestones follows Linear sort order without mutating the result from the API", () => {
@@ -1729,4 +1730,20 @@ test("project model helpers: tabs, filtering, sorting, grouping, progress, dates
   assert.deepEqual(projectListKeyAction("enter", "workspace", 2), { type: "pick" });
   assert.deepEqual(projectListKeyAction("escape", "workspace", 2), { type: "close-picker" });
   assert.equal(projectListKeyAction("g", "workspace", 2), null);
+});
+
+test("sortInitiativeProjects keeps completed/canceled last by status and supports a name sort without mutating input", () => {
+  const input = [
+    { id: "d", name: "alpha", statusType: "completed" },
+    { id: "c", name: "Beta", statusType: "canceled" },
+    { id: "b", name: "gamma", state: "backlog" },
+    { id: "s", name: "Zeta", statusType: "started" },
+    null,
+  ];
+  const before = input.map((p) => p?.id);
+  assert.deepEqual(sortInitiativeProjects(input).map((p) => p.id), ["s", "b", "d", "c"]);
+  assert.deepEqual(sortInitiativeProjects(input, "unknown").map((p) => p.id), ["s", "b", "d", "c"]);
+  assert.deepEqual(sortInitiativeProjects(input, "name").map((p) => p.id), ["d", "c", "b", "s"]);
+  assert.deepEqual(input.map((p) => p?.id), before);
+  assert.deepEqual(sortInitiativeProjects(undefined), []);
 });

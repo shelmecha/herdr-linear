@@ -34,10 +34,16 @@ const PROJECT_FIELDS = `id name url state color
         nodes { id name targetDate sortOrder status progress }
       }`;
 
+// Linear rejects queries above 10,000 complexity points. With 50 teams (each
+// carrying 50 members + 50 states) plus the first projects page this query
+// measured 10,107.5, so the first teams page stays at 25; TEAMS_PAGE_QUERY
+// (measured ~7,100 on its own) fetches any remaining teams.
+export const METADATA_TEAMS_PAGE_SIZE = 25;
+
 export const METADATA_QUERY = `query WorkspaceMeta($teamsAfter: String, $projectsAfter: String) {
   viewer { id name }
   organization { id name urlKey }
-  teams(first: 50, after: $teamsAfter) {
+  teams(first: ${METADATA_TEAMS_PAGE_SIZE}, after: $teamsAfter) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id key name icon color triageEnabled description

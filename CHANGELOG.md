@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1 — 2026-12-18
+
+- Fixed the "Query too complex" error that stopped workspaces from loading. The first request now fetches 25 teams per page and gets any remaining teams separately, staying below Linear's limit of 10,000 complexity points per query.
+- Expanded initiatives sort their projects by status, so completed and canceled projects appear last. A Status/Name sort toggle (`g`) sits in the Initiatives header and remembers your choice.
+- The Status option in the Projects and Initiatives toggles now has a status icon.
+
 ## 0.10.0 — 2026-12-17
 
 - Team Home adds Overview and Documents tabs, pinned cards, collapsible resources, and recently edited documents.

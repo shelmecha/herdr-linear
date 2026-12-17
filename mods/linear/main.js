@@ -122,6 +122,8 @@ import {
   completedStatusForWorkspace,
   reconcileRefreshedProjects,
   projectListKeyAction,
+  INITIATIVE_PROJECT_SORTS,
+  sortInitiativeProjects,
 } from "./model.js";
 import { contrast, mix, themmeyPalette, themeSignature } from "./themmey.js";
 import { openUrl } from "./open.js";
@@ -401,6 +403,7 @@ export default class Linear extends View {
     // Projects view & Project Detail state
     this.projectTab = "active";
     this.projectGroupBy = "status"; // "status" | "none"
+    this.initiativeProjectSort = "status"; // "status" | "name"
     this.projectSearchText = "";
     this.projectSelectedIdx = 0;
     this.projectHoverId = null;
@@ -710,6 +713,9 @@ export default class Linear extends View {
         if (p.projectGroupBy === "status" || p.projectGroupBy === "none") {
           this.projectGroupBy = p.projectGroupBy;
         }
+        if (INITIATIVE_PROJECT_SORTS.some((sort) => sort.id === p.initiativeProjectSort)) {
+          this.initiativeProjectSort = p.initiativeProjectSort;
+        }
         if (p.collapsedProjectGroups && typeof p.collapsedProjectGroups === "object") {
           this.collapsedProjectGroups = p.collapsedProjectGroups;
         }
@@ -762,6 +768,7 @@ export default class Linear extends View {
         collapsedGroups: this.collapsedGroups,
         projectTab: this.projectTab,
         projectGroupBy: this.projectGroupBy,
+        initiativeProjectSort: this.initiativeProjectSort,
         collapsedProjectGroups: this.collapsedProjectGroups,
         commentsHidden: this.commentsHidden,
       }),
@@ -1608,6 +1615,14 @@ export default class Linear extends View {
     this.projectHoverId = null;
     this.projectSelectedIdx = 0;
     this.projectsScroll?.scroll_to_item?.(0);
+    this.savePrefs();
+    cx.notify();
+  }
+
+  setInitiativeProjectSort(sort, cx) {
+    const next = INITIATIVE_PROJECT_SORTS.some((option) => option.id === sort) ? sort : "status";
+    if (next === this.initiativeProjectSort) return;
+    this.initiativeProjectSort = next;
     this.savePrefs();
     cx.notify();
   }
@@ -2669,7 +2684,11 @@ export default class Linear extends View {
       }
       const pAction = projectListKeyAction(e.keystroke, this.listPicker, pickerOptions.workspace.length);
       if (!pAction) return;
-      if (isInitiatives && ["move", "detail", "tab", "search", "browser", "group"].includes(pAction.type)) return;
+      if (isInitiatives && pAction.type === "group") {
+        this.setInitiativeProjectSort(this.initiativeProjectSort === "status" ? "name" : "status", cx);
+        return;
+      }
+      if (isInitiatives && ["move", "detail", "tab", "search", "browser"].includes(pAction.type)) return;
       const options = pickerOptions[this.listPicker] ?? [];
       const pickerIdx = Math.min(this.pickerIdx, options.length - 1);
       const curPIdx = Math.min(Math.max(0, this.projectSelectedIdx), visibleProjectsFlat.length - 1);
@@ -5182,7 +5201,7 @@ export default class Linear extends View {
     return root.child(body);
   }
 
-  renderListGrouping(p, id, options, selected, shortcut, onSelect) {
+  renderListGrouping(p, id, options, selected, shortcut, onSelect, verb = "Group") {
     // Step past both the track and hover toward the theme's foreground.
     const strongestSurface = contrast(p.fg, p.hover) < contrast(p.fg, p.raised) ? p.hover : p.raised;
     const selectedBg = mix(strongestSurface, p.fg, 0.22);
@@ -5195,12 +5214,13 @@ export default class Linear extends View {
       .rounded(5)
       .bg(p.raised)
       .p(1)
-      .children(options.map(({ id: option, label }) => {
+      .children(options.map(({ id: option, label, icon: iconName }) => {
         const active = selected === option;
         return h_flex()
           .id(`${id}-${option}`)
           .h(24)
           .px(5)
+          .gap(3)
           .items_center()
           .rounded(4)
           .cursor_pointer()
@@ -5208,9 +5228,10 @@ export default class Linear extends View {
           .text_color(active ? selectedFg : p.muted)
           .when(active, (el) => el.bg(selectedBg))
           .hover((st) => st.bg(active ? selectedBg : p.hover))
-          .tooltip(`Group: ${label} (${shortcut})`)
+          .tooltip(`${verb}: ${label} (${shortcut})`)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((e, cx) => onSelect(option, e, cx))
+          .when(Boolean(iconName), (el) => el.child(icon(iconName, 10, active ? selectedFg : p.muted)))
           .child(label);
       }));
   }
@@ -5267,7 +5288,10 @@ export default class Linear extends View {
   renderInitiative(initiative, projectsById, p) {
     const expanded = this.expandedInitiativeIds.has(initiative.id);
     const projectIds = [...new Set(initiative.projectIds ?? [])];
-    const projects = projectIds.map((id) => projectsById.get(id)).filter(Boolean);
+    const projects = sortInitiativeProjects(
+      projectIds.map((id) => projectsById.get(id)).filter(Boolean),
+      this.initiativeProjectSort,
+    );
     const measured = projects.filter((project) => project.progressAvailable !== false && Number.isFinite(project.progress));
     const avg = measured.length
       ? measured.reduce((sum, project) => sum + Math.max(0, Math.min(1, project.progress)), 0) / measured.length
@@ -5350,8 +5374,16 @@ export default class Linear extends View {
 
   renderInitiativesList(root, p, bare, { initiatives, allProjects, workspaceLabel, pickerOptions }) {
     const projectsById = new Map(allProjects.map((project) => [project.id, project]));
+    const sortControl = this.renderListGrouping(
+      p, "initiative-sort", INITIATIVE_PROJECT_SORTS, this.initiativeProjectSort, "g to toggle",
+      (id, _e, cx) => {
+        cx.stop_propagation();
+        this.setInitiativeProjectSort(id, cx);
+      },
+      "Sort projects",
+    );
     return root
-      .child(this.renderListHeader(p, bare, workspaceLabel, null))
+      .child(this.renderListHeader(p, bare, workspaceLabel, sortControl))
       .child(
         this.listPicker ? this.renderListPicker(pickerOptions.workspace, p) : div()
           .flex_1().min_h(0).relative()
@@ -5523,7 +5555,7 @@ export default class Linear extends View {
           : "No projects";
     const grouping = this.projectTab === "all" || this.projectTab === "active"
       ? this.renderListGrouping(p, "proj-group", [
-          { id: "status", label: "Status" },
+          { id: "status", label: "Status", icon: "proj-started" },
           { id: "none", label: "Flat" },
         ], this.projectGroupBy, "g to toggle", (id, _e, cx) => {
           cx.stop_propagation();

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fetchInitiatives, fetchWorkspaceBundle, hydrateCache, serializeCache } from "../mods/linear/api.js";
+import { fetchInitiatives, fetchWorkspaceBundle, hydrateCache, serializeCache, METADATA_QUERY, METADATA_TEAMS_PAGE_SIZE } from "../mods/linear/api.js";
 
 const connection = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: !!endCursor, endCursor } });
 const response = (data) => ({ ok: true, text: async () => JSON.stringify({ data }) });
@@ -47,4 +47,10 @@ test("repeating initiative cursors cannot loop or pass off a partial list as com
     return response({ initiatives: connection([], "same") });
   }), /Incomplete/);
   assert.equal(requests, 2);
+});
+
+test("first metadata page stays under Linear's 10,000 query complexity cap", () => {
+  // 50 teams x (50 members + 50 states) + 50 projects measured 10,107.5 live and failed with "Query too complex".
+  assert.ok(METADATA_TEAMS_PAGE_SIZE <= 25);
+  assert.match(METADATA_QUERY, new RegExp(`teams\\(first: ${METADATA_TEAMS_PAGE_SIZE}, after: \\$teamsAfter\\)`));
 });
