@@ -40,6 +40,52 @@ const STATE_TYPE_RANK = {
   completed: 4,
   canceled: 5,
 };
+function parseBoardIssueQuery(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const urlMatch = /\/issue\/([a-z][a-z0-9]{0,9})-(\d{1,9})(?:\/|$|[?#])/i.exec(s);
+  if (urlMatch) {
+    const number = Number(urlMatch[2]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      return { kind: "identifier", identifier: `${urlMatch[1].toUpperCase()}-${number}`, number };
+    }
+    return null;
+  }
+  const sepMatch = /^#?([a-z][a-z0-9]{0,9})[\s_-]+(\d{1,9})$/i.exec(s);
+  if (sepMatch) {
+    const number = Number(sepMatch[2]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      return { kind: "identifier", identifier: `${sepMatch[1].toUpperCase()}-${number}`, number };
+    }
+    return null;
+  }
+  const compactMatch = /^#?([a-z]{1,10})(\d{1,9})$/i.exec(s);
+  if (compactMatch) {
+    const number = Number(compactMatch[2]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      return { kind: "identifier", identifier: `${compactMatch[1].toUpperCase()}-${number}`, number };
+    }
+    return null;
+  }
+  const numMatch = /^#?(\d{1,9})$/.exec(s);
+  if (numMatch) {
+    const number = Number(numMatch[1]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      return { kind: "number", identifier: null, number };
+    }
+  }
+  return null;
+}
+
+function boardIssueMatchesQuery(issue, parsed) {
+  if (!issue || !parsed) return false;
+  const id = String(issue.identifier ?? "").trim().toUpperCase();
+  if (!id) return false;
+  if (parsed.kind === "identifier") return id === parsed.identifier;
+  const m = /-(\d+)$/.exec(id);
+  return Boolean(m && Number(m[1]) === parsed.number);
+}
+
 const RESERVED_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function readStorage(key) {
@@ -1875,17 +1921,31 @@ export default class LinearBoard extends View {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 7);
 
+    const parsedNeedle = needle ? parseBoardIssueQuery(needle) : null;
     const filtered = boardIssues.filter((i) => {
-      if (effectiveProject !== "all") {
-        if (effectiveProject === "__none__" && i.project) return false;
-        if (effectiveProject !== "__none__" && i.project !== effectiveProject) return false;
+      const exactNumberHit = Boolean(parsedNeedle && boardIssueMatchesQuery(i, parsedNeedle));
+      if (!exactNumberHit) {
+        if (effectiveProject !== "all") {
+          if (effectiveProject === "__none__" && i.project) return false;
+          if (effectiveProject !== "__none__" && i.project !== effectiveProject) return false;
+        }
+        if (this.dueOnly && !i.dueDate) return false;
       }
-      if (this.dueOnly && !i.dueDate) return false;
-      if (needle && !`${i.identifier} ${i.title} ${i.project ?? ""} ${i.team} ${i.state}`.toLowerCase().includes(needle)) {
+      if (needle && !exactNumberHit && !`${i.identifier} ${i.title} ${i.project ?? ""} ${i.team} ${i.state}`.toLowerCase().includes(needle)) {
         return false;
       }
       return true;
     });
+    if (parsedNeedle) {
+      const seenIds = new Set(filtered.map((i) => i.id));
+      for (const i of sourceIssues) {
+        if (!i?.id || seenIds.has(i.id)) continue;
+        if (effectiveWs && i.ws !== effectiveWs) continue;
+        if (!boardIssueMatchesQuery(i, parsedNeedle)) continue;
+        seenIds.add(i.id);
+        filtered.unshift(i);
+      }
+    }
 
     const hasActiveFilter =
       effectiveProject !== "all" ||

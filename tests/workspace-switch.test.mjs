@@ -3935,3 +3935,108 @@ test("Compact width, single-line projects, and group header create presets stay 
   inst.selectTeamSection(teamId, "home", cx);
   assert.ok(collectText(findById(render(), "linear-home-scroll")).includes("50+ members"));
 });
+
+test("Issue search finds issues by number (ce-177 / 177) across filters, completed remote issues, and workspaces", async () => {
+  const { inst, cx, render, click } = await mountProjectDetail();
+  // Local issue in Backlog (issue-p-3 = APP-103) is hidden when filtered to Todo + project Core
+  inst.status = "todo";
+  inst.project = "Core";
+  inst.issues.push({
+    id: "ce-local-99",
+    identifier: "CE-99",
+    title: "Hidden in backlog and other project",
+    url: "https://linear.app/acme/issue/CE-99/hidden",
+    state: "Backlog",
+    stateType: "backlog",
+    teamId: "t-other",
+    team: "CE",
+    project: "Other",
+    projectId: "pr-other",
+    ws: "personal",
+    updatedAt: "2026-12-15T00:00:00Z",
+    labels: [],
+  });
+  click("btn-search");
+
+  // Flexible formats find CE-99 despite Todo + Core filters
+  for (const query of ["ce-99", "CE 99", "ce99", "#99"]) {
+    inst.searchInput.set_value(query);
+    inst.searchInput.emit("change", null, cx);
+    assert.ok(findById(render(), "issue-ce-local-99"), `Expected ${query} to find CE-99 across active filters`);
+  }
+
+  // Remote lookup for a completed issue (CE-177) not in local open issues
+  let resolveRemote;
+  const remoteCalls = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    remoteCalls.push(body);
+    if (body.query.includes("LookupIssueByTeamNumber")) {
+      return await new Promise((resolve) => {
+        resolveRemote = () => resolve({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            data: {
+              issues: {
+                nodes: [
+                  {
+                    id: "ce-remote-177",
+                    identifier: "CE-177",
+                    title: "Completed remote issue",
+                    url: "https://linear.app/acme/issue/CE-177/completed-remote",
+                    priority: 2,
+                    priorityLabel: "High",
+                    createdAt: "2026-12-01T00:00:00Z",
+                    updatedAt: "2026-12-10T00:00:00Z",
+                    state: { id: "st-done", name: "Done", type: "completed", color: "#5e6ad2" },
+                    team: { id: "t-ce", key: "CE", name: "ConstructEdge" },
+                    labels: { nodes: [] },
+                  },
+                ],
+              },
+            },
+          }),
+        });
+      });
+    }
+    return prevFetch(_url, opts);
+  };
+
+  try {
+    inst.searchInput.set_value("ce-177");
+    inst.searchInput.emit("change", null, cx);
+    // Submit triggers immediate lookup without waiting on timer debounce
+    inst.searchInput.emit("submit", null, cx);
+    assert.ok(collectText(render()).some((t) => t.includes("Searching Linear for CE-177")));
+    await new Promise((r) => setImmediate(r));
+    resolveRemote();
+    await flushTasks(activeHarness);
+
+    const tree = render();
+    assert.ok(findById(tree, "issue-ce-remote-177"), "Expected remote completed issue CE-177 to render");
+    assert.equal(findById(tree, "done-ce-remote-177"), null, "Completed remote issue must not show Mark Done");
+    assert.equal(remoteCalls.length, 1);
+
+    // Pressing Enter again opens the found remote issue's detail view
+    inst.searchInput.emit("submit", null, cx);
+    assert.equal(inst.mode, "detail");
+    assert.equal(inst.detailIssueId, "ce-remote-177");
+
+    // Editing a field on an already-closed remote issue keeps Detail open
+    inst.patchIssueInMemory({ ...inst.lastDetailIssue, priority: 1 }, {}, cx);
+    assert.equal(inst.mode, "detail");
+    assert.equal(inst.detailIssueId, "ce-remote-177");
+    assert.equal(inst.lastDetailIssue.priority, 1);
+
+    // Returning to list and clearing search drops remote search state cleanly
+    inst.mode = "list";
+    inst.closeIssueSearch(cx);
+    assert.equal(inst.remoteSearchQuery, "");
+    assert.deepEqual(inst.remoteSearchIssues, []);
+    assert.equal(inst.remoteSearchLoading, false);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

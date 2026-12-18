@@ -706,6 +706,82 @@ export function projectsForScope(
   return { projects: list, ungroupedCount };
 }
 
+export function parseIssueSearchQuery(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const urlMatch = /\/issue\/([a-z][a-z0-9]{0,9})-(\d{1,9})(?:\/|$|[?#])/i.exec(s);
+  if (urlMatch) {
+    const number = Number(urlMatch[2]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      const teamKey = urlMatch[1].toUpperCase();
+      const identifier = `${teamKey}-${number}`;
+      return { kind: "identifier", teamKey, number, identifier, explicit: true, key: identifier };
+    }
+    return null;
+  }
+  const sepMatch = /^#?([a-z][a-z0-9]{0,9})[\s_-]+(\d{1,9})$/i.exec(s);
+  if (sepMatch) {
+    const number = Number(sepMatch[2]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      const teamKey = sepMatch[1].toUpperCase();
+      const identifier = `${teamKey}-${number}`;
+      return { kind: "identifier", teamKey, number, identifier, explicit: true, key: identifier };
+    }
+    return null;
+  }
+  const compactMatch = /^#?([a-z]{1,10})(\d{1,9})$/i.exec(s);
+  if (compactMatch) {
+    const number = Number(compactMatch[2]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      const teamKey = compactMatch[1].toUpperCase();
+      const identifier = `${teamKey}-${number}`;
+      return { kind: "identifier", teamKey, number, identifier, explicit: false, key: identifier };
+    }
+    return null;
+  }
+  const numMatch = /^#?(\d{1,9})$/.exec(s);
+  if (numMatch) {
+    const number = Number(numMatch[1]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      return { kind: "number", teamKey: null, number, identifier: null, explicit: true, key: `#${number}` };
+    }
+  }
+  return null;
+}
+
+export function issueMatchesSearchQuery(issue, parsed) {
+  if (!issue || !parsed) return false;
+  const id = String(issue.identifier ?? "").trim().toUpperCase();
+  if (!id) return false;
+  if (parsed.kind === "identifier") return id === parsed.identifier;
+  if (parsed.kind === "number") {
+    const m = /-(\d+)$/.exec(id);
+    return Boolean(m && Number(m[1]) === parsed.number);
+  }
+  return false;
+}
+
+export function mergeIssueSearchHits(filtered = [], candidates = [], parsed = null) {
+  if (!parsed || !candidates.length) return filtered;
+  const seen = new Set(filtered.map((i) => i.id));
+  const extra = [];
+  for (const issue of candidates) {
+    if (!issue?.id || seen.has(issue.id)) continue;
+    if (!issueMatchesSearchQuery(issue, parsed)) continue;
+    seen.add(issue.id);
+    extra.push(issue);
+  }
+  if (!extra.length) return filtered;
+  extra.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
+  const exactFiltered = [];
+  const restFiltered = [];
+  for (const issue of filtered) {
+    if (issueMatchesSearchQuery(issue, parsed)) exactFiltered.push(issue);
+    else restFiltered.push(issue);
+  }
+  return [...exactFiltered, ...extra, ...restFiltered];
+}
+
 export function filterIssues(
   issues = [],
   { status = "all", text = "", ws = "all", project = "all", milestone = "all", repoScope = "all", repoTeams = [], repoProjects = [], teamId = "all", teamKey, excludeTriage = false } = {},
@@ -713,6 +789,7 @@ export function filterIssues(
   const spec = STATUSES.find((s) => s.id === status);
   const dueOnly = Boolean(spec?.dueOnly);
   const needle = String(text ?? "").trim().toLowerCase();
+  const parsedQuery = needle ? parseIssueSearchQuery(needle) : null;
   const projScopeSet =
     repoScope === "space" && repoProjects.length
       ? new Set(repoProjects.map((p) => p.toLowerCase()))
@@ -739,12 +816,17 @@ export function filterIssues(
     if (needle) {
       const labelBlob = (i.labels ?? []).map((l) => l.name).join(" ");
       const hay = `${i.identifier} ${i.title} ${i.project ?? ""} ${i.team} ${i.state} ${i.branchName ?? ""} ${labelBlob}`.toLowerCase();
-      if (!hay.includes(needle)) return false;
+      if (!hay.includes(needle) && !(parsedQuery && issueMatchesSearchQuery(i, parsedQuery))) return false;
     }
     return true;
   });
 
   return filtered.sort((a, b) => {
+    if (parsedQuery) {
+      const ma = issueMatchesSearchQuery(a, parsedQuery) ? 0 : 1;
+      const mb = issueMatchesSearchQuery(b, parsedQuery) ? 0 : 1;
+      if (ma !== mb) return ma - mb;
+    }
     if (dueOnly || status === "todo") {
       if (a.dueDate && !b.dueDate) return -1;
       if (!a.dueDate && b.dueDate) return 1;

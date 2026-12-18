@@ -18,6 +18,7 @@ import {
   parseIssueComments,
   graphqlRequest,
   fetchWorkspaceBundle,
+  lookupIssuesByNumber,
   fetchIssueDetail,
   fetchProjectDetail,
   updateProjectFields,
@@ -55,6 +56,9 @@ import {
   listKeyAction,
   statusCounts,
   resolveActiveWorkspace,
+  parseIssueSearchQuery,
+  issueMatchesSearchQuery,
+  mergeIssueSearchHits,
   filterIssues,
   groupIssues,
   matchLiveHerdrTargets,
@@ -1746,4 +1750,102 @@ test("sortInitiativeProjects keeps completed/canceled last by status and support
   assert.deepEqual(sortInitiativeProjects(input, "name").map((p) => p.id), ["d", "c", "b", "s"]);
   assert.deepEqual(input.map((p) => p?.id), before);
   assert.deepEqual(sortInitiativeProjects(undefined), []);
+});
+
+test("parseIssueSearchQuery, issueMatchesSearchQuery, mergeIssueSearchHits, and lookupIssuesByNumber handle identifiers, numbers, and Linear URLs", async () => {
+  // Parsing variants
+  assert.deepEqual(parseIssueSearchQuery("ce-177"), {
+    kind: "identifier", teamKey: "CE", number: 177, identifier: "CE-177", explicit: true, key: "CE-177",
+  });
+  assert.deepEqual(parseIssueSearchQuery("  #CE-177 "), {
+    kind: "identifier", teamKey: "CE", number: 177, identifier: "CE-177", explicit: true, key: "CE-177",
+  });
+  assert.deepEqual(parseIssueSearchQuery("ce 177"), {
+    kind: "identifier", teamKey: "CE", number: 177, identifier: "CE-177", explicit: true, key: "CE-177",
+  });
+  assert.deepEqual(parseIssueSearchQuery("ce_177"), {
+    kind: "identifier", teamKey: "CE", number: 177, identifier: "CE-177", explicit: true, key: "CE-177",
+  });
+  assert.deepEqual(parseIssueSearchQuery("ce177"), {
+    kind: "identifier", teamKey: "CE", number: 177, identifier: "CE-177", explicit: false, key: "CE-177",
+  });
+  assert.deepEqual(parseIssueSearchQuery("https://linear.app/acme/issue/ce-177/fix-login?tab=comments"), {
+    kind: "identifier", teamKey: "CE", number: 177, identifier: "CE-177", explicit: true, key: "CE-177",
+  });
+  assert.deepEqual(parseIssueSearchQuery("177"), {
+    kind: "number", teamKey: null, number: 177, identifier: null, explicit: true, key: "#177",
+  });
+  assert.deepEqual(parseIssueSearchQuery("#177"), {
+    kind: "number", teamKey: null, number: 177, identifier: null, explicit: true, key: "#177",
+  });
+  assert.equal(parseIssueSearchQuery(""), null);
+  assert.equal(parseIssueSearchQuery("0"), null);
+  assert.equal(parseIssueSearchQuery("ce-0"), null);
+  assert.equal(parseIssueSearchQuery("fix login bug"), null);
+
+  // Matching + ranking exact hits above substring hits
+  const issues = [
+    { id: "i-1770", identifier: "CE-1770", title: "Later issue", team: "CE", state: "Todo", stateType: "unstarted", updatedAt: "2026-12-18T12:00:00Z", ws: "work" },
+    { id: "i-177", identifier: "CE-177", title: "Target issue", team: "CE", state: "Backlog", stateType: "backlog", updatedAt: "2026-12-17T12:00:00Z", ws: "work" },
+    { id: "i-done", identifier: "ENG-177", title: "Done issue", team: "ENG", state: "Done", stateType: "completed", updatedAt: "2026-12-16T12:00:00Z", ws: "work" },
+  ];
+  assert.equal(issueMatchesSearchQuery(issues[1], parseIssueSearchQuery("ce 177")), true);
+  assert.equal(issueMatchesSearchQuery(issues[0], parseIssueSearchQuery("ce 177")), false);
+  assert.equal(issueMatchesSearchQuery(issues[1], parseIssueSearchQuery("#177")), true);
+  assert.equal(issueMatchesSearchQuery(issues[0], parseIssueSearchQuery("#177")), false);
+
+  const byNum = filterIssues(issues.slice(0, 2), { text: "177" });
+  assert.deepEqual(byNum.map((i) => i.identifier), ["CE-177", "CE-1770"]);
+
+  const byCompact = filterIssues(issues.slice(0, 2), { text: "ce177" });
+  assert.deepEqual(byCompact.map((i) => i.identifier), ["CE-177"]);
+
+  const merged = mergeIssueSearchHits([issues[0]], [issues[1], issues[2]], parseIssueSearchQuery("177"));
+  assert.deepEqual(merged.map((i) => i.identifier), ["CE-177", "ENG-177", "CE-1770"]);
+
+  // GraphQL lookupIssuesByNumber
+  const calls = [];
+  const mockFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push(body);
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        data: {
+          issues: {
+            nodes: [
+              {
+                id: "remote-ce-177",
+                identifier: "CE-177",
+                title: "Completed target",
+                url: "https://linear.app/acme/issue/CE-177/completed-target",
+                priority: 2,
+                priorityLabel: "High",
+                createdAt: "2026-12-01T00:00:00Z",
+                updatedAt: "2026-12-10T00:00:00Z",
+                state: { id: "st-done", name: "Done", type: "completed", color: "#5e6ad2" },
+                team: { id: "t-ce", key: "CE", name: "ConstructEdge" },
+                labels: { nodes: [] },
+              },
+            ],
+          },
+        },
+      }),
+    };
+  };
+  const foundTeam = await lookupIssuesByNumber("key-1", { teamKey: "ce", number: 177 }, "work", null, mockFetch);
+  assert.equal(foundTeam.length, 1);
+  assert.equal(foundTeam[0].identifier, "CE-177");
+  assert.equal(foundTeam[0].stateType, "completed");
+  assert.match(calls[0].query, /includeArchived:\s*true/);
+  assert.deepEqual(calls[0].variables, { teamKey: "CE", number: 177 });
+
+  const foundNum = await lookupIssuesByNumber("key-1", { teamKey: null, number: 177 }, "work", null, mockFetch);
+  assert.equal(foundNum.length, 1);
+  assert.deepEqual(calls[1].variables, { number: 177 });
+
+  const invalid = await lookupIssuesByNumber("key-1", { teamKey: "CE", number: 0 }, "work", null, mockFetch);
+  assert.deepEqual(invalid, []);
+  assert.equal(calls.length, 2);
 });

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0 — 2026-12-18
+
+- Issue search now finds issues by identifier or number (such as `ce-177`, `ce 177`, `ce177`, `#177`, `177`, or a Linear issue URL) across active status, project, team, space, and triage filters.
+- Searching an identifier or number that is not in the loaded open list queries Linear directly (including completed, canceled, archived, and cross-workspace team issues) and opens the match on Enter.
+- Kanban board search now matches flexible issue identifiers and numbers across board filters.
+
 ## 0.10.1 — 2026-12-18
 
 - Fixed the "Query too complex" error that stopped workspaces from loading. The first request now fetches 25 teams per page and gets any remaining teams separately, staying below Linear's limit of 10,000 complexity points per query.

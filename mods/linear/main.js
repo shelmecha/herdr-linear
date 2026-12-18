@@ -50,6 +50,7 @@ import {
   fetchTeamHome,
   fetchDocumentDetail,
   fetchCustomViewItems,
+  lookupIssuesByNumber,
   fetchIssueDetail,
   fetchProjectMilestones,
   fetchProjectDetail,
@@ -103,6 +104,9 @@ import {
   customViewsForTeam,
   customViewUrl,
   teamIconName,
+  parseIssueSearchQuery,
+  issueMatchesSearchQuery,
+  mergeIssueSearchHits,
   filterIssues,
   groupIssues,
   matchLiveHerdrTargets,
@@ -398,6 +402,13 @@ export default class Linear extends View {
     this.text = "";
     this.issueSearchOpen = false;
     this.issueSearchNeedsFocus = false;
+    this.remoteSearchQuery = "";
+    this.remoteSearchIssues = [];
+    this.remoteSearchLoading = false;
+    this.remoteSearchError = null;
+    this.remoteSearchSeq = 0;
+    this.remoteSearchTimer = null;
+    this.remoteSearchCache = new Map();
     this.selectedIdx = 0;
 
     // Projects view & Project Detail state
@@ -481,7 +492,7 @@ export default class Linear extends View {
     this.pickerScroll = ScrollHandle.new();
     for (const handle of TEAM_SCROLLS) this[handle] = ScrollHandle.new();
 
-    this.searchInput = InputState.new({ placeholder: "Search (/)…" });
+    this.searchInput = InputState.new({ placeholder: "Search or ID (/)…" });
     this.projectSearchInput = InputState.new({ placeholder: "Search projects (/)…" });
     this.projectTargetInput = InputState.new({ placeholder: "YYYY-MM-DD" });
     this.customDueInput = InputState.new({ placeholder: "YYYY-MM-DD" });
@@ -537,6 +548,26 @@ export default class Linear extends View {
       this.hoverRowId = null;
       this.listScroll.scroll_to_item(0);
       this.selectedIdx = 0;
+      this.scheduleRemoteIssueLookup(cx);
+      cx.notify();
+    });
+    this.searchInput.on("submit", (_e, cx) => {
+      const parsed = parseIssueSearchQuery(this.text);
+      if (!parsed) return;
+      const effectiveWs = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ?? this.ws;
+      const localMatch =
+        this.issues.find((i) => i.ws === effectiveWs && issueMatchesSearchQuery(i, parsed)) ??
+        (parsed.kind === "identifier" ? this.issues.find((i) => issueMatchesSearchQuery(i, parsed)) : null);
+      const remoteMatch =
+        this.remoteSearchQuery === parsed.key
+          ? this.remoteSearchIssues.find((i) => issueMatchesSearchQuery(i, parsed))
+          : null;
+      const match = localMatch ?? remoteMatch;
+      if (match) {
+        this.openDetail(match, cx);
+        return;
+      }
+      this.scheduleRemoteIssueLookup(cx, { immediate: true });
       cx.notify();
     });
     this.projectSearchInput.on("change", (_e, cx) => {
@@ -626,6 +657,7 @@ export default class Linear extends View {
 
   close() {
     this.alive = false;
+    this.cancelRemoteSearchTimer();
     const bus = getBus();
     if (this.busListener) bus.listeners.delete(this.busListener);
     bus.instances.delete(this);
@@ -1103,6 +1135,7 @@ export default class Linear extends View {
     if (checking()) return;
     if (!keepPicker) this.closeListPickers();
     this.clearTeamResources();
+    this.remoteSearchCache?.clear();
     const generation = ++this.generation;
     const refreshStartSeq = this.mutationSeq;
     this.lastAttemptAt = Date.now();
@@ -1301,7 +1334,12 @@ export default class Linear extends View {
           this.lastAttemptAt = Date.now();
           this.loading = false;
           this.reconcileTeam();
-          if (this.alive) this.loadActiveResource(cx);
+          if (this.alive) {
+            this.loadActiveResource(cx);
+            if (this.issueSearchOpen && this.text.trim() && parseIssueSearchQuery(this.text) && !this.remoteSearchLoading) {
+              this.scheduleRemoteIssueLookup(cx);
+            }
+          }
           this.publishBus({ claim: true });
         }
         if (this.alive) cx.notify();
@@ -1330,6 +1368,7 @@ export default class Linear extends View {
       this.milestoneRequest = null;
       this.expandedInitiativeIds?.clear();
       this.initiativesScroll?.scroll_to_item?.(0);
+      this.clearRemoteSearch();
     }
     this.activeWs = workspace;
   }
@@ -1414,8 +1453,7 @@ export default class Linear extends View {
           this.alive &&
           this.detailReqSeq === reqSeq &&
           this.detailIssueId === targetId &&
-          this.mode === "detail" &&
-          (!targetWs || this.ws === targetWs)
+          this.mode === "detail"
         ) {
           this.error = String(e.message ?? e);
         }
@@ -2003,15 +2041,22 @@ export default class Linear extends View {
     let overrideEntry = null;
     let merged = null;
     if (isClosed) {
+      const wasClosedInDetail =
+        this.detailIssueId === patched.id &&
+        (this.lastDetailIssue?.stateType === "completed" || this.lastDetailIssue?.stateType === "canceled");
       overrideEntry = { seq, until: Date.now() + 25_000, closed: true };
       this.localOverrides.set(patched.id, overrideEntry);
       this.issues = this.issues.filter((i) => i.id !== patched.id);
       if (this.detailIssueId === patched.id) {
-        this.detailIssueId = null;
-        this.lastDetailIssue = null;
-        if (this.mode === "detail") {
-          this.mode = this.issueBackMode();
-          this.detailReturnMode = "list";
+        if (wasClosedInDetail) {
+          this.lastDetailIssue = { ...this.lastDetailIssue, ...patched };
+        } else {
+          this.detailIssueId = null;
+          this.lastDetailIssue = null;
+          if (this.mode === "detail") {
+            this.mode = this.issueBackMode();
+            this.detailReturnMode = "list";
+          }
         }
       }
     } else {
@@ -2046,6 +2091,11 @@ export default class Linear extends View {
         this.lastDetailIssue = merged;
       }
     }
+    if (this.remoteSearchIssues.some((i) => i.id === patched.id)) {
+      const updatedItem = isClosed ? patched : (merged ?? patched);
+      this.remoteSearchIssues = this.remoteSearchIssues.map((i) => (i.id === patched.id ? updatedItem : i));
+    }
+    this.remoteSearchCache?.clear();
     this.detailRev++;
     this.invalidateCustomViews(cx);
     this.saveCache();
@@ -2533,7 +2583,10 @@ export default class Linear extends View {
     this.projectsScroll?.scroll_to_item?.(0);
     this.exitMismatchedDetail(nextWs);
     this.exitMismatchedProjectDetail(nextWs);
-    if (changedWorkspace) this.loadActiveResource(cx);
+    if (changedWorkspace) {
+      this.loadActiveResource(cx);
+      if (this.issueSearchOpen && this.text.trim()) this.scheduleRemoteIssueLookup(cx);
+    }
     if (this.mode === "create" && this.creatingSeq !== this.createSessionSeq) {
       this.applyCreateWorkspaceDefaults(nextWs);
     }
@@ -2614,11 +2667,169 @@ export default class Linear extends View {
     cx.notify();
   }
 
+  cancelRemoteSearchTimer() {
+    if (this.remoteSearchTimer) {
+      try { this.remoteSearchTimer.cancel?.(); } catch {}
+      this.remoteSearchTimer = null;
+    }
+  }
+
+  clearRemoteSearch() {
+    this.cancelRemoteSearchTimer();
+    this.remoteSearchSeq++;
+    this.remoteSearchQuery = "";
+    this.remoteSearchIssues = [];
+    this.remoteSearchLoading = false;
+    this.remoteSearchError = null;
+  }
+
+  scheduleRemoteIssueLookup(cx, { immediate = false } = {}) {
+    const parsed = parseIssueSearchQuery(this.text);
+    this.cancelRemoteSearchTimer();
+    if (!parsed) {
+      this.remoteSearchSeq++;
+      this.remoteSearchQuery = "";
+      this.remoteSearchIssues = [];
+      this.remoteSearchLoading = false;
+      this.remoteSearchError = null;
+      return;
+    }
+    if (checking()) return;
+
+    const activeWs = resolveActiveWorkspace(this.ws, this.knownWorkspaceKeys()) ?? this.ws;
+    if (!parsed.explicit && parsed.teamKey) {
+      const knownTeams = new Set();
+      for (const meta of Object.values(this.metas ?? {})) {
+        for (const t of meta?.teams ?? []) {
+          if (t?.key) knownTeams.add(String(t.key).toUpperCase());
+        }
+      }
+      if (knownTeams.size > 0 && !knownTeams.has(parsed.teamKey)) {
+        this.remoteSearchSeq++;
+        this.remoteSearchQuery = "";
+        this.remoteSearchIssues = [];
+        this.remoteSearchLoading = false;
+        this.remoteSearchError = null;
+        return;
+      }
+    }
+
+    const localExact = parsed.kind === "identifier"
+      ? this.issues.find((i) => issueMatchesSearchQuery(i, parsed) && (i.ws === activeWs || !this.activeKeyFor(activeWs)))
+      : null;
+    if (localExact && !immediate) {
+      this.remoteSearchSeq++;
+      this.remoteSearchQuery = parsed.key;
+      this.remoteSearchIssues = [];
+      this.remoteSearchLoading = false;
+      this.remoteSearchError = null;
+      return;
+    }
+
+    const targetWorkspaces = [];
+    const pushWs = (wsKey) => {
+      if (wsKey && this.activeKeyFor(wsKey) && !targetWorkspaces.includes(wsKey)) {
+        targetWorkspaces.push(wsKey);
+      }
+    };
+    if (parsed.teamKey) {
+      const teamOwners = [];
+      for (const [wsKey, meta] of Object.entries(this.metas ?? {})) {
+        if ((meta?.teams ?? []).some((t) => String(t?.key ?? "").toUpperCase() === parsed.teamKey)) {
+          teamOwners.push(wsKey);
+        }
+      }
+      if (teamOwners.includes(activeWs)) pushWs(activeWs);
+      for (const wsKey of teamOwners) pushWs(wsKey);
+      pushWs(activeWs);
+    } else {
+      pushWs(activeWs);
+    }
+    if (!targetWorkspaces.length) return;
+
+    const cacheKey = `${targetWorkspaces.join(",")}|${parsed.key}`;
+    const cached = this.remoteSearchCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 30_000 && !immediate) {
+      this.remoteSearchSeq++;
+      this.remoteSearchQuery = parsed.key;
+      this.remoteSearchIssues = cached.issues;
+      this.remoteSearchLoading = false;
+      this.remoteSearchError = null;
+      return;
+    }
+
+    const seq = ++this.remoteSearchSeq;
+    this.remoteSearchQuery = parsed.key;
+    this.remoteSearchIssues = [];
+    this.remoteSearchError = null;
+    this.remoteSearchLoading = true;
+
+    const runLookup = (runCx) => {
+      if (!this.alive || this.remoteSearchSeq !== seq) return;
+      runCx.spawn(async (spawnCx) => {
+        try {
+          const found = [];
+          const seen = new Set();
+          let lastErr = null;
+          for (const wsKey of targetWorkspaces) {
+            if (!this.alive || this.remoteSearchSeq !== seq) return;
+            const apiKey = this.activeKeyFor(wsKey);
+            if (!apiKey) continue;
+            try {
+              const rows = await lookupIssuesByNumber(
+                apiKey,
+                { teamKey: parsed.teamKey, number: parsed.number },
+                wsKey,
+                this.metas?.[wsKey] ?? null,
+                fetch,
+                makeScheduleTimeout(spawnCx),
+              );
+              for (const row of rows) {
+                if (row?.id && !seen.has(row.id)) {
+                  seen.add(row.id);
+                  found.push(row);
+                }
+              }
+              if (parsed.kind === "identifier" && found.length > 0) break;
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          if (!this.alive || this.remoteSearchSeq !== seq) return;
+          this.remoteSearchLoading = false;
+          if (!found.length && lastErr) {
+            this.remoteSearchError = String(lastErr?.message ?? lastErr);
+          } else {
+            this.remoteSearchIssues = found;
+            this.remoteSearchError = null;
+            this.remoteSearchCache.set(cacheKey, { issues: found, at: Date.now() });
+          }
+          spawnCx.notify();
+        } catch (err) {
+          if (!this.alive || this.remoteSearchSeq !== seq) return;
+          this.remoteSearchLoading = false;
+          this.remoteSearchError = String(err?.message ?? err);
+          spawnCx.notify();
+        }
+      });
+    };
+
+    if (immediate || !cx?.timer?.after) {
+      runLookup(cx);
+    } else {
+      this.remoteSearchTimer = cx.timer.after(220, (timerCx) => {
+        this.remoteSearchTimer = null;
+        runLookup(timerCx ?? cx);
+      });
+    }
+  }
+
   closeIssueSearch(cx) {
     this.issueSearchOpen = false;
     this.issueSearchNeedsFocus = false;
     this.searchInput.set_value("");
     this.text = "";
+    this.clearRemoteSearch();
     this.searchInput.blur();
     this.focusedInputs.delete("search");
     this.focusHandle.focus();
@@ -3157,7 +3368,7 @@ export default class Linear extends View {
               .when(isHovered || isSelected, (el) =>
                 el
                   .child(this.rowIconBtn(`ext-${issue.id}`, icon("external", 10.5, p.muted), "Open in Linear browser", (cx) => openUrl(issue.url, cx), p))
-                  .when(Boolean(issue.doneStateId), (actions) =>
+                  .when(Boolean(issue.doneStateId) && issue.stateType !== "completed" && issue.stateType !== "canceled", (actions) =>
                     actions.child(
                       this.rowIconBtn(
                         `done-${issue.id}`,
@@ -3168,7 +3379,7 @@ export default class Linear extends View {
                       ),
                     ),
                   )
-                  .when(!issue.doneStateId, (actions) => actions.child(div().size(20).flex_none()))
+                  .when(!issue.doneStateId || issue.stateType === "completed" || issue.stateType === "canceled", (actions) => actions.child(div().size(20).flex_none()))
                   .child(this.rowIconBtn(`agent-${issue.id}`, icon("bot", 10.5, p.muted), "Start agent in worktree", () => this.startAgent(issue), p)),
               ),
           ),
@@ -4379,6 +4590,11 @@ export default class Linear extends View {
   }
 
   emptyText(wsIssueCount = this.issues.length, wsError = null) {
+    const parsedSearch = parseIssueSearchQuery(this.text);
+    if (parsedSearch && this.remoteSearchQuery === parsedSearch.key) {
+      if (this.remoteSearchLoading) return `Searching Linear for ${parsedSearch.key}…`;
+      if (this.remoteSearchError) return this.remoteSearchError;
+    }
     const err = this.error || wsError;
     if (err) return err;
     if (this.loading) return "Loading Linear…";
@@ -6605,7 +6821,23 @@ export default class Linear extends View {
     const counts = statusCounts(filterIssues(issueCandidates, listFilters));
     const hasProjectFilter = Boolean(filterProject) || effectiveProject !== "all";
     const isWorkspaceTotal = effectiveRepoScope === "all" && !hasProjectFilter;
-    const filtered = filterIssues(issueCandidates, { ...listFilters, status: this.status, text: this.text });
+    const parsedSearch = parseIssueSearchQuery(this.text);
+    const baseFiltered = filterIssues(issueCandidates, { ...listFilters, status: this.status, text: this.text });
+    const hasActiveWsLocalMatch = parsedSearch
+      ? this.issues.some((i) => i.ws === effectiveWs && issueMatchesSearchQuery(i, parsedSearch))
+      : false;
+    const localNumberCandidates = parsedSearch
+      ? this.issues.filter((i) =>
+          issueMatchesSearchQuery(i, parsedSearch) &&
+          (i.ws === effectiveWs || (parsedSearch.kind === "identifier" && !hasActiveWsLocalMatch)),
+        )
+      : [];
+    const remoteCandidates = parsedSearch && this.remoteSearchQuery === parsedSearch.key
+      ? this.remoteSearchIssues
+      : [];
+    const filtered = parsedSearch
+      ? mergeIssueSearchHits(baseFiltered, [...localNumberCandidates, ...remoteCandidates], parsedSearch)
+      : baseFiltered;
     const groups = groupIssues(filtered, this.groupBy);
 
     // Bounded pagination: render at most ISSUE_PAGE_SIZE issue rows per frame (plus headers).
@@ -6976,6 +7208,7 @@ export default class Linear extends View {
                         .on_click((_e, cx) => {
                           this.searchInput.set_value("");
                           this.text = "";
+                          this.clearRemoteSearch();
                           this.closeListPickers();
                           cx.notify();
                         })
@@ -7065,13 +7298,15 @@ export default class Linear extends View {
                     .p(12)
                     .gap(8)
                     .items_start()
-                    .when(!listBannerError, (tEl) =>
-                      tEl.child(
-                        div()
-                          .text_size(11.5)
-                          .text_color(p.dim)
-                          .child(this.emptyText(wsIssueCount, wsError)),
-                      ),
+                    .when(
+                      !listBannerError || (Boolean(this.remoteSearchQuery) && (this.remoteSearchLoading || Boolean(this.remoteSearchError))),
+                      (tEl) =>
+                        tEl.child(
+                          div()
+                            .text_size(11.5)
+                            .text_color(p.dim)
+                            .child(this.emptyText(wsIssueCount, wsError)),
+                        ),
                     )
                     .when(
                       wsIssueCount > 0 &&
@@ -7102,6 +7337,7 @@ export default class Linear extends View {
                               this.setProjectFilter("all");
                               this.repoScope = "all";
                               this.text = "";
+                              this.clearRemoteSearch();
                               this.closeListPickers();
                               this.searchInput.set_value("");
                               this.selectedIdx = 0;

@@ -100,6 +100,22 @@ export const ISSUES_QUERY = `query OpenIssues($first: Int!, $after: String) {
   }
 }`;
 
+export const LOOKUP_ISSUE_BY_TEAM_NUMBER_QUERY = `query LookupIssueByTeamNumber($teamKey: String!, $number: Float!) {
+  issues(first: 20, includeArchived: true, filter: { number: { eq: $number }, team: { key: { eqIgnoreCase: $teamKey } } }) {
+    nodes {
+      ${ISSUE_FIELDS}
+    }
+  }
+}`;
+
+export const LOOKUP_ISSUE_BY_NUMBER_QUERY = `query LookupIssueByNumber($number: Float!) {
+  issues(first: 20, includeArchived: true, filter: { number: { eq: $number } }) {
+    nodes {
+      ${ISSUE_FIELDS}
+    }
+  }
+}`;
+
 export const ISSUE_DETAIL_QUERY = `query IssueDetail($id: String!, $commentsAfter: String) {
   issue(id: $id) {
     id updatedAt description dueDate snoozedUntilAt
@@ -855,6 +871,23 @@ export async function fetchWorkspaceBundle(
     }
   }
   return { meta, issues: [...byIssueId.values()] };
+}
+
+export async function lookupIssuesByNumber(
+  apiKey,
+  { teamKey = null, number } = {},
+  wsKey = "personal",
+  meta = null,
+  fetchImpl = fetch,
+  scheduleTimeout = null,
+) {
+  const num = Number(number);
+  if (!Number.isSafeInteger(num) || num <= 0) return [];
+  const cleanTeam = typeof teamKey === "string" && teamKey.trim() ? teamKey.trim().toUpperCase() : null;
+  const query = cleanTeam ? LOOKUP_ISSUE_BY_TEAM_NUMBER_QUERY : LOOKUP_ISSUE_BY_NUMBER_QUERY;
+  const variables = cleanTeam ? { teamKey: cleanTeam, number: num } : { number: num };
+  const json = await graphqlRequest(apiKey, query, variables, fetchImpl, REQUEST_TIMEOUT_MS, scheduleTimeout);
+  return parseIssues(json, wsKey, meta);
 }
 
 export async function fetchIssueDetail(apiKey, issueId, fetchImpl = fetch, scheduleTimeout = null) {
